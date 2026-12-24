@@ -1,6 +1,7 @@
 package com.example.clauderemote
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
@@ -30,8 +31,8 @@ import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 /**
- * Claude 远程控制 demo：通过 WebSocket 连接 PC 上的桥接服务（server.js），
- * 实时收发 Claude Code CLI 的流式事件，并在手机上处理工具调用的权限审批。
+ * Claude 远程控制：通过 WebSocket 连接 PC 上的桥接服务（server.js）。
+ * 会话列表（桌面端运行中 / 历史 / 手机控制中）→ 对话页（发送、流式输出、权限审批、中断、切换审批模式）。
  */
 class MainActivity : Activity() {
 
@@ -49,21 +50,33 @@ class MainActivity : Activity() {
     private var reconnectAttempts = 0
     private var currentUrl = ""
     private var currentToken = ""
+    private var screen = "login"          // login | list | chat
+    private var activeSid = ""
+    private var activeKind = ""           // mirror | child | none
+    private var readonlyMode = false
+    private var defaultCwd = ""
 
-    // 视图
+    // 登录页
     private lateinit var loginView: LinearLayout
-    private lateinit var chatView: LinearLayout
     private lateinit var urlEdit: EditText
     private lateinit var tokenEdit: EditText
     private lateinit var loginErr: TextView
     private lateinit var connectBtn: Button
+
+    // 会话列表页
+    private lateinit var listView: LinearLayout
+    private lateinit var listDot: TextView
+    private lateinit var listMeta: TextView
+    private lateinit var sessionsBox: LinearLayout
+
+    // 对话页
+    private lateinit var chatView: LinearLayout
     private lateinit var dot: TextView
+    private lateinit var titleText: TextView
     private lateinit var meta: TextView
     private lateinit var modeBtn: Button
     private lateinit var intBtn: Button
-    private lateinit var newBtn: Button
-    private lateinit var titleText: TextView
-    private var readonlyMode = false
+    private lateinit var roBar: LinearLayout
     private lateinit var msgScroll: ScrollView
     private lateinit var msgBox: LinearLayout
     private lateinit var input: EditText
@@ -73,9 +86,10 @@ class MainActivity : Activity() {
     private var textBubble: TextView? = null
     private var thinkBubble: TextView? = null
     private val toolViews = HashMap<String, TextView>()
-    private val permCards = HashMap<String, View>()
-    private val modes = listOf("default", "acceptEdits", "plan")
-    private val modeLabels = listOf("审批: 默认", "审批: 自动接受编辑", "审批: 计划")
+    private val permCards = HashMap<String, LinearLayout>()
+    private val permActions = HashMap<String, View>()
+    private val modes = listOf("default", "acceptEdits", "plan", "auto")
+    private val modeLabels = listOf("审批: 默认", "审批: 接受编辑", "审批: 计划", "审批: 自动判断")
     private var modeIndex = 0
     private var serverMode = "default"
 
@@ -96,16 +110,33 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (screen == "chat") { goToList(); return }
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
     // ---------------------------------------------------------------- UI 构建
     private fun buildUi(): View {
         val root = FrameLayout(this)
         root.setBackgroundColor(color(R.color.bg))
         loginView = buildLogin()
+        listView = buildList()
         chatView = buildChat()
+        listView.visibility = View.GONE
         chatView.visibility = View.GONE
         root.addView(loginView, FrameLayout.LayoutParams(-1, -1))
+        root.addView(listView, FrameLayout.LayoutParams(-1, -1))
         root.addView(chatView, FrameLayout.LayoutParams(-1, -1))
         return root
+    }
+
+    private fun showScreen(s: String) {
+        screen = s
+        loginView.visibility = if (s == "login") View.VISIBLE else View.GONE
+        listView.visibility = if (s == "list") View.VISIBLE else View.GONE
+        chatView.visibility = if (s == "chat") View.VISIBLE else View.GONE
     }
 
     private fun buildLogin(): LinearLayout {
@@ -153,6 +184,35 @@ class MainActivity : Activity() {
         return box
     }
 
+    private fun buildList(): LinearLayout {
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(8), dp(8))
+            setBackgroundColor(color(R.color.panel))
+        }
+        listDot = text("●", 14f, color(R.color.muted))
+        header.addView(listDot)
+        val tc = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        tc.addView(text("Claude 远程", 15f, color(R.color.text), bold = true), lp(start = 8))
+        listMeta = text("会话列表", 11f, color(R.color.muted)).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+        tc.addView(listMeta, lp(start = 8))
+        header.addView(tc, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(smallBtn("刷新") { send(JSONObject().put("type", "list_sessions")) })
+        header.addView(smallBtn("＋ 新会话") { showNewSessionDialog() }, lp(start = 6))
+        col.addView(header, LinearLayout.LayoutParams(-1, -2))
+
+        val scroll = ScrollView(this).apply { isFillViewport = true }
+        sessionsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(12))
+        }
+        scroll.addView(sessionsBox, ViewGroup.LayoutParams(-1, -2))
+        col.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        return col
+    }
+
     private fun buildChat(): LinearLayout {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
@@ -160,16 +220,17 @@ class MainActivity : Activity() {
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(8), dp(8), dp(8))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
             setBackgroundColor(color(R.color.panel))
         }
+        header.addView(smallBtn("‹ 会话") { goToList() })
         dot = text("●", 14f, color(R.color.muted))
-        header.addView(dot)
+        header.addView(dot, lp(start = 6))
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleText = text("Claude 远程", 15f, color(R.color.text), bold = true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
-        titleCol.addView(titleText, lp(start = 8))
+        titleCol.addView(titleText, lp(start = 6))
         meta = text("未连接", 11f, color(R.color.muted)).apply { maxLines = 1; isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.START; setTextIsSelectable(false) }
-        titleCol.addView(meta, lp(start = 8))
+        titleCol.addView(meta, lp(start = 6))
         header.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f))
 
         modeBtn = smallBtn("审批: 默认") {
@@ -181,11 +242,6 @@ class MainActivity : Activity() {
         header.addView(modeBtn)
         intBtn = smallBtn("中断") { send(JSONObject().put("type", "interrupt")) }
         header.addView(intBtn, lp(start = 6))
-        newBtn = smallBtn("新会话") {
-            clearMessages()
-            send(JSONObject().put("type", "new_session"))
-        }
-        header.addView(newBtn, lp(start = 6))
         col.addView(header, LinearLayout.LayoutParams(-1, -2))
 
         // 消息区
@@ -196,6 +252,28 @@ class MainActivity : Activity() {
         }
         msgScroll.addView(msgBox, ViewGroup.LayoutParams(-1, -2))
         col.addView(msgScroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        // 只读提示条（镜像桌面会话时显示）
+        roBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(6), dp(8), dp(6))
+            setBackgroundColor(color(R.color.panel))
+            visibility = View.GONE
+        }
+        roBar.addView(text("只读镜像 · 桌面端正在使用此会话", 12f, color(R.color.muted)), LinearLayout.LayoutParams(0, -2, 1f))
+        roBar.addView(Button(this).apply {
+            text = "在手机续接（副本）"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            isAllCaps = false
+            setPadding(dp(10), 0, dp(10), 0)
+            background = GradientDrawable().apply { setColor(color(R.color.accent)); cornerRadius = dp(8).toFloat() }
+            setOnClickListener {
+                if (activeSid.isNotEmpty()) send(JSONObject().put("type", "attach_session").put("session_id", activeSid).put("fork", true))
+            }
+        }, lp(height = 38))
+        col.addView(roBar, LinearLayout.LayoutParams(-1, -2))
 
         // 输入栏
         val footer = LinearLayout(this).apply {
@@ -251,6 +329,32 @@ class MainActivity : Activity() {
             minimumWidth = 0
             setPadding(dp(8), 0, dp(8), 0)
             background = GradientDrawable().apply { setColor(color(R.color.bg)); setStroke(dp(1), color(R.color.line)); cornerRadius = dp(8).toFloat() }
+            setOnClickListener { onClick() }
+        }
+
+    private fun solidBtn(label: String, bg: Int, fg: Int = Color.WHITE, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            textSize = 13f
+            setTextColor(fg)
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(12), 0, dp(12), 0)
+            background = GradientDrawable().apply { setColor(bg); cornerRadius = dp(8).toFloat() }
+            setOnClickListener { onClick() }
+        }
+
+    private fun outlineBtn(label: String, c: Int, onClick: () -> Unit): Button =
+        Button(this).apply {
+            text = label
+            textSize = 13f
+            setTextColor(c)
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(12), 0, dp(12), 0)
+            background = GradientDrawable().apply { setColor(color(R.color.bg)); setStroke(dp(1), c); cornerRadius = dp(8).toFloat() }
             setOnClickListener { onClick() }
         }
 
@@ -329,6 +433,11 @@ class MainActivity : Activity() {
         send(JSONObject().put("type", "user_message").put("text", t))
     }
 
+    private fun goToList() {
+        send(JSONObject().put("type", "list_sessions"))
+        showScreen("list")
+    }
+
     private fun onServerMessage(raw: String) {
         val ev = try { JSONObject(raw) } catch (e: Exception) { return }
         render(ev)
@@ -339,18 +448,27 @@ class MainActivity : Activity() {
             "hello" -> {
                 authed = true
                 reconnectAttempts = 0
+                defaultCwd = ev.optString("default_cwd", ev.optString("cwd", ""))
+                updateStatusDot(if (ev.optBoolean("busy")) "busy" else "ready")
+                showScreen("list")
+            }
+            "sessions" -> {
+                if (screen == "list") renderSessions(ev.optJSONArray("items"))
+            }
+            "attached" -> {
+                activeSid = ev.optString("session_id", "")
+                activeKind = ev.optString("mode", "")
                 clearMessages()
-                loginView.visibility = View.GONE
-                chatView.visibility = View.VISIBLE
+                showScreen("chat")
                 updateStatusDot(if (ev.optBoolean("busy")) "busy" else "ready")
                 serverMode = ev.optString("permission_mode", "default")
+                if (serverMode.isEmpty()) serverMode = "default"
                 modeIndex = modes.indexOf(serverMode).coerceAtLeast(0)
                 updateModeButton(serverMode)
-                meta.text = shortCwd(ev.optString("cwd", "")) + (if (ev.optString("model").isNotEmpty() && !ev.isNull("model")) " · " + ev.optString("model") else "")
+                applySessionMeta(ev.optString("name", ""), ev.optString("cwd", ""), ev.optString("model", ""))
                 val pending = ev.optJSONArray("pending")
                 if (pending != null) for (i in 0 until pending.length()) renderPermission(pending.getJSONObject(i))
                 applyReadonly(ev.optBoolean("readonly", false))
-                applySessionName(ev.optString("name", ""))
             }
             "auth_failed" -> {
                 wantConnected = false
@@ -368,18 +486,17 @@ class MainActivity : Activity() {
                 }
             }
             "session" -> {
-                applySessionName(ev.optString("name", ""))
-                val m = ev.optString("model", "")
-                meta.text = shortCwd(ev.optString("cwd", "")) + if (m.isNotEmpty()) " · $m" else ""
+                if (ev.optString("session_id").isNotEmpty()) activeSid = ev.optString("session_id")
+                applySessionMeta(ev.optString("name", ""), ev.optString("cwd", ""), ev.optString("model", ""))
                 val pm = ev.optString("permission_mode", "default")
-                serverMode = pm
-                modeIndex = modes.indexOf(pm).coerceAtLeast(0)
-                updateModeButton(pm)
+                serverMode = pm.ifEmpty { "default" }
+                modeIndex = modes.indexOf(serverMode).coerceAtLeast(0)
+                updateModeButton(serverMode)
             }
             "status" -> {
                 val st = ev.optString("state")
                 updateStatusDot(st)
-                if (st == "exited") { clearStreaming(); addSystem("Claude 进程已退出 (code ${ev.optInt("code")})") }
+                if (st == "exited") { clearStreaming(); addSystem("Claude 进程已退出" + if (ev.has("code")) " (code ${ev.optInt("code")})" else "") }
             }
             "user" -> { clearStreaming(); addBubble(ev.optString("text"), true) }
             "delta" -> onDelta(ev.optString("kind"), ev.optString("text"), live = true)
@@ -390,6 +507,12 @@ class MainActivity : Activity() {
             "turn_end" -> { clearStreaming(); onTurnEnd(ev) }
             "notice" -> addSystem(ev.optString("text"))
         }
+    }
+
+    private fun applySessionMeta(name: String, cwd: String, model: String) {
+        titleText.text = if (name.isNotEmpty()) name else "Claude 会话"
+        val m = if (model.isNotEmpty() && model != "null") " · $model" else ""
+        meta.text = shortCwd(cwd) + m
     }
 
     /** 历史回放：delta 是累积文本而非增量，其他类型与实时相同。 */
@@ -478,7 +601,6 @@ class MainActivity : Activity() {
         if (tv != null) {
             tv.text = tv.text.toString() + "\n" + line
             tv.setTextColor(if (isError) color(R.color.err) else color(R.color.muted))
-            // 保留名称的强调色有点麻烦，简化：整体 muted
         } else {
             val v = text(line.trim(), 12f, color(R.color.muted)).apply {
                 setBackgroundResource(R.drawable.bg_bubble_ai)
@@ -491,56 +613,153 @@ class MainActivity : Activity() {
         scrollBottom()
     }
 
+    // ---------------------------------------------------------------- 权限审批卡片
+    private fun newPermCard(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = GradientDrawable().apply {
+            setColor(color(R.color.warn_bg)); setStroke(dp(1), color(R.color.warn)); cornerRadius = dp(12).toFloat()
+        }
+        setPadding(dp(12), dp(10), dp(12), dp(10))
+    }
+
     private fun renderPermission(ev: JSONObject) {
         val id = ev.optString("request_id")
         if (id.isEmpty() || permCards.containsKey(id)) return
         clearStreaming()
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = GradientDrawable().apply {
-                setColor(color(R.color.warn_bg)); setStroke(dp(1), color(R.color.warn)); cornerRadius = dp(12).toFloat()
-            }
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-        val title = text("⚠ 请求执行: ${ev.optString("tool_name")}", 14f, color(R.color.warn), bold = true)
-        card.addView(title, lp(width = -1))
-        val desc = ev.optString("description", "")
-        val sum = ev.optString("summary", "")
-        val body = text((if (desc.isNotEmpty()) "$desc — " else "") + sum, 13f, color(R.color.text))
-        card.addView(body, lp(top = 4, width = -1))
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val allow = Button(this).apply {
-            text = "允许"
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            isAllCaps = false
-            background = GradientDrawable().apply { setColor(color(R.color.accent)); cornerRadius = dp(8).toFloat() }
-            setOnClickListener { send(JSONObject().put("type", "permission_response").put("request_id", id).put("allow", true)) }
-        }
-        val deny = Button(this).apply {
-            text = "拒绝"
-            setTextColor(color(R.color.err))
-            textSize = 13f
-            isAllCaps = false
-            background = GradientDrawable().apply { setColor(color(R.color.bg)); setStroke(dp(1), color(R.color.err)); cornerRadius = dp(8).toFloat() }
-            setOnClickListener { send(JSONObject().put("type", "permission_response").put("request_id", id).put("allow", false)) }
-        }
-        row.addView(allow, lp(width = -2, height = 42))
-        row.addView(deny, lp(start = 10, width = -2, height = 42))
-        card.addView(row, lp(top = 8, width = -2))
+        val kind = ev.optString("kind", "tool")
+        val card = newPermCard()
         permCards[id] = card
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        permActions[id] = actions
+
+        when (kind) {
+            "question" -> {
+                card.addView(text("❓ Claude 想问你几个问题", 14f, color(R.color.warn), bold = true), lp(width = -1))
+                val questions = ev.optJSONArray("questions") ?: JSONArray()
+                val answers = JSONObject()
+                val labels = arrayOfNulls<String>(questions.length())
+                val submit = solidBtn("提交回答", color(R.color.accent)) {
+                    if (labels.any { it == null }) {
+                        addSystem("还有问题未回答")
+                    } else {
+                        val req = JSONObject().put("type", "permission_response").put("request_id", id).put("allow", true).put("answers", answers)
+                        send(req)
+                    }
+                }
+                for (qi in 0 until questions.length()) {
+                    val q = questions.getJSONObject(qi)
+                    val header = q.optString("header", "")
+                    val qText = q.optString("question", "")
+                    val multi = q.optBoolean("multiSelect", false)
+                    if (header.isNotEmpty()) card.addView(text(header, 13f, color(R.color.warn), bold = true), lp(top = 8, width = -1))
+                    card.addView(text(qText, 13f, color(R.color.text)), lp(top = 2, width = -1))
+                    val opts = q.optJSONArray("options") ?: JSONArray()
+                    val chosen = ArrayList<String>()
+                    val optButtons = ArrayList<Pair<Button, String>>()
+                    for (oi in 0 until opts.length()) {
+                        val o = opts.getJSONObject(oi)
+                        val label = o.optString("label", "")
+                        val desc = o.optString("description", "")
+                        val b = outlineBtn(if (desc.isNotEmpty()) "$label · ${desc.take(24)}" else label, color(R.color.line)) {}
+                        b.setOnClickListener {
+                            if (multi) {
+                                if (chosen.contains(label)) chosen.remove(label) else chosen.add(label)
+                            } else {
+                                chosen.clear(); chosen.add(label)
+                            }
+                            for ((ob, ol) in optButtons) {
+                                val sel = chosen.contains(ol)
+                                ob.setTextColor(if (sel) Color.WHITE else color(R.color.text))
+                                ob.background = GradientDrawable().apply {
+                                    setColor(if (sel) color(R.color.accent) else color(R.color.bg))
+                                    setStroke(dp(1), if (sel) color(R.color.accent) else color(R.color.line))
+                                    cornerRadius = dp(8).toFloat()
+                                }
+                            }
+                            labels[qi] = chosen.joinToString(", ")
+                            if (labels[qi] != null) answers.put(qText, labels[qi])
+                        }
+                        optButtons.add(b to label)
+                        card.addView(b, lp(top = 6, width = -1, height = 40))
+                    }
+                    // 自由回答（"其他"）
+                    val other = EditText(this).apply {
+                        hint = "其他回答（可选）"
+                        setHintTextColor(color(R.color.muted))
+                        setTextColor(color(R.color.text))
+                        setBackgroundResource(R.drawable.bg_edit)
+                        textSize = 13f
+                        setPadding(dp(10), dp(6), dp(10), dp(6))
+                        addTextChangedListener(object : android.text.TextWatcher {
+                            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                            override fun afterTextChanged(s: android.text.Editable?) {
+                                val t = s?.toString()?.trim().orEmpty()
+                                if (t.isNotEmpty()) { labels[qi] = t; answers.put(qText, t) }
+                                else if (chosen.isNotEmpty()) { labels[qi] = chosen.joinToString(", "); answers.put(qText, labels[qi]) }
+                                else { labels[qi] = null; answers.remove(qText) }
+                            }
+                        })
+                    }
+                    card.addView(other, lp(top = 6, width = -1))
+                }
+                actions.addView(submit, lp(width = -2, height = 42))
+                actions.addView(outlineBtn("跳过", color(R.color.err)) {
+                    send(JSONObject().put("type", "permission_response").put("request_id", id).put("allow", false))
+                }, lp(start = 10, width = -2, height = 42))
+                card.addView(actions, lp(top = 8, width = -2))
+            }
+            "plan" -> {
+                card.addView(text("📋 计划等待批准", 14f, color(R.color.warn), bold = true), lp(width = -1))
+                val planView = text(ev.optString("plan", ""), 12f, color(R.color.text)).apply {
+                    setPadding(dp(8), dp(8), dp(8), dp(8))
+                    setBackgroundColor(color(R.color.bg))
+                }
+                card.addView(planView, lp(top = 6, width = -1))
+                actions.addView(solidBtn("批准并开始执行", color(R.color.accent)) {
+                    send(JSONObject().put("type", "permission_response").put("request_id", id).put("allow", true))
+                }, lp(width = -2, height = 42))
+                actions.addView(outlineBtn("拒绝", color(R.color.err)) {
+                    send(JSONObject().put("type", "permission_response").put("request_id", id).put("allow", false))
+                }, lp(start = 10, width = -2, height = 42))
+                card.addView(actions, lp(top = 8, width = -2))
+            }
+            else -> {
+                card.addView(text("⚠ 请求执行: ${ev.optString("tool_name")}", 14f, color(R.color.warn), bold = true), lp(width = -1))
+                val desc = ev.optString("description", "")
+                val sum = ev.optString("summary", "")
+                card.addView(text((if (desc.isNotEmpty()) "$desc — " else "") + sum, 13f, color(R.color.text)), lp(top = 4, width = -1))
+                val detail = ev.optString("detail", "")
+                if (detail.isNotEmpty()) {
+                    card.addView(text(detail, 11f, color(R.color.muted)).apply { maxLines = 8 }, lp(top = 4, width = -1))
+                }
+                actions.addView(solidBtn("允许", color(R.color.accent)) {
+                    send(JSONObject().put("type", "permission_response").put("request_id", id).put("allow", true))
+                }, lp(width = -2, height = 42))
+                if (ev.optBoolean("has_suggestions", false)) {
+                    actions.addView(solidBtn("始终允许", color(R.color.ok)) {
+                        send(JSONObject().put("type", "permission_response").put("request_id", id).put("allow", true).put("use_suggestions", true))
+                    }, lp(start = 10, width = -2, height = 42))
+                }
+                actions.addView(outlineBtn("拒绝", color(R.color.err)) {
+                    send(JSONObject().put("type", "permission_response").put("request_id", id).put("allow", false))
+                }, lp(start = 10, width = -2, height = 42))
+                card.addView(actions, lp(top = 8, width = -2))
+            }
+        }
         msgBox.addView(card, lp(top = 8, bottom = 4, width = -1))
         scrollBottom()
     }
 
     private fun resolvePermission(id: String, allow: Boolean, expired: Boolean) {
         val card = permCards[id] ?: return
-        val row = (card as LinearLayout).getChildAt(2) as? LinearLayout
+        val actions = permActions[id]
         val label = text(if (expired) "已过期（进程退出）" else if (allow) "已允许 ✓" else "已拒绝 ✗", 13f, if (allow) color(R.color.ok) else color(R.color.err))
-        if (row != null) {
-            val idx = card.indexOfChild(row)
-            card.removeView(row)
+        if (actions != null) {
+            val idx = card.indexOfChild(actions)
+            card.removeView(actions)
             card.addView(label, idx, lp(top = 8))
+            permActions.remove(id)
         }
     }
 
@@ -556,6 +775,110 @@ class MainActivity : Activity() {
         addSystem(if (parts.isNotEmpty()) "—— 本轮结束 · " + parts.joinToString(" · ") + " ——" else "—— 本轮结束 ——")
     }
 
+    // ---------------------------------------------------------------- 会话列表
+    private fun renderSessions(items: JSONArray?) {
+        sessionsBox.removeAllViews()
+        if (items == null || items.length() == 0) {
+            sessionsBox.addView(text("没有找到会话", 13f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 24, width = -1))
+            return
+        }
+        var lastLive: Boolean? = null
+        for (i in 0 until items.length()) {
+            val it = items.getJSONObject(i)
+            val live = it.optBoolean("live", false)
+            if (lastLive == null || lastLive != live) {
+                lastLive = live
+                sessionsBox.addView(text(if (live) "正在运行" else "历史会话", 11f, color(R.color.muted)), lp(top = if (i == 0) 2 else 12, bottom = 2, start = 4))
+            }
+            sessionsBox.addView(buildSessionRow(it), lp(top = 6, width = -1))
+        }
+    }
+
+    private fun buildSessionRow(it: JSONObject): View {
+        val sid = it.optString("session_id")
+        val owner = it.optString("owner", "history")
+        val live = it.optBoolean("live", false)
+        val status = it.optString("status", "")
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(10), dp(10))
+            background = GradientDrawable().apply { setColor(color(R.color.panel)); setStroke(dp(1), color(R.color.line)); cornerRadius = dp(10).toFloat() }
+            isClickable = true
+            setOnClickListener { send(JSONObject().put("type", "attach_session").put("session_id", sid)) }
+        }
+        val left = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val name = it.optString("name", "")
+        left.addView(text(if (name.isNotEmpty()) name else "会话 " + sid.take(8), 15f, color(R.color.text), bold = true).apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
+            setTextIsSelectable(false); isClickable = false; isFocusable = false
+        }, lp(width = -1))
+        val sub = shortCwd(it.optString("cwd", "")) + (if (!live && it.optLong("updated_at", 0) > 0) " · " + ago(it.optLong("updated_at", 0)) else "")
+        left.addView(text(sub, 11f, color(R.color.muted)).apply {
+            maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.START
+            setTextIsSelectable(false); isClickable = false; isFocusable = false
+        }, lp(top = 2, width = -1))
+        row.addView(left, LinearLayout.LayoutParams(0, -2, 1f))
+
+        val right = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END; minimumWidth = dp(132) }
+        val (tagText, tagColor) = when {
+            owner == "remote" -> (if (status == "busy") "手机控制 · 运行" else "手机控制") to color(R.color.accent)
+            live -> ((if (owner == "desktop") "桌面端" else "终端") + (if (status == "busy") " · 运行" else " · 空闲")) to (if (status == "busy") color(R.color.warn) else color(R.color.ok))
+            else -> "历史" to color(R.color.muted)
+        }
+        right.addView(text(tagText, 11f, tagColor).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END; maxWidth = dp(130); setTextIsSelectable(false); isClickable = false; isFocusable = false })
+        if (live && owner != "remote") {
+            val fork = Button(this).apply {
+                text = "续接"
+                textSize = 11f
+                setTextColor(Color.WHITE)
+                isAllCaps = false
+                minWidth = 0
+                minimumWidth = 0
+                setPadding(dp(10), 0, dp(10), 0)
+                background = GradientDrawable().apply { setColor(color(R.color.accent)); cornerRadius = dp(8).toFloat() }
+                setOnClickListener {
+                    send(JSONObject().put("type", "attach_session").put("session_id", sid).put("fork", true))
+                }
+            }
+            right.addView(fork, lp(top = 6, width = -2, height = 34))
+        }
+        row.addView(right, lp(start = 8))
+        return row
+    }
+
+    private fun showNewSessionDialog() {
+        val edit = EditText(this).apply {
+            hint = "工作目录，例如 E:\\project"
+            setHintTextColor(color(R.color.muted))
+            setTextColor(color(R.color.text))
+            setBackgroundResource(R.drawable.bg_edit)
+            setText(defaultCwd)
+            setSelection(text.length)
+            isSingleLine = true
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val wrap = FrameLayout(this).apply { setPadding(dp(18), dp(8), dp(18), 0); addView(edit, FrameLayout.LayoutParams(-1, -2)) }
+        AlertDialog.Builder(this)
+            .setTitle("新建会话")
+            .setView(wrap)
+            .setPositiveButton("开始") { _, _ ->
+                send(JSONObject().put("type", "new_session").put("cwd", edit.text.toString().trim()))
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun ago(ms: Long): String {
+        val d = System.currentTimeMillis() - ms
+        return when {
+            d < 60_000 -> "刚刚"
+            d < 3_600_000 -> "${d / 60_000} 分钟前"
+            d < 86_400_000 -> "${d / 3_600_000} 小时前"
+            else -> "${d / 86_400_000} 天前"
+        }
+    }
+
     private fun shortCwd(cwd: String): String {
         val parts = cwd.split("\\", "/").filter { it.isNotEmpty() }
         return if (parts.size >= 2) "…/" + parts[parts.size - 2] + "/" + parts.last() else cwd
@@ -566,26 +889,17 @@ class MainActivity : Activity() {
         input.isEnabled = !ro
         sendBtn.isEnabled = !ro
         sendBtn.alpha = if (ro) 0.4f else 1f
-        input.hint = if (ro) "只读镜像：请在桌面端 App 输入" else "输入消息…"
-        if (ro) {
-            modeBtn.visibility = View.GONE
-            intBtn.visibility = View.GONE
-            newBtn.visibility = View.GONE
-        } else {
-            modeBtn.visibility = View.VISIBLE
-            intBtn.visibility = View.VISIBLE
-            newBtn.visibility = View.VISIBLE
-        }
-    }
-
-    private fun applySessionName(name: String) {
-        titleText.text = if (name.isNotEmpty()) name else "Claude 远程"
+        input.hint = if (ro) "只读镜像：点上方「在手机续接」后在手机输入" else "输入消息…"
+        modeBtn.visibility = if (ro) View.GONE else View.VISIBLE
+        intBtn.visibility = if (ro) View.GONE else View.VISIBLE
+        roBar.visibility = if (ro) View.VISIBLE else View.GONE
     }
 
     private fun clearMessages() {
         msgBox.removeAllViews()
         toolViews.clear()
         permCards.clear()
+        permActions.clear()
         clearStreaming()
     }
 
@@ -596,6 +910,7 @@ class MainActivity : Activity() {
             else -> color(R.color.muted)
         }
         dot.setTextColor(c)
+        listDot.setTextColor(c)
     }
 
     private fun updateModeButton(mode: String) {

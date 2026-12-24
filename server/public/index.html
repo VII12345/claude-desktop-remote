@@ -11,28 +11,47 @@
   #app { max-width:860px; margin:0 auto; height:100dvh; display:flex; flex-direction:column; }
   header { padding:10px 14px; border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
   header b { color:var(--accent); }
-  #dot { width:9px; height:9px; border-radius:50%; background:var(--muted); }
+  #dot { width:9px; height:9px; border-radius:50%; background:var(--muted); flex:none; }
   #dot.on { background:var(--ok); } #dot.busy { background:var(--warn); }
-  #meta { color:var(--muted); font-size:12px; flex:1; min-width:120px; }
+  #meta { color:var(--muted); font-size:12px; flex:1; min-width:120px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #title { font-weight:600; max-width:40vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #msgs { flex:1; overflow-y:auto; padding:14px; display:flex; flex-direction:column; gap:10px; }
   .m { max-width:88%; white-space:pre-wrap; word-break:break-word; border-radius:10px; padding:8px 12px; }
   .user { align-self:flex-end; background:#27365c; }
   .assistant { align-self:flex-start; background:var(--panel); border:1px solid var(--line); }
-  .thinking { align-self:flex-start; color:var(--muted); font-size:12px; border-left:2px solid var(--line); padding:2px 10px; }
-  .tool { align-self:flex-start; font-size:13px; border:1px solid var(--line); background:var(--panel); }
+  .thinking { align-self:flex-start; color:var(--muted); font-size:12px; border-left:2px solid var(--line); padding:2px 10px; white-space:pre-wrap; }
+  .tool { align-self:flex-start; font-size:13px; border:1px solid var(--line); background:var(--panel); white-space:pre-wrap; }
   .tool b { color:var(--accent); } .tool .r { color:var(--muted); font-size:12px; }
-  .sys { align-self:center; color:var(--muted); font-size:12px; }
+  .sys { align-self:center; color:var(--muted); font-size:12px; text-align:center; }
   .perm { align-self:stretch; border:1px solid var(--warn); background:#2a2312; border-radius:10px; padding:10px 12px; }
-  .perm .btns { display:flex; gap:8px; margin-top:8px; }
+  .perm .s { white-space:pre-wrap; word-break:break-word; }
+  .perm .d { color:var(--muted); font-size:12px; white-space:pre-wrap; margin-top:4px; max-height:120px; overflow:auto; }
+  .perm .plan { white-space:pre-wrap; background:var(--bg); border:1px solid var(--line); border-radius:8px; padding:8px; margin-top:6px; max-height:240px; overflow:auto; font-size:13px; }
+  .perm .q { margin-top:8px; } .perm .q .qh { color:var(--warn); font-weight:600; }
+  .perm .opts { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+  .perm .opt.sel { border-color:var(--accent); background:#1c2a4a; }
+  .perm .btns { display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
   button { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:6px 12px; cursor:pointer; }
-  button.p { background:var(--accent); border-color:var(--accent); }
+  button.p { background:var(--accent); border-color:var(--accent); color:#fff; }
   button.d { border-color:var(--err); color:var(--err); }
   button:disabled { opacity:.5; cursor:default; }
   footer { border-top:1px solid var(--line); padding:10px 14px; display:flex; gap:8px; }
   textarea { flex:1; resize:none; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px; font:inherit; height:52px; }
   #login { padding:14px; display:flex; flex-direction:column; gap:8px; }
-  #login input, #login select { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px; font:inherit; }
+  input, select { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px; font:inherit; }
   .hidden { display:none !important; }
+  #sessions { flex:1; overflow-y:auto; padding:10px 14px; display:flex; flex-direction:column; gap:8px; }
+  .sess { display:flex; gap:10px; align-items:center; border:1px solid var(--line); background:var(--panel); border-radius:10px; padding:10px 12px; cursor:pointer; }
+  .sess:hover { border-color:var(--accent); }
+  .sess .main { flex:1; min-width:0; }
+  .sess .name { font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .sess .sub { color:var(--muted); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .sess .tag { font-size:11px; border-radius:999px; padding:1px 8px; border:1px solid var(--line); color:var(--muted); white-space:nowrap; }
+  .sess .tag.busy { color:var(--warn); border-color:var(--warn); }
+  .sess .tag.idle { color:var(--ok); border-color:var(--ok); }
+  .sess .tag.remote { color:var(--accent); border-color:var(--accent); }
+  #robar { display:none; align-items:center; gap:8px; padding:8px 14px; border-top:1px solid var(--line); background:#1a1d26; font-size:13px; color:var(--muted); }
+  #robar button { margin-left:auto; }
 </style>
 </head>
 <body>
@@ -45,18 +64,35 @@
     <div id="loginErr" style="color:var(--err)"></div>
   </div>
 
-  <div id="main" class="hidden" style="display:flex;flex-direction:column;flex:1;min-height:0">
+  <!-- 会话列表 -->
+  <div id="listView" class="hidden" style="display:flex;flex-direction:column;flex:1;min-height:0">
     <header>
-      <div id="dot"></div><b>Claude 远程</b><div id="meta"></div>
+      <div id="hubDot" style="width:9px;height:9px;border-radius:50%;background:var(--ok)"></div>
+      <b>Claude 远程</b><span style="color:var(--muted);font-size:12px">会话列表</span>
+      <span style="flex:1"></span>
+      <button id="refresh">刷新</button>
+      <button class="p" id="newSess">＋ 新会话</button>
+    </header>
+    <div id="sessions"></div>
+  </div>
+
+  <!-- 对话 -->
+  <div id="chatView" class="hidden" style="display:flex;flex-direction:column;flex:1;min-height:0">
+    <header>
+      <button id="back">← 会话</button>
+      <div id="dot"></div>
+      <div id="title"></div>
+      <div id="meta"></div>
       <select id="mode">
-        <option value="default">审批模式: 默认</option>
-        <option value="acceptEdits">审批模式: 自动接受编辑</option>
-        <option value="plan">审批模式: 计划</option>
+        <option value="default">审批: 默认</option>
+        <option value="auto">审批: 自动</option>
+        <option value="acceptEdits">审批: 自动接受编辑</option>
+        <option value="plan">审批: 计划</option>
       </select>
-      <button id="new">新会话</button>
       <button id="int" class="d">中断</button>
     </header>
     <div id="msgs"></div>
+    <div id="robar"><span>只读镜像：桌面端正在使用此会话</span><button class="p" id="fork">在手机续接（副本）</button></div>
     <footer>
       <textarea id="in" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
       <button class="p" id="send">发送</button>
@@ -69,78 +105,190 @@ const qs = new URLSearchParams(location.search);
 if (qs.get('url')) $('#url').value = qs.get('url');
 else if (location.protocol.startsWith('http')) $('#url').value = `ws://${location.host}/ws`;
 
-let ws = null, dot, meta, msgs, cur = null; // cur = 当前累积的 assistant 气泡(流式)
+let ws = null, cur = null, attached = false, readonly = false, activeSid = null, defaultCwd = '';
 const perms = new Map();
 
-function setStatus(state) {
-  dot.className = state === 'busy' || state === 'starting' ? 'busy' : state === 'ready' ? 'on' : '';
+function sendObj(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+function show(view) {
+  for (const id of ['#login', '#listView', '#chatView']) $(id).classList.toggle('hidden', id !== view);
 }
-function scroll() { msgs.scrollTop = msgs.scrollHeight; }
-function add(el) { msgs.appendChild(el); scroll(); return el; }
+function setStatus(state) {
+  const cls = state === 'busy' || state === 'starting' ? 'busy' : state === 'ready' ? 'on' : '';
+  $('#dot').className = cls;
+}
+function scroll() { const m = $('#msgs'); m.scrollTop = m.scrollHeight; }
+function add(el) { $('#msgs').appendChild(el); scroll(); return el; }
 function sys(text) { const d = document.createElement('div'); d.className = 'sys'; d.textContent = text; return add(d); }
-
 function endStream() { cur = null; }
+function shortCwd(c) { const p = String(c || '').split(/[\\/]/).filter(Boolean); return p.length >= 2 ? '…/' + p.slice(-2).join('/') : String(c || ''); }
+function ago(ms) {
+  const d = Date.now() - ms; if (!ms) return '';
+  if (d < 60000) return '刚刚'; if (d < 3600000) return Math.floor(d / 60000) + ' 分钟前';
+  if (d < 86400000) return Math.floor(d / 3600000) + ' 小时前'; return Math.floor(d / 86400000) + ' 天前';
+}
 
-function render(ev) {
+function renderSessions(ev) {
+  const box = $('#sessions'); box.textContent = '';
+  const items = ev.items || [];
+  if (!items.length) { const d = document.createElement('div'); d.className = 'sys'; d.textContent = '没有找到会话'; box.appendChild(d); return; }
+  for (const it of items) {
+    const row = document.createElement('div'); row.className = 'sess';
+    const main = document.createElement('div'); main.className = 'main';
+    const name = document.createElement('div'); name.className = 'name'; name.textContent = it.name || ('会话 ' + String(it.session_id).slice(0, 8));
+    const sub = document.createElement('div'); sub.className = 'sub'; sub.textContent = shortCwd(it.cwd) + (it.updated_at ? ' · ' + ago(it.updated_at) : '');
+    main.appendChild(name); main.appendChild(sub); row.appendChild(main);
+    const tag = document.createElement('span');
+    if (it.owner === 'remote') { tag.className = 'tag remote'; tag.textContent = it.status === 'busy' ? '手机控制中 · 运行' : '手机控制中'; }
+    else if (it.live) { tag.className = 'tag ' + (it.status === 'busy' ? 'busy' : 'idle'); tag.textContent = (it.owner === 'desktop' ? '桌面端' : '终端') + (it.status === 'busy' ? ' · 运行中' : ' · 空闲'); }
+    else { tag.className = 'tag'; tag.textContent = '历史'; }
+    row.appendChild(tag);
+    if (it.live && it.owner !== 'remote') {
+      const b = document.createElement('button'); b.textContent = '续接'; b.className = 'p';
+      b.onclick = (e) => { e.stopPropagation(); sendObj({ type: 'attach_session', session_id: it.session_id, fork: true }); };
+      row.appendChild(b);
+    }
+    row.onclick = () => sendObj({ type: 'attach_session', session_id: it.session_id });
+    box.appendChild(row);
+  }
+}
+
+function applyAttached(ev) {
+  attached = true; readonly = !!ev.readonly; activeSid = ev.session_id || null; endStream();
+  $('#msgs').textContent = ''; perms.clear();
+  show('#chatView');
+  $('#title').textContent = ev.name || 'Claude 远程';
+  $('#meta').textContent = shortCwd(ev.cwd) + (ev.model ? ' · ' + ev.model : '');
+  setStatus(ev.busy ? 'busy' : 'ready');
+  $('#mode').value = ev.permission_mode || 'default';
+  $('#mode').style.display = readonly ? 'none' : '';
+  $('#int').style.display = readonly ? 'none' : '';
+  $('#robar').style.display = readonly ? 'flex' : 'none';
+  $('#in').disabled = readonly; $('#send').disabled = readonly;
+  $('#in').placeholder = readonly ? '只读镜像：点上方「在手机续接」后在手机输入' : '输入消息，Enter 发送，Shift+Enter 换行';
+  if (ev.pending) for (const p of ev.pending) render(p);
+}
+
+function renderPerm(ev) {
+  if (perms.has(ev.request_id)) return;
+  endStream();
+  const d = document.createElement('div'); d.className = 'perm';
+  const title = document.createElement('div');
+  if (ev.kind === 'question') title.innerHTML = '<b>❓ Claude 想问你几个问题</b>';
+  else if (ev.kind === 'plan') title.innerHTML = '<b>📋 计划等待批准</b>';
+  else title.innerHTML = '<b></b> 请求执行';
+  if (ev.kind !== 'question' && ev.kind !== 'plan') title.querySelector('b').textContent = ev.tool_name;
+  d.appendChild(title);
+  const btns = document.createElement('div'); btns.className = 'btns';
+  const done = (text) => { btns.textContent = text; };
+
+  if (ev.kind === 'question') {
+    const answers = {}; const qEls = [];
+    (ev.questions || []).forEach((q) => {
+      const qd = document.createElement('div'); qd.className = 'q';
+      const h = document.createElement('div'); h.className = 'qh'; h.textContent = q.header || '问题'; qd.appendChild(h);
+      const t = document.createElement('div'); t.className = 's'; t.textContent = q.question; qd.appendChild(t);
+      const opts = document.createElement('div'); opts.className = 'opts';
+      const selected = new Set();
+      (q.options || []).forEach((o) => {
+        const b = document.createElement('button'); b.className = 'opt'; b.textContent = o.label; b.title = o.description || '';
+        b.onclick = () => {
+          if (q.multiSelect) { if (selected.has(o.label)) selected.delete(o.label); else selected.add(o.label); b.classList.toggle('sel', selected.has(o.label)); }
+          else { selected.clear(); selected.add(o.label); opts.querySelectorAll('.opt').forEach(x => x.classList.remove('sel')); b.classList.add('sel'); }
+          answers[q.question] = [...selected].join(', ');
+        };
+        opts.appendChild(b);
+      });
+      qd.appendChild(opts); d.appendChild(qd); qEls.push(q);
+    });
+    const submit = document.createElement('button'); submit.className = 'p'; submit.textContent = '提交回答';
+    submit.onclick = () => {
+      if (qEls.some((q) => !answers[q.question])) { alert('还有问题未回答'); return; }
+      sendObj({ type: 'permission_response', request_id: ev.request_id, allow: true, answers });
+      done('已回答 ✓');
+    };
+    btns.appendChild(submit);
+  } else if (ev.kind === 'plan') {
+    const pre = document.createElement('div'); pre.className = 'plan'; pre.textContent = ev.plan || ''; d.appendChild(pre);
+    const a = document.createElement('button'); a.className = 'p'; a.textContent = '批准并开始执行';
+    a.onclick = () => { sendObj({ type: 'permission_response', request_id: ev.request_id, allow: true }); done('已批准 ✓'); };
+    btns.appendChild(a);
+  } else {
+    const s = document.createElement('div'); s.className = 's'; s.textContent = (ev.description ? ev.description + ' — ' : '') + (ev.summary || ''); d.appendChild(s);
+    if (ev.detail) { const dd = document.createElement('div'); dd.className = 'd'; dd.textContent = ev.detail; d.appendChild(dd); }
+    const a = document.createElement('button'); a.className = 'p'; a.textContent = '允许';
+    a.onclick = () => { sendObj({ type: 'permission_response', request_id: ev.request_id, allow: true }); done('已允许 ✓'); };
+    btns.appendChild(a);
+    if (ev.has_suggestions) {
+      const al = document.createElement('button'); al.textContent = '始终允许';
+      al.onclick = () => { sendObj({ type: 'permission_response', request_id: ev.request_id, allow: true, use_suggestions: true }); done('已允许并记住 ✓'); };
+      btns.appendChild(al);
+    }
+  }
+  const x = document.createElement('button'); x.className = 'd'; x.textContent = ev.kind === 'question' ? '跳过' : '拒绝';
+  x.onclick = () => { sendObj({ type: 'permission_response', request_id: ev.request_id, allow: false }); done('已拒绝 ✗'); };
+  btns.appendChild(x);
+  d.appendChild(btns);
+  perms.set(ev.request_id, d);
+  add(d);
+}
+
+function render(ev, replay) {
   switch (ev.type) {
     case 'hello':
-      meta.textContent = (ev.name ? ev.name + ' · ' : '') + `${ev.cwd} · ${ev.model || '?'}`;
-      if (ev.pending) for (const p of ev.pending) render({ ...p, type: 'permission_request' });
-      if (ev.readonly) { $('#in').disabled = true; $('#in').placeholder = '只读镜像：请在桌面端 App 输入'; $('#send').disabled = true; $('#mode').style.display = 'none'; $('#new').style.display = 'none'; $('#int').style.display = 'none'; }
+      defaultCwd = ev.default_cwd || ev.cwd || '';
+      show('#listView');
+      break;
+    case 'sessions':
+      if (!attached || !$('#chatView').classList.contains('hidden')) renderSessions(ev);
+      if (attached && $('#listView').classList.contains('hidden')) renderSessions(ev);
+      break;
+    case 'attached':
+      applyAttached(ev);
       break;
     case 'history':
       endStream();
-      for (const item of ev.items || []) render({ ...item, replay: true });
+      for (const item of ev.items || []) render(item, true);
       break;
     case 'session':
-      meta.textContent = `${ev.cwd} · ${ev.model || '?'} · ${ev.permission_mode || ''}`;
-      $('#mode').value = ev.permission_mode || 'default';
+      if (ev.session_id) activeSid = ev.session_id;
+      $('#title').textContent = ev.name || 'Claude 远程';
+      $('#meta').textContent = shortCwd(ev.cwd) + (ev.model ? ' · ' + ev.model : '');
+      if (ev.permission_mode) $('#mode').value = ev.permission_mode;
       break;
-    case 'status': setStatus(ev.state); if (ev.state === 'exited') { endStream(); sys('Claude 进程已退出 (code ' + ev.code + ')'); } break;
+    case 'status':
+      setStatus(ev.state);
+      if (ev.state === 'exited') { endStream(); sys('Claude 进程已退出' + (ev.code != null ? ' (code ' + ev.code + ')' : '')); }
+      break;
     case 'user': { endStream(); const d = document.createElement('div'); d.className = 'm user'; d.textContent = ev.text; add(d); break; }
     case 'delta': {
       if (ev.kind === 'thinking') {
         if (!cur || cur.kind !== 'thinking') { cur = { kind: 'thinking', el: add(Object.assign(document.createElement('div'), { className: 'thinking' })) }; cur.el.textContent = '思考: '; }
-        cur.el.textContent += ev.text;
+        cur.el.textContent = replay ? ('思考: ' + ev.text) : (cur.el.textContent + ev.text);
       } else {
         if (!cur || cur.kind !== 'text') { cur = { kind: 'text', el: add(Object.assign(document.createElement('div'), { className: 'm assistant' })) }; cur.el.textContent = ''; }
-        cur.el.textContent += ev.text;
+        cur.el.textContent = replay ? ev.text : (cur.el.textContent + ev.text);
       }
       scroll(); break;
     }
     case 'tool_use': {
       endStream();
       const d = document.createElement('div'); d.className = 'm tool';
-      d.innerHTML = `<b></b>`;
-      d.firstChild.textContent = ev.name;
+      const b = document.createElement('b'); b.textContent = ev.name; d.appendChild(b);
       d.appendChild(document.createTextNode(' ' + (ev.summary || '')));
-      d.dataset.id = ev.id;
-      add(d); break;
+      d.dataset.id = ev.id; add(d); break;
     }
     case 'tool_result': {
-      const t = msgs.querySelector(`.tool[data-id="${CSS.escape(ev.tool_use_id || '')}"] .r`) || (() => {
+      const t = $('#msgs').querySelector(`.tool[data-id="${CSS.escape(ev.tool_use_id || '')}"] .r`) || (() => {
         const d = document.createElement('div'); d.className = 'm tool'; add(d); const r = document.createElement('div'); r.className = 'r'; d.appendChild(r); return r;
       })();
       t.textContent = (ev.is_error ? '✗ ' : '✓ ') + (ev.preview || '') + (ev.truncated ? ' …' : '');
       scroll(); break;
     }
-    case 'permission_request': {
-      if (perms.has(ev.request_id)) break;
-      endStream();
-      const d = document.createElement('div'); d.className = 'perm';
-      d.innerHTML = `<div><b></b> 请求执行</div><div class="s"></div><div class="btns"><button class="p a">允许</button><button class="d x">拒绝</button></div>`;
-      d.querySelector('b').textContent = ev.tool_name;
-      d.querySelector('.s').textContent = (ev.description ? ev.description + ' — ' : '') + (ev.summary || '');
-      const btns = d.querySelector('.btns');
-      d.querySelector('.a').onclick = () => { ws.send(JSON.stringify({ type: 'permission_response', request_id: ev.request_id, allow: true })); btns.textContent = '已允许'; };
-      d.querySelector('.x').onclick = () => { ws.send(JSON.stringify({ type: 'permission_response', request_id: ev.request_id, allow: false })); btns.textContent = '已拒绝'; };
-      perms.set(ev.request_id, d);
-      add(d); break;
-    }
+    case 'permission_request': renderPerm(ev); break;
     case 'permission_resolved': {
       const d = perms.get(ev.request_id); if (!d) break;
       const btns = d.querySelector('.btns');
-      if (btns) btns.textContent = ev.expired ? '已过期（进程退出）' : ev.allow ? '已在其他端允许' : '已在其他端拒绝';
+      if (btns && btns.querySelector('button')) btns.textContent = ev.expired ? '已过期（进程退出）' : ev.allow ? '已在其他端允许' : '已在其他端拒绝';
       break;
     }
     case 'turn_end': {
@@ -149,7 +297,8 @@ function render(ev) {
       if (ev.cost_usd != null) parts.push(`$${ev.cost_usd.toFixed(4)}`);
       if (ev.duration_ms != null) parts.push(`${(ev.duration_ms / 1000).toFixed(1)}s`);
       if (ev.is_error) parts.push('错误');
-      if (parts.length) sys('本轮结束 · ' + parts.join(' · '));
+      if (ev.result) sys('错误: ' + String(ev.result).slice(0, 300));
+      sys(parts.length ? '—— 本轮结束 · ' + parts.join(' · ') + ' ——' : '—— 本轮结束 ——');
       break;
     }
     case 'notice': sys(ev.text); break;
@@ -163,30 +312,28 @@ function connect() {
   if (!url || !token) { $('#loginErr').textContent = '请填写地址和令牌'; return; }
   $('#loginErr').textContent = '';
   try { ws = new WebSocket(url); } catch (e) { $('#loginErr').textContent = '地址无效'; return; }
-  ws.onopen = () => { ws.send(JSON.stringify({ type: 'auth', token })); };
-  ws.onmessage = e => { let m; try { m = JSON.parse(e.data); } catch { return; } if (m.type === 'auth_failed') { render(m); ws.close(); return; } render(m); };
-  ws.onclose = () => { if (!perms.size) {} sys('连接已断开'); setStatus(''); };
+  ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', token }));
+  ws.onmessage = (e) => { let m; try { m = JSON.parse(e.data); } catch { return; } if (m.type === 'auth_failed') { render(m); ws.close(); return; } render(m); };
+  ws.onclose = () => { setStatus(''); if (attached) sys('连接已断开'); };
   ws.onerror = () => { $('#loginErr').textContent = '无法连接，请检查地址/网络'; };
 }
 
-$('#go').onclick = () => {
-  // 先连上收到 hello 后才切换到主界面
-  const origRender = ws;
-  connect();
-  setTimeout(() => { if (ws && ws.readyState === 1) { $('#login').classList.add('hidden'); $('#main').classList.remove('hidden'); } }, 300);
-  ws && (ws.addEventListener('message', e => { try { if (JSON.parse(e.data).type === 'hello') { $('#login').classList.add('hidden'); $('#main').classList.remove('hidden'); } } catch {} }));
+$('#go').onclick = connect;
+$('#refresh').onclick = () => sendObj({ type: 'list_sessions' });
+$('#newSess').onclick = () => {
+  const cwd = prompt('新会话的工作目录：', defaultCwd || '');
+  if (cwd != null) sendObj({ type: 'new_session', cwd: cwd.trim() });
 };
+$('#back').onclick = () => { attached = false; show('#listView'); sendObj({ type: 'list_sessions' }); };
+$('#fork').onclick = () => { if (activeSid) sendObj({ type: 'attach_session', session_id: activeSid, fork: true }); };
 function send() {
   const t = $('#in').value.trim(); if (!t || !ws || ws.readyState !== 1) return;
-  ws.send(JSON.stringify({ type: 'user_message', text: t })); $('#in').value = '';
+  sendObj({ type: 'user_message', text: t }); $('#in').value = '';
 }
 $('#send').onclick = send;
 $('#in').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } };
-$('#mode').onchange = e => ws && ws.send(JSON.stringify({ type: 'set_permission_mode', mode: e.target.value }));
-$('#new').onclick = () => ws && ws.send(JSON.stringify({ type: 'new_session' }));
-$('#int').onclick = () => ws && ws.send(JSON.stringify({ type: 'interrupt' }));
-
-dot = $('#dot'); meta = $('#meta'); msgs = $('#msgs');
+$('#mode').onchange = e => sendObj({ type: 'set_permission_mode', mode: e.target.value });
+$('#int').onclick = () => sendObj({ type: 'interrupt' });
 </script>
 </body>
 </html>
