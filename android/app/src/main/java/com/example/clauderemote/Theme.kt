@@ -6,7 +6,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * 运行时主题：颜色令牌取自 Paseo 的内置主题（paseo / zinc / midnight / claude 深色 + 浅色）。
+ * 运行时主题：深色为主 + 浅色。强调色不再使用绿色：默认「石墨蓝」，另有锌灰 / 午夜蓝 / Claude 暖橙 / 浅色（暖橙强调）。
  * MainActivity 里的 color(R.color.x) 会先查当前主题的映射表，所以切换主题只需重建界面。
  */
 class ThemePalette(
@@ -23,18 +23,19 @@ class ThemePalette(
     companion object {
         private fun h(hex: Int): Int = (0xFF000000.toInt() or hex)
 
-        // 深色主题共用状态色（Paseo 的 status 色在深色下不变）
-        private const val OK_D = 0x6CB17B; private const val WARN_D = 0xC09664; private const val ERR_D = 0xD8847B
+        // 状态色（只用在状态点/提示，不当作主题强调色）
+        private const val OK_D = 0x6CB17B; private const val WARN_D = 0xC09664; private const val ERR_D = 0xE0857B
         private const val DOT_OK_D = 0x35C264; private const val DOT_WARN_D = 0xDB932E; private const val DOT_RUN_D = 0x5CAAF6
 
-        val PASEO = ThemePalette(
-            "paseo", "Paseo 深绿", false,
-            h(0x181B1A), h(0x1E2120), h(0x272A29), h(0x434645), h(0x141716),
-            h(0xFAFAFA), h(0xA1A5A4), h(0x717574),
-            h(0x20744A), h(0x7CCBA0), h(0xFFFFFF), h(0xC64F43),
+        /** 默认：石墨蓝（冷调深色 + 钴蓝强调）。 */
+        val INK = ThemePalette(
+            "ink", "石墨蓝", false,
+            h(0x12151A), h(0x181C23), h(0x20252E), h(0x3A4250), h(0x0D1015),
+            h(0xF7F8FA), h(0x9BA3B0), h(0x687080),
+            h(0x4E7CF6), h(0x93B4FF), h(0xFFFFFF), h(0xD14F4F),
             h(OK_D), h(WARN_D), h(ERR_D),
             h(DOT_OK_D), h(DOT_WARN_D), h(DOT_RUN_D),
-            h(0x202322), h(0x252827), h(0x313332),
+            h(0x232936), h(0x2C3443), h(0x3A4250),
         )
         val ZINC = ThemePalette(
             "zinc", "锌灰", false,
@@ -65,16 +66,16 @@ class ThemePalette(
         )
         val LIGHT = ThemePalette(
             "light", "浅色", true,
-            h(0xFFFFFF), h(0xFAFAFA), h(0xF4F4F5), h(0xE4E4E7), h(0xF4F4F5),
-            h(0x1A1A1E), h(0x71717A), h(0xA1A1AA),
-            h(0x20744A), h(0x239956), h(0xFFFFFF), h(0xB04138),
+            h(0xFFFFFF), h(0xFAFAFA), h(0xF2F3F5), h(0xE2E5EA), h(0xF4F5F7),
+            h(0x1A1A1E), h(0x6E7480), h(0x9AA0AA),
+            h(0xD97757), h(0xE8926F), h(0xFFFFFF), h(0xB04138),
             h(0x3E8E52), h(0x9A6B1F), h(0xB04138),
             h(0x2FA653), h(0xD08A1E), h(0x3B82F6),
-            h(0xECECEE), h(0xE4E4E7), h(0xD0D0D3),
+            h(0xE8EAEE), h(0xE2E5EA), h(0xC6CAD2),
         )
 
-        val ALL: List<ThemePalette> = listOf(PASEO, ZINC, MIDNIGHT, CLAUDE, LIGHT)
-        fun byId(id: String?): ThemePalette = ALL.firstOrNull { it.id == id } ?: PASEO
+        val ALL: List<ThemePalette> = listOf(INK, ZINC, MIDNIGHT, CLAUDE, LIGHT)
+        fun byId(id: String?): ThemePalette = ALL.firstOrNull { it.id == id } ?: INK
     }
 }
 
@@ -86,7 +87,9 @@ object Prefs {
     const val THEME = "theme"                 // 主题 id
     const val THINKING = "thinking"           // full | collapsed | hidden
     const val SHOW_META = "show_meta"         // 每轮用时 / 费用
-    const val SHOW_TOOL_RESULT = "show_tool_result" // 工具结果摘要
+    const val SHOW_TOOL_RESULT = "show_tool_result" // 工具结果摘要（已展开时的内容）
+    const val SHOW_FORK_BUTTON = "show_fork_button" // 输入框上方「续接副本」条（默认关闭）
+    const val TOOL_EXPANDED = "tool_expanded" // 工具调用默认展开
 
     fun settings(ctx: Context): SharedPreferences = ctx.getSharedPreferences(SETTINGS, Context.MODE_PRIVATE)
 

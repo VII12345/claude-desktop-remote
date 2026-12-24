@@ -67,18 +67,86 @@ class MainActivity : Activity() {
     private var serverPlatform = ""
 
     // 设置
-    private var palette: ThemePalette = ThemePalette.PASEO
+    private var palette: ThemePalette = ThemePalette.INK
     private val paletteMap = HashMap<Int, Int>()
     private var thinkingMode = "collapsed"   // full | collapsed | hidden
     private var showMeta = true
     private var showToolResult = true
+    private var showForkButton = false       // 输入框上方「续接副本」条（默认关闭，可在设置里打开）
+    private var toolDefaultExpanded = false  // 工具调用行默认展开
     private var settingsReturnScreen = "list"
 
-    // 尺寸
+    // 尺寸（竖屏/横屏切换时会重算并重建界面）
     private var screenW = 0
+    private var screenH = 0
     private var listW = 0
     private var chatW = 0
     private var loginW = 0
+
+    // 会话列表 / 侧栏数据
+    private var lastSessionsItems: JSONArray? = null
+    private var lastSections: JSONArray? = null
+    private var lastGroups: JSONArray? = null
+    private var projects: JSONArray? = null
+    private var drawerCollapsed = HashSet<String>()
+    private var listCollapsed = HashSet<String>()
+    private var showArchived = false
+
+    // 模型 / 思考强度 / 上下文等会话元信息
+    private var models: JSONArray? = null
+    private var efforts: List<String> = listOf("low", "medium", "high", "xhigh", "max")
+    private var defaultEffort = "high"
+    private var defaultModel = "claude-fable-5[1m]"
+    private var sessionModel = ""
+    private var sessionModelName = ""
+    private var sessionEffort = ""
+    private var sessionUltracode = false
+    private var sessionProject = ""
+    private var sessionGroupName = ""
+    private var sessionPinned = false
+    private var sessionArchived = false
+    private var sessionName = ""
+    private var sessionCwd = ""
+    private var sessionEnv = ""
+    private var canChangeModel = false
+    private var canChangeEffort = false
+    private var gitInfo: JSONObject? = null
+    private var filesInfo: JSONObject? = null
+    private var fileView: JSONObject? = null
+    private var contextInfo: JSONObject? = null
+
+    // 附件（待发送）：每项 {name, mime, kind, data(base64)}
+    private val attachments = ArrayList<JSONObject>()
+    private val PICK_FILE = 4101
+    private val TAKE_PHOTO = 4102
+    private val PICK_IMAGE = 4103
+    private var pendingCamUri: android.net.Uri? = null
+    private var pendingCamName: String = ""
+
+    // 侧聊状态
+    private var sideChatOpen = false
+    private var sideChatPending = ""
+    private val sideChatHistory = ArrayList<JSONObject>()
+    private var sideChatBox: LinearLayout? = null
+    private var sideChatInput: EditText? = null
+    private var sideChatBusy = false
+    private var sideChatSeq = 0
+
+    // 抽屉 / 右侧面板引用
+    private var drawerScrim: FrameLayout? = null
+    private var drawerBox: LinearLayout? = null
+    private var drawerSessions: LinearLayout? = null
+    private var rightScrim: FrameLayout? = null
+    private var rightPanel: LinearLayout? = null
+    private var rightBody: LinearLayout? = null
+    private var rightTab = "context"   // files | git | context | actions
+    private var attachRow: LinearLayout? = null
+    private var chipsRow: LinearLayout? = null
+    private var chipFolder: TextView? = null
+    private var chipLocation: TextView? = null
+    private var chipBranch: TextView? = null
+    private var chipModel: TextView? = null
+    private var chipContext: TextView? = null
 
     // 登录页
     private lateinit var loginView: LinearLayout
@@ -120,10 +188,37 @@ class MainActivity : Activity() {
     private var textBubble: TextView? = null
     private var thinkText: TextView? = null
     private var thinkRow: LinearLayout? = null
+    private var lastToolId: String = ""
     private val toolResults = HashMap<String, TextView>()
     private val toolRows = HashMap<String, LinearLayout>()
+    private val toolViews = HashMap<String, ToolRow>()
     private val permCards = HashMap<String, LinearLayout>()
     private val permActions = HashMap<String, FlowLayout>()
+
+    /** 可折叠的工具调用行：头部单行（图标 + 名称 + 摘要 + 箭头），点开显示输入/输出全文。 */
+    private inner class ToolRow(val id: String, val root: LinearLayout, val head: LinearLayout, val arrow: ImageView, val body: LinearLayout, val inputView: TextView, val resultView: TextView, val resultLabel: TextView) {
+        var expanded = false
+        var input = ""
+        var result = ""
+        var isError = false
+        var hasResult = false
+        fun applyExpanded(v: Boolean) {
+            expanded = v
+            body.visibility = if (v) View.VISIBLE else View.GONE
+            arrow.animate().rotation(if (v) 180f else 0f).setDuration(160).start()
+        }
+        fun refresh() {
+            inputView.visibility = if (input.isNotEmpty()) View.VISIBLE else View.GONE
+            inputView.text = input
+            val showRes = hasResult && (showToolResult || isError)
+            resultLabel.visibility = if (showRes) View.VISIBLE else View.GONE
+            resultView.visibility = if (showRes) View.VISIBLE else View.GONE
+            if (showRes) {
+                resultView.text = result
+                resultView.setTextColor(if (isError) color(R.color.err) else color(R.color.muted))
+            }
+        }
+    }
     // 与桌面端权限模式列表一致（顺序按桌面端菜单）：default / auto / acceptEdits / plan / dontAsk / bypassPermissions
     private val modes = listOf("default", "auto", "acceptEdits", "plan", "dontAsk", "bypassPermissions")
     private val modeLabels = listOf("默认审批", "自动判断", "接受编辑", "计划模式", "不询问", "绕过权限")
@@ -184,35 +279,67 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val sp = Prefs.settings(this)
-        applyPalette(sp.getString(Prefs.THEME, ThemePalette.PASEO.id) ?: ThemePalette.PASEO.id)
+        applyPalette(sp.getString(Prefs.THEME, ThemePalette.INK.id) ?: ThemePalette.INK.id)
         thinkingMode = sp.getString(Prefs.THINKING, "collapsed") ?: "collapsed"
         showMeta = sp.getBoolean(Prefs.SHOW_META, true)
         showToolResult = sp.getBoolean(Prefs.SHOW_TOOL_RESULT, true)
-        screenW = resources.displayMetrics.widthPixels
-        val screenDp = (screenW / resources.displayMetrics.density).toInt()
-        listW = minOf(screenDp, 760)
-        chatW = minOf(screenDp, 900)
-        loginW = minOf(screenDp - 48, 400)
+        showForkButton = sp.getBoolean(Prefs.SHOW_FORK_BUTTON, false)
+        toolDefaultExpanded = sp.getBoolean(Prefs.TOOL_EXPANDED, false)
+        computeSizes()
         setContentView(buildUi())
         applySystemBars()
         val prefs = getSharedPreferences("conn", Context.MODE_PRIVATE)
         urlEdit.setText(prefs.getString("url", ""))
         tokenEdit.setText(prefs.getString("token", ""))
+        // 上次连接过：直接尝试重连（免去每次打开 App 都手点）
+        if (urlEdit.text.isNotEmpty() && tokenEdit.text.isNotEmpty() && intent?.getBooleanExtra("stay_list", false) != true) {
+            if (savedInstanceState == null && !wantConnected) {
+                // 仅在首次启动且之前成功连接过时自动连（用共享偏好里的 last_ok 标记）
+                if (getSharedPreferences("conn", MODE_PRIVATE).getBoolean("last_ok", false)) startConnect()
+            }
+        }
     }
 
-    /** 切换主题后原地重建界面：保留连接与当前会话（聊天页会重新向服务端要一次 attached/history）。 */
-    private fun rebuildUi() {
+    /** 尺寸随屏幕方向重算：竖屏手机下 listW = 屏宽 - 8dp、chatW = 屏宽；宽屏（平板/横屏）仍居中限宽。 */
+    private fun computeSizes() {
+        val dm = resources.displayMetrics
+        screenW = dm.widthPixels
+        screenH = dm.heightPixels
+        val wDp = (screenW / dm.density).toInt()
+        val portrait = screenH > screenW
+        if (portrait && wDp < 600) {
+            listW = maxOf(wDp - 4, 300)
+            chatW = wDp
+            loginW = maxOf(wDp - 48, 240)
+        } else {
+            listW = minOf(wDp, 760)
+            chatW = minOf(wDp, 900)
+            loginW = minOf(wDp - 48, 400)
+        }
+    }
+
+    /** 方向变化（configChanges 拦截了重建）：重算尺寸并原地重建界面，保留连接与当前会话。 */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        computeSizes()
+        rebuildUi(keepScreen = true)
+    }
+
+    /** 切换主题/旋转屏幕后原地重建界面：保留连接与当前会话（聊天页会重新向服务端要一次 attached/history）。 */
+    private fun rebuildUi(keepScreen: Boolean = false) {
         val prevScreen = screen
         val prevSid = activeSid
         val url = urlEdit.text.toString()
         val tok = tokenEdit.text.toString()
-        applyPalette(Prefs.settings(this).getString(Prefs.THEME, ThemePalette.PASEO.id) ?: ThemePalette.PASEO.id)
+        computeSizes()
+        applyPalette(Prefs.settings(this).getString(Prefs.THEME, ThemePalette.INK.id) ?: ThemePalette.INK.id)
         setContentView(buildUi())
         applySystemBars()
         urlEdit.setText(url)
         tokenEdit.setText(tok)
         screen = "login"
         showScreen("login")
+        drawerScrim = null; rightScrim = null
         when {
             prevScreen == "chat" && prevSid.isNotEmpty() && authed -> {
                 activeSid = prevSid
@@ -233,10 +360,39 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
         if (overlay != null) { hideOverlay(); return }
+        if (rightScrim != null) { closeRightPanel(); return }
+        if (drawerScrim != null) { closeDrawer(); return }
         if (screen == "chat") { goToList(); return }
         if (screen == "settings") { closeSettings(); return }
         @Suppress("DEPRECATION")
         super.onBackPressed()
+    }
+
+    // ---------------------------------------------------------------- 动画小工具
+    /** 淡入：新加入的消息 / 气泡 / 工具行（桌面端那种轻微上浮）。 */
+    private fun fadeIn(v: View, dy: Float = 12f, delay: Long = 0) {
+        v.alpha = 0f
+        v.translationY = dpf(dy)
+        v.animate().alpha(1f).translationY(0f).setStartDelay(delay).setDuration(220).setInterpolator(android.view.animation.DecelerateInterpolator(1.6f)).start()
+    }
+
+    /** 从左侧滑入（抽屉）。 */
+    private fun slideInFromLeft(v: View) {
+        v.translationX = -dpf(340f)
+        v.animate().translationX(0f).setDuration(240).setInterpolator(android.view.animation.DecelerateInterpolator(1.5f)).start()
+    }
+
+    /** 从右侧滑入（右侧面板 / 弹层）。 */
+    private fun slideInFromRight(v: View, width: Int) {
+        v.translationX = width.toFloat()
+        v.animate().translationX(0f).setDuration(240).setInterpolator(android.view.animation.DecelerateInterpolator(1.5f)).start()
+    }
+
+    /** 弹层卡片：缩放 + 淡入。 */
+    private fun popIn(v: View) {
+        v.alpha = 0f
+        v.scaleX = 0.94f; v.scaleY = 0.94f
+        v.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180).setInterpolator(android.view.animation.DecelerateInterpolator(1.8f)).start()
     }
 
     // ---------------------------------------------------------------- 绘图工具（Paseo 令牌）
@@ -333,6 +489,7 @@ class MainActivity : Activity() {
         val root = FrameLayout(this)
         rootHost = root
         overlay = null
+        drawerScrim = null; rightScrim = null
         root.setBackgroundColor(color(R.color.bg))
         loginView = buildLogin()
         listView = buildList()
@@ -348,13 +505,20 @@ class MainActivity : Activity() {
         return root
     }
 
+    /** 抽屉 / 右侧面板都挂在 rootHost 最上层；showScreen 会清掉旧引用。 */
+    private fun rootOfViews(): FrameLayout = rootHost
+
     private fun showScreen(s: String) {
         hideOverlay()
+        closeDrawer(instant = true)
+        closeRightPanel(instant = true)
         screen = s
         loginView.visibility = if (s == "login") View.VISIBLE else View.GONE
         listView.visibility = if (s == "list") View.VISIBLE else View.GONE
         chatView.visibility = if (s == "chat") View.VISIBLE else View.GONE
         settingsHost.visibility = if (s == "settings") View.VISIBLE else View.GONE
+        val target = when (s) { "login" -> loginView; "list" -> listView; "chat" -> chatView; "settings" -> settingsHost; else -> null }
+        if (target != null) { target.alpha = 0f; target.animate().alpha(1f).setDuration(180).start() }
     }
 
     private fun editField(hint: String, numeric: Boolean = false): EditText =
@@ -405,28 +569,33 @@ class MainActivity : Activity() {
         return box
     }
 
+    /** 会话列表顶栏的菜单：展开/收起左侧抽屉（桌面端分组），以及打开/关闭已归档。 */
     private fun buildList(): FrameLayout {
         val rootWrap = FrameLayout(this)
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        // 顶栏：品牌 + 刷新
+        // 顶栏：左侧抽屉按钮 + 品牌 + 归档切换 + 刷新 + 新建
         val headerWrap = FrameLayout(this)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(8), dp(8), dp(8), dp(8))
         }
+        header.addView(iconBtn(R.drawable.ic_menu, color(R.color.text)) { toggleDrawer() })
         val logo = FrameLayout(this).apply {
             background = rounded(color(R.color.accent), 9)
-            addView(icon(R.drawable.ic_spark, 16, onAccent()), FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
+            addView(icon(R.drawable.ic_spark, 15, onAccent()), FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER))
         }
-        header.addView(logo, lp(width = 28, height = 28))
-        header.addView(text("Claude 远程", 18f, color(R.color.text), bold = true), lp(start = 10))
+        header.addView(logo, lp(start = 4, width = 26, height = 26))
+        header.addView(text("Claude 远程", 17f, color(R.color.text), bold = true), lp(start = 8))
         header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        val archBtn = iconBtn(R.drawable.ic_archive, if (showArchived) color(R.color.accent_bright) else color(R.color.muted)) { showArchived = !showArchived; renderSessions(lastSessionsItems) }
+        archBtn.contentDescription = "已归档"
+        header.addView(archBtn)
+        header.addView(iconBtn(R.drawable.ic_refresh, color(R.color.muted)) { send(JSONObject().put("type", "list_sessions")); send(JSONObject().put("type", "list_projects")) })
         header.addView(iconBtn(R.drawable.ic_settings, color(R.color.muted)) { openSettings() })
-        header.addView(iconBtn(R.drawable.ic_refresh, color(R.color.muted)) { send(JSONObject().put("type", "list_sessions")) })
-        headerWrap.addView(header, fplp(listW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 8, start = 8, end = 8))
-        col.addView(headerWrap, LinearLayout.LayoutParams(-1, dp(60)))
+        headerWrap.addView(header, fplp(listW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 6, start = 0, end = 0))
+        col.addView(headerWrap, LinearLayout.LayoutParams(-1, dp(58)))
 
         val scroll = tidyScroll(ScrollView(this).apply { isFillViewport = true })
         val frame = FrameLayout(this)
@@ -434,35 +603,41 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), 0, dp(8), dp(16))
         }
-        frame.addView(sessionsBox, fplp(listW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 0, start = 8, end = 8))
+        frame.addView(sessionsBox, fplp(listW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 0, start = 0, end = 0))
         scroll.addView(frame, ViewGroup.LayoutParams(-1, -2))
         col.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         rootWrap.addView(col, FrameLayout.LayoutParams(-1, -1))
 
-        // 浮动"新建会话"按钮
+        // 浮动"新建会话"按钮（带轻微呼吸阴影动画）
         val fab = FrameLayout(this).apply {
             background = rippleCircle(color(R.color.accent))
             isClickable = true; isFocusable = true
-            elevation = dpf(4f)
+            elevation = dpf(6f)
             setOnClickListener { showNewSessionDialog() }
             addView(icon(R.drawable.ic_plus, 20, onAccent()), FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
         }
         val sideMargin = maxOf(dp(16), (screenW - dp(listW)) / 2 + dp(12))
-        rootWrap.addView(fab, fplp(48, 48, Gravity.BOTTOM or Gravity.END, bottom = 20, end = 0).apply { rightMargin = sideMargin })
+        rootWrap.addView(fab, fplp(52, 52, Gravity.BOTTOM or Gravity.END, bottom = 22, end = 0).apply { rightMargin = sideMargin })
         return rootWrap
     }
 
     private fun buildChat(): LinearLayout {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        // 顶栏：返回 + 标题列 + 状态点
+        // 顶栏：抽屉按钮（左侧会话记录）+ 标题列 + 状态点 + 右侧详情/操作按钮
         val headerWrap = FrameLayout(this)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(8), dp(16), dp(8))
+            setPadding(dp(2), dp(8), dp(4), dp(8))
         }
-        header.addView(iconBtn(R.drawable.ic_back, color(R.color.text)) { goToList() })
+        val drawerBtn = FrameLayout(this).apply {
+            background = rounded(color(R.color.surface2), 10, dp(1), color(R.color.border))
+            isClickable = true; isFocusable = true
+            setOnClickListener { toggleDrawer() }
+            addView(icon(R.drawable.ic_menu, 18, color(R.color.text)), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+        }
+        header.addView(drawerBtn, lp(start = 6, width = 36, height = 36))
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titleText = text("Claude 远程", 15f, color(R.color.text), medium = true).apply {
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setTextIsSelectable(false)
@@ -471,11 +646,18 @@ class MainActivity : Activity() {
         meta = text("未连接", 12f, color(R.color.muted)).apply {
             maxLines = 1; isSingleLine = true; ellipsize = TextUtils.TruncateAt.START; setTextIsSelectable(false)
         }
-        titleCol.addView(meta, lp(start = 8, width = -1))
-        header.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f))
+        titleCol.addView(meta, lp(start = 8, top = 2, width = -1))
+        header.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
         dot = View(this).apply { background = oval(color(R.color.extra_muted)) }
-        header.addView(dot, lp(start = 10, width = 8, height = 8))
-        headerWrap.addView(header, fplp(chatW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 6, start = 4))
+        header.addView(dot, lp(start = 2, end = 6, width = 8, height = 8))
+        val moreBtn = FrameLayout(this).apply {
+            background = rounded(color(R.color.surface2), 10, dp(1), color(R.color.border))
+            isClickable = true; isFocusable = true
+            setOnClickListener { openRightPanel("actions") }
+            addView(icon(R.drawable.ic_more, 18, color(R.color.text)), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+        }
+        header.addView(moreBtn, lp(end = 4, width = 36, height = 36))
+        headerWrap.addView(header, fplp(chatW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 4, start = 0, end = 0))
         col.addView(headerWrap, LinearLayout.LayoutParams(-1, dp(58)))
 
         // 消息区
@@ -489,11 +671,11 @@ class MainActivity : Activity() {
         msgScroll.addView(frame, ViewGroup.LayoutParams(-1, -2))
         col.addView(msgScroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        // 底部：只读提示 + 胶囊输入框
+        // 底部：只读提示（设置里开启时才显示）+ 附件预览 + 胶囊输入框 + 底部 chips
         val footerWrap = FrameLayout(this)
         val footer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(4), dp(8), dp(12))
+            setPadding(dp(8), dp(4), dp(8), dp(10))
         }
 
         roBar = LinearLayout(this).apply {
@@ -516,10 +698,23 @@ class MainActivity : Activity() {
         roBar.addView(roBarBtn)
         footer.addView(roBar, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
 
+        // 待发送附件预览条（横向可滚动的小卡片）
+        attachRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+            setPadding(dp(2), 0, dp(2), dp(8))
+        }
+        val attachScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(attachRow, ViewGroup.LayoutParams(-2, -2))
+        }
+        footer.addView(attachScroll, LinearLayout.LayoutParams(-1, -2))
+
         cbox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(8), dp(6))
-            background = rounded(color(R.color.panel), 24, dp(1), color(R.color.border))
+            setPadding(dp(8), dp(10), dp(8), dp(6))
+            background = rounded(color(R.color.panel), 26, dp(1), color(R.color.border))
+            elevation = dpf(2f)
         }
         input = EditText(this).apply {
             hint = "输入消息…"
@@ -527,12 +722,12 @@ class MainActivity : Activity() {
             setTextColor(color(R.color.text))
             textSize = 15f
             background = null
-            setPadding(0, 0, 0, 0)
+            setPadding(dp(8), 0, dp(8), 0)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             maxLines = 6
             minLines = 1
             setOnFocusChangeListener { _, has ->
-                cbox.background = rounded(color(R.color.panel), 24, dp(1), if (has) color(R.color.border_focus) else color(R.color.border))
+                cbox.background = rounded(color(R.color.panel), 26, dp(1), if (has) color(R.color.border_focus) else color(R.color.border))
             }
             tintInput(this)
         }
@@ -541,9 +736,17 @@ class MainActivity : Activity() {
         val toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(44)
-            setPadding(0, dp(2), dp(2), 0)
+            minimumHeight = dp(42)
+            setPadding(0, dp(2), 0, 0)
         }
+        // 加号：上传文件 / 拍照 / 图片（展开选择）
+        val plusBtn = FrameLayout(this).apply {
+            background = rippleCircle(color(R.color.surface2))
+            isClickable = true; isFocusable = true
+            setOnClickListener { showAttachMenu() }
+            addView(icon(R.drawable.ic_plus, 18, color(R.color.muted)), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+        }
+        toolbar.addView(plusBtn, lp(width = 34, height = 34))
         // 审批模式选择（点击弹菜单）
         modeBtn = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -556,7 +759,7 @@ class MainActivity : Activity() {
         modeLabel = closeable(text(modeLabels[0], 13f, color(R.color.muted)))
         modeBtn.addView(modeLabel)
         modeBtn.addView(icon(R.drawable.ic_chevron_down, 14, color(R.color.muted)), lp(start = 2))
-        toolbar.addView(modeBtn)
+        toolbar.addView(modeBtn, lp(start = 2))
         toolbar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
 
         // 中断（停止）圆钮：运行中才显示
@@ -580,6 +783,48 @@ class MainActivity : Activity() {
         cbox.addView(toolbar, LinearLayout.LayoutParams(-1, -2))
 
         footer.addView(cbox, LinearLayout.LayoutParams(-1, -2))
+
+        // 底部 chips（和 Claude 桌面端一致）：项目 · 位置 · 分支 · 模型/思考强度/Ultracode · 上下文用量，点击各自展开
+        val cRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(8), dp(2), 0)
+        }
+        chipsRow = cRow
+        fun chip(iconRes: Int, label: String, onClick: () -> Unit): TextView {
+            val tv = text(label, 12f, color(R.color.muted), medium = true).apply {
+                setOnClickListener { onClick() }
+                isClickable = true; isFocusable = true
+                setPadding(dp(9), dp(6), dp(9), dp(6))
+                background = rippleBg(color(R.color.surface2), 999, dp(1), color(R.color.border))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                maxWidth = dp(170)
+            }
+            val d = resources.getDrawable(iconRes, theme).mutate()
+            d.setTint(color(R.color.muted))
+            d.setBounds(0, 0, dp(13), dp(13))
+            tv.setCompoundDrawables(d, null, null, null)
+            tv.compoundDrawablePadding = dp(5)
+            return tv
+        }
+        chipFolder = chip(R.drawable.ic_folder, "项目", { openRightPanel("files") })
+        cRow.addView(chipFolder, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
+        chipLocation = chip(R.drawable.ic_server, "本地", { openRightPanel("actions") })
+        cRow.addView(chipLocation, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
+        chipBranch = chip(R.drawable.ic_git_branch, "branch", { openRightPanel("git"); send(JSONObject().put("type", "get_git")) })
+        cRow.addView(chipBranch, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
+        chipModel = chip(R.drawable.ic_spark_tiny, "模型", { showModelMenu() })
+        cRow.addView(chipModel, LinearLayout.LayoutParams(-2, -2).apply { rightMargin = dp(6) })
+        chipContext = chip(R.drawable.ic_gauge, "上下文 —", { openRightPanel("context"); send(JSONObject().put("type", "get_context_usage")) })
+        cRow.addView(chipContext, LinearLayout.LayoutParams(-2, -2))
+        val chipsScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            addView(cRow, ViewGroup.LayoutParams(-2, -2))
+        }
+        footer.addView(chipsScroll, LinearLayout.LayoutParams(-1, -2))
+
         footerWrap.addView(footer, fplp(chatW + 16, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 0))
         col.addView(footerWrap, LinearLayout.LayoutParams(-1, -2))
         return col
@@ -632,6 +877,915 @@ class MainActivity : Activity() {
         scrim.addView(card, FrameLayout.LayoutParams(menuW, -2, Gravity.TOP or Gravity.START).apply { leftMargin = left; topMargin = top })
         rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
         overlay = scrim
+        popIn(card)
+    }
+
+    // ---------------------------------------------------------------- 左侧抽屉（会话记录，按桌面端分组）
+    private fun toggleDrawer() {
+        if (drawerScrim != null) closeDrawer() else openDrawer()
+    }
+
+    private fun openDrawer() {
+        if (drawerScrim != null) return
+        closeRightPanel(instant = true)
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(if (palette.light) 0x66000000 else 0x99000000.toInt())
+            alpha = 0f
+            isClickable = true
+            setOnClickListener { closeDrawer() }
+        }
+        val panelW = minOf(screenW - dp(44), dp(330))
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(color(R.color.sidebar), 0, dp(1), color(R.color.border))
+            isClickable = true
+            setOnClickListener { }
+            setPadding(dp(10), dp(10), dp(10), dp(6))
+        }
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(6), dp(2), dp(8))
+        }
+        head.addView(icon(R.drawable.ic_menu, 16, color(R.color.accent_bright)), lp(end = 8, width = 16, height = 16))
+        head.addView(closeable(text("对话记录", 16f, color(R.color.text), medium = true)), LinearLayout.LayoutParams(0, -2, 1f))
+        head.addView(iconBtn(R.drawable.ic_refresh, color(R.color.muted), size = 34, iconSize = 17) { send(JSONObject().put("type", "list_sessions")) })
+        head.addView(iconBtn(R.drawable.ic_x, color(R.color.muted), size = 34, iconSize = 17) { closeDrawer() })
+        panel.addView(head, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(divider(), lp(width = -1, height = 1))
+        val sv = tidyScroll(ScrollView(this).apply { isFillViewport = true })
+        drawerSessions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(4), 0, dp(12)) }
+        sv.addView(drawerSessions, ViewGroup.LayoutParams(-1, -2))
+        panel.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
+        // 底部：新建会话 + 返回会话列表 + 设置
+        val foot = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(6), dp(4), dp(4)) }
+        val newBtn = text("＋ 新建对话", 13f, onAccent(), medium = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = rippleBg(color(R.color.accent), 10)
+            isClickable = true; isFocusable = true
+            setOnClickListener { closeDrawer(); showNewSessionDialog() }
+        }
+        foot.addView(newBtn, LinearLayout.LayoutParams(0, -2, 1f))
+        foot.addView(iconBtn(R.drawable.ic_list, color(R.color.muted), size = 34, iconSize = 17) { closeDrawer(); goToList() })
+        foot.addView(iconBtn(R.drawable.ic_settings, color(R.color.muted), size = 34, iconSize = 17) { closeDrawer(); openSettings() })
+        panel.addView(divider(), lp(width = -1, height = 1))
+        panel.addView(foot, LinearLayout.LayoutParams(-1, -2))
+
+        scrim.addView(panel, FrameLayout.LayoutParams(panelW, -1, Gravity.START))
+        rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        drawerScrim = scrim
+        drawerBox = panel
+        scrim.animate().alpha(1f).setDuration(180).start()
+        slideInFromLeft(panel)
+        renderDrawer()
+    }
+
+    private fun closeDrawer(instant: Boolean = false) {
+        val scrim = drawerScrim ?: return
+        drawerScrim = null; drawerBox = null; drawerSessions = null
+        if (instant) { (scrim.parent as? ViewGroup)?.removeView(scrim); return }
+        val panel = scrim.getChildAt(0)
+        panel?.animate()?.translationX(-dpf(340f))?.setDuration(180)?.start()
+        scrim.animate().alpha(0f).setDuration(180).withEndAction { (scrim.parent as? ViewGroup)?.removeView(scrim) }.start()
+    }
+
+    private fun renderDrawer() {
+        val box = drawerSessions ?: return
+        renderGroupedSessions(box, drawerCollapsed, inDrawer = true)
+    }
+
+    /** 把会话按桌面端分组渲染到 box：置顶 / 桌面端手建分组 / 未分组 / 已归档。 */
+    private fun renderGroupedSessions(box: LinearLayout, collapsed: HashSet<String>, inDrawer: Boolean) {
+        box.removeAllViews()
+        val items = lastSessionsItems
+        if (items == null || items.length() == 0) {
+            box.addView(text("没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
+            return
+        }
+        // 按分组归类
+        val all = ArrayList<JSONObject>()
+        for (i in 0 until items.length()) all.add(items.getJSONObject(i))
+        val pinned = all.filter { it.optBoolean("pinned") && !it.optBoolean("archived") }
+        val archived = all.filter { it.optBoolean("archived") }
+        val sections = ArrayList<Pair<String, String>>() // (group_id, name)
+        val sec = lastSections
+        if (sec != null) for (i in 0 until sec.length()) { val s = sec.getJSONObject(i); if (s.optString("kind") == "manual" && s.optString("name").isNotEmpty()) sections.add(s.optString("id") to s.optString("name")) }
+        val grp = lastGroups
+        if (sections.isEmpty() && grp != null) for (i in 0 until grp.length()) { val g = grp.getJSONObject(i); sections.add(g.optString("id") to g.optString("name")) }
+        val groupedIds = sections.map { it.first }.toSet()
+        val ungrouped = all.filter { !it.optBoolean("archived") && !it.optBoolean("pinned") && (it.optString("group_id").isEmpty() || !groupedIds.contains(it.optString("group_id"))) }
+
+        fun sorted(list: List<JSONObject>): List<JSONObject> = list.sortedWith(compareByDescending<JSONObject> { it.optBoolean("live") }.thenByDescending { it.optLong("updated_at", 0) })
+        fun addGroup(key: String, title: String, iconRes: Int, list: List<JSONObject>, count: Int = list.size, forceCollapsed: Boolean = false) {
+            if (list.isEmpty() && !forceCollapsed) return
+            val isCollapsed = collapsed.contains(key)
+            val head = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(12), dp(8), dp(6))
+                isClickable = true; isFocusable = true
+                background = rippleBg(Color.TRANSPARENT, 8)
+                setOnClickListener { if (isCollapsed) collapsed.remove(key) else collapsed.add(key); if (inDrawer) renderDrawer() else renderSessions(lastSessionsItems) }
+            }
+            head.addView(icon(if (isCollapsed) R.drawable.ic_chevron_right else R.drawable.ic_chevron_down, 12, color(R.color.extra_muted)), lp(end = 4, width = 12, height = 12))
+            head.addView(icon(iconRes, 13, if (key == "pinned") color(R.color.accent_bright) else color(R.color.muted)), lp(end = 6, width = 13, height = 13))
+            head.addView(closeable(text(title, 13f, color(R.color.muted), medium = true)))
+            head.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+            head.addView(closeable(text("$count", 12f, color(R.color.extra_muted))))
+            box.addView(head, lp(width = -1))
+            if (isCollapsed) return
+            for (it in sorted(list)) box.addView(buildSessionRow(it), lp(width = -1))
+        }
+
+        addGroup("pinned", "置顶", R.drawable.ic_pin, pinned)
+        for ((gid, name) in sections) {
+            val list = all.filter { !it.optBoolean("archived") && !it.optBoolean("pinned") && it.optString("group_id") == gid }
+            addGroup("g:" + gid, name, R.drawable.ic_folder, list)
+        }
+        addGroup("sessions", if (pinned.isEmpty() && sections.isEmpty()) "会话" else "未分组", R.drawable.ic_clock, ungrouped)
+        if (archived.isNotEmpty()) addGroup("archived", "已归档", R.drawable.ic_archive, archived, forceCollapsed = true)
+    }
+
+    /** 某个会话的「⋯」操作菜单：重命名 / 置顶 / 归档 / 移动到分组 / Fork / 删除。 */
+    private fun showSessionMenu(it: JSONObject) {
+        hideOverlay()
+        val sid = it.optString("session_id")
+        val name = it.optString("name")
+        val pinned = it.optBoolean("pinned")
+        val archived = it.optBoolean("archived")
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(if (palette.light) 0x66000000 else 0x99000000.toInt())
+            isClickable = true
+            setOnClickListener { hideOverlay() }
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(6), dp(8), dp(6), dp(6))
+            background = rounded(color(R.color.panel), 16, dp(1), color(R.color.border_accent))
+            isClickable = true; setOnClickListener { }
+        }
+        val title = closeable(text(if (name.isNotEmpty()) name else "会话 " + sid.take(8), 14f, color(R.color.text), medium = true)).apply {
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+        }
+        card.addView(title, lp(start = 10, end = 10, top = 4, bottom = 6, width = -1))
+        fun row(iconRes: Int, label: String, danger: Boolean = false, onClick: () -> Unit) {
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), 0, dp(12), 0)
+                background = rippleBg(Color.TRANSPARENT, 10)
+                isClickable = true; isFocusable = true
+                setOnClickListener { hideOverlay(); onClick() }
+            }
+            r.addView(icon(iconRes, 16, if (danger) color(R.color.err) else color(R.color.muted)), lp(end = 12, width = 16, height = 16))
+            r.addView(closeable(text(label, 14f, if (danger) color(R.color.err) else color(R.color.text))))
+            card.addView(r, LinearLayout.LayoutParams(-1, dp(44)))
+        }
+        row(R.drawable.ic_pencil, "重命名") { showRenameDialog(sid, name) }
+        row(if (pinned) R.drawable.ic_unpin else R.drawable.ic_pin, if (pinned) "取消置顶" else "置顶") {
+            send(JSONObject().put("type", "pin_session").put("session_id", sid).put("pinned", !pinned))
+        }
+        row(if (archived) R.drawable.ic_restore else R.drawable.ic_archive, if (archived) "取消归档" else "归档") {
+            send(JSONObject().put("type", "archive_session").put("session_id", sid).put("archived", !archived))
+        }
+        row(R.drawable.ic_folder, "移动到分组…") { showGroupPicker(sid, it.optString("group_id")) }
+        row(R.drawable.ic_git_branch, "Fork 副本（在手机续接）") {
+            send(JSONObject().put("type", "fork_session").put("session_id", sid))
+        }
+        row(R.drawable.ic_trash, "删除", danger = true) {
+            send(JSONObject().put("type", "delete_session").put("session_id", sid))
+            if (screen == "chat" && activeSid == sid) goToList()
+        }
+        val cardW = minOf(screenW - dp(40), dp(360))
+        scrim.addView(card, FrameLayout.LayoutParams(cardW, -2, Gravity.CENTER))
+        rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        overlay = scrim
+        popIn(card)
+    }
+
+    private fun showRenameDialog(sid: String, current: String) {
+        hideOverlay()
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(if (palette.light) 0x66000000 else 0x99000000.toInt())
+            isClickable = true; setOnClickListener { hideOverlay() }
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(14))
+            background = rounded(color(R.color.panel), 16, dp(1), color(R.color.border_accent))
+            isClickable = true; setOnClickListener { }
+        }
+        card.addView(text("重命名对话", 17f, color(R.color.text), medium = true), lp(width = -1))
+        val edit = EditText(this).apply {
+            hint = "会话标题"
+            setHintTextColor(color(R.color.extra_muted)); setTextColor(color(R.color.text))
+            textSize = 15f; isSingleLine = true
+            setText(current); setSelection(text.length)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = rounded(color(R.color.surface2), 12, dp(1), Color.TRANSPARENT)
+            setOnFocusChangeListener { _, has -> background = rounded(color(R.color.surface2), 12, dp(1), if (has) color(R.color.border_focus) else Color.TRANSPARENT) }
+            tintInput(this)
+        }
+        card.addView(edit, lp(top = 14, width = -1))
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END or Gravity.CENTER_VERTICAL }
+        actions.addView(text("取消", 14f, color(R.color.text), medium = true).apply {
+            gravity = Gravity.CENTER; setPadding(dp(16), 0, dp(16), 0); background = rippleBg(color(R.color.surface2), 12)
+            isClickable = true; isFocusable = true; setOnClickListener { hideOverlay() }
+        }, lp(height = 38, width = -2))
+        actions.addView(text("保存", 14f, onAccent(), medium = true).apply {
+            gravity = Gravity.CENTER; setPadding(dp(18), 0, dp(18), 0); background = rippleBg(color(R.color.accent), 12)
+            isClickable = true; isFocusable = true
+            setOnClickListener {
+                val n = edit.text.toString().trim(); if (n.isNotEmpty()) { send(JSONObject().put("type", "rename_session").put("session_id", sid).put("name", n)); hideOverlay() }
+            }
+        }, lp(start = 8, height = 38, width = -2))
+        card.addView(actions, lp(top = 16, width = -1))
+        scrim.addView(card, FrameLayout.LayoutParams(minOf(screenW - dp(48), dp(420)), -2, Gravity.CENTER))
+        rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        overlay = scrim
+        popIn(card)
+        edit.requestFocus()
+        edit.post { (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)?.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT) }
+    }
+
+    private fun showGroupPicker(sid: String, currentGroup: String) {
+        hideOverlay()
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(if (palette.light) 0x66000000 else 0x99000000.toInt())
+            isClickable = true; setOnClickListener { hideOverlay() }
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(6), dp(12), dp(6), dp(8))
+            background = rounded(color(R.color.panel), 16, dp(1), color(R.color.border_accent))
+            isClickable = true; setOnClickListener { }
+        }
+        card.addView(closeable(text("移动到分组", 15f, color(R.color.text), medium = true)), lp(start = 10, bottom = 6))
+        val list = ArrayList<Pair<String, String>>()
+        val grp = lastGroups
+        if (grp != null) for (i in 0 until grp.length()) list.add(grp.getJSONObject(i).optString("id") to grp.getJSONObject(i).optString("name"))
+        list.add("__none" to "未分组")
+        for ((gid, gname) in list) {
+            val selected = (gid == "__none" && currentGroup.isEmpty()) || gid == currentGroup
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), 0, dp(12), 0)
+                background = rippleBg(Color.TRANSPARENT, 10)
+                isClickable = true; isFocusable = true
+                setOnClickListener { hideOverlay(); send(JSONObject().put("type", "move_session").put("session_id", sid).put("group_id", gid)) }
+            }
+            r.addView(icon(if (gid == "__none") R.drawable.ic_clock else R.drawable.ic_folder, 15, color(R.color.muted)), lp(end = 10, width = 15, height = 15))
+            r.addView(closeable(text(gname, 14f, color(R.color.text))), LinearLayout.LayoutParams(0, -2, 1f))
+            if (selected) r.addView(icon(R.drawable.ic_check, 15, color(R.color.accent_bright)), lp(width = 15, height = 15))
+            card.addView(r, LinearLayout.LayoutParams(-1, dp(44)))
+        }
+        scrim.addView(card, FrameLayout.LayoutParams(minOf(screenW - dp(48), dp(360)), -2, Gravity.CENTER))
+        rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        overlay = scrim
+        popIn(card)
+    }
+
+    // ---------------------------------------------------------------- 底部 chips 弹层（模型/思考强度/Ultracode）
+    private val effortLabels = mapOf("low" to "Low", "medium" to "Medium", "high" to "High", "xhigh" to "Extra", "max" to "Max")
+
+    private fun showModelMenu() {
+        hideOverlay()
+        val scrim = FrameLayout(this).apply { setBackgroundColor(Color.TRANSPARENT); isClickable = true; setOnClickListener { hideOverlay() } }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(10), dp(8), dp(10))
+            background = rounded(color(R.color.panel), 16, dp(1), color(R.color.border_accent))
+            isClickable = true; setOnClickListener { }
+        }
+        card.addView(closeable(text("模型", 12f, color(R.color.muted), medium = true)), lp(start = 8, bottom = 4))
+        val modelsArr = models
+        val curBase = sessionModel.replace(Regex("\\[[^\\]]*\\]$"), "")
+        if (modelsArr != null && modelsArr.length() > 0) {
+            for (i in 0 until modelsArr.length()) {
+                val m = modelsArr.getJSONObject(i)
+                val id = m.optString("id")
+                val base = id.replace(Regex("\\[[^\\]]*\\]$"), "")
+                val selected = curBase.isNotEmpty() && (base == curBase || m.optString("alias") == curBase)
+                val r = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    background = rippleBg(if (selected) color(R.color.surface2) else Color.TRANSPARENT, 10)
+                    isClickable = true; isFocusable = true
+                    setOnClickListener {
+                        hideOverlay()
+                        send(JSONObject().put("type", "set_model").put("model", id))
+                    }
+                }
+                val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                col.addView(closeable(text(m.optString("label").ifEmpty { m.optString("name", id) }, 14f, color(R.color.text), medium = selected)))
+                val desc = m.optString("description")
+                col.addView(closeable(text(if (desc.isNotEmpty()) desc else id, 11f, color(R.color.muted))).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+                r.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+                if (selected) r.addView(icon(R.drawable.ic_check, 15, color(R.color.accent_bright)), lp(start = 8, width = 15, height = 15))
+                card.addView(r, lp(top = 2, width = -1))
+            }
+        } else {
+            card.addView(closeable(text(sessionModelName.ifEmpty { sessionModel.ifEmpty { "默认模型" } }, 14f, color(R.color.text))), lp(start = 10, top = 4, bottom = 4))
+        }
+        card.addView(divider(), lp(top = 8, bottom = 8, width = -1, height = 1))
+        card.addView(closeable(text("思考强度", 12f, color(R.color.muted), medium = true)), lp(start = 8, bottom = 4))
+        val effortRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(4), 2, dp(4), 4) }
+        for (e in efforts) {
+            val selected = sessionEffort == e
+            val b = text(effortLabels[e] ?: e, 13f, if (selected) color(R.color.text) else color(R.color.muted), medium = selected).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+                background = if (selected) rounded(color(R.color.surface2), 10, dp(1), color(R.color.accent_bright)) else rippleBg(Color.TRANSPARENT, 10, dp(1), color(R.color.border))
+                isClickable = true; isFocusable = true
+                setOnClickListener { hideOverlay(); send(JSONObject().put("type", "set_effort").put("effort", e)) }
+            }
+            effortRow.addView(b, LinearLayout.LayoutParams(0, -2, 1f).apply { if (e != efforts.first()) leftMargin = dp(4) })
+        }
+        card.addView(effortRow, lp(width = -1))
+        card.addView(divider(), lp(top = 8, bottom = 4, width = -1, height = 1))
+        // Ultracode 开关
+        val ucRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = rippleBg(Color.TRANSPARENT, 10)
+            isClickable = true; isFocusable = true
+            setOnClickListener { hideOverlay(); send(JSONObject().put("type", "set_ultracode").put("enabled", !sessionUltracode)) }
+        }
+        val ucCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        ucCol.addView(closeable(text("Ultracode", 14f, color(R.color.text), medium = true)))
+        ucCol.addView(closeable(text("大任务：让 Claude 规划和运行工作流", 11f, color(R.color.muted))))
+        ucRow.addView(ucCol, LinearLayout.LayoutParams(0, -2, 1f))
+        val sw = FrameLayout(this).apply {
+            background = oval(if (sessionUltracode) color(R.color.accent) else color(R.color.surface3))
+            addView(View(this@MainActivity).apply { background = oval(if (sessionUltracode) palette.accentForeground else color(R.color.muted)) }, FrameLayout.LayoutParams(dp(20), dp(20), if (sessionUltracode) Gravity.END or Gravity.CENTER_VERTICAL else Gravity.START or Gravity.CENTER_VERTICAL).apply { leftMargin = dp(3); rightMargin = dp(3) })
+        }
+        ucRow.addView(sw, lp(start = 8, width = 46, height = 26))
+        card.addView(ucRow, lp(width = -1))
+        if (!canChangeModel) card.addView(closeable(text("当前为只读/真同步：模型跟随桌面端；Fork 到手机后可切换", 11f, color(R.color.extra_muted))), lp(start = 10, top = 6, end = 10, bottom = 2))
+
+        val menuW = minOf(screenW - dp(24), dp(340))
+        card.measure(View.MeasureSpec.makeMeasureSpec(menuW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
+        val locBtn = IntArray(2); (chipModel ?: chipBranch ?: rootHost).getLocationInWindow(locBtn)
+        val locRoot = IntArray(2); rootHost.getLocationInWindow(locRoot)
+        val margin = dp(8)
+        val left = (locBtn[0] - locRoot[0]).coerceIn(margin, maxOf(margin, screenW - menuW - margin))
+        val top = maxOf(margin, locBtn[1] - locRoot[1] - card.measuredHeight - dp(8))
+        scrim.addView(card, FrameLayout.LayoutParams(menuW, -2, Gravity.TOP or Gravity.START).apply { leftMargin = left; topMargin = top })
+        rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        overlay = scrim
+        popIn(card)
+    }
+
+    // ---------------------------------------------------------------- 附件：拍照 / 图片 / 文件
+    private fun showAttachMenu() {
+        hideOverlay()
+        if (!writableMode) { addSystem("当前会话只读：Fork 到手机后再发送附件"); return }
+        val scrim = FrameLayout(this).apply { setBackgroundColor(if (palette.light) 0x55000000 else 0x88000000.toInt()); isClickable = true; setOnClickListener { hideOverlay() } }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(10), dp(8), dp(8))
+            background = rounded(color(R.color.panel), 18, dp(1), color(R.color.border_accent))
+            isClickable = true; setOnClickListener { }
+        }
+        fun row(iconRes: Int, title: String, desc: String, onClick: () -> Unit) {
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+                background = rippleBg(Color.TRANSPARENT, 12)
+                isClickable = true; isFocusable = true
+                setOnClickListener { hideOverlay(); onClick() }
+            }
+            val ib = FrameLayout(this).apply { background = rounded(color(R.color.surface2), 10); addView(icon(iconRes, 18, color(R.color.text)), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER)) }
+            r.addView(ib, lp(width = 36, height = 36))
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(closeable(text(title, 14f, color(R.color.text), medium = true)))
+            col.addView(closeable(text(desc, 11f, color(R.color.muted))), lp(top = 2))
+            r.addView(col, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(12) })
+            card.addView(r, lp(width = -1))
+        }
+        row(R.drawable.ic_camera, "拍照", "用相机拍一张照片发给 Claude") { takePhoto() }
+        row(R.drawable.ic_image, "选择图片", "从相册选择图片（可多选）") { pickImage() }
+        row(R.drawable.ic_paperclip, "选择文件", "上传任意文件（文本/代码/PDF 等）") { pickFile() }
+        scrim.addView(card, FrameLayout.LayoutParams(minOf(screenW - dp(24), dp(340)), -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(12) })
+        rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        overlay = scrim
+        popIn(card)
+    }
+
+    private fun takePhoto() {
+        try {
+            val name = "cam_" + System.currentTimeMillis() + ".jpg"
+            pendingCamName = name
+            pendingCamUri = AttachmentProvider.uriFor(name)
+            val it = android.content.Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
+            it.putExtra(android.provider.MediaStore.EXTRA_OUTPUT, pendingCamUri)
+            it.addFlags(android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION or android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            startActivityForResult(it, TAKE_PHOTO)
+        } catch (e: Exception) { addSystem("无法打开相机: " + e.message, true) }
+    }
+
+    private fun pickImage() {
+        try {
+            val it = android.content.Intent(android.content.Intent.ACTION_GET_CONTENT).apply {
+                type = "image/*"
+                addCategory(android.content.Intent.CATEGORY_OPENABLE)
+                putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, true)
+            }
+            startActivityForResult(android.content.Intent.createChooser(it, "选择图片"), PICK_IMAGE)
+        } catch (e: Exception) { addSystem("无法打开相册: " + e.message, true) }
+    }
+
+    private fun pickFile() {
+        try {
+            val it = android.content.Intent(android.content.Intent.ACTION_GET_CONTENT).apply {
+                type = "*/*"
+                addCategory(android.content.Intent.CATEGORY_OPENABLE)
+            }
+            startActivityForResult(android.content.Intent.createChooser(it, "选择文件"), PICK_FILE)
+        } catch (e: Exception) { addSystem("无法打开文件选择器: " + e.message, true) }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        try {
+            if (requestCode == TAKE_PHOTO) {
+                val uri = pendingCamUri ?: return
+                val f = java.io.File(AttachmentProvider.cameraDir(this), pendingCamName)
+                if (f.exists() && f.length() > 0) addAttachmentFromUri(uri, pendingCamName, "image/jpeg", "image")
+                pendingCamUri = null
+                return
+            }
+            if (resultCode != RESULT_OK || data == null) return
+            if (requestCode == PICK_IMAGE) {
+                val clip = data.clipData
+                if (clip != null && clip.itemCount > 0) {
+                    for (i in 0 until minOf(clip.itemCount, 6)) { val u = clip.getItemAt(i).uri; addAttachmentFromUri(u, null, null, "image") }
+                } else data.data?.let { addAttachmentFromUri(it, null, null, "image") }
+            } else if (requestCode == PICK_FILE) {
+                data.data?.let { addAttachmentFromUri(it, null, null, "file") }
+            }
+        } catch (e: Exception) { addSystem("读取附件失败: " + e.message, true) }
+    }
+
+    /** 从 content:// 读附件：图片缩放压缩成 JPEG（≤1568px）再 base64；文件原样（≤8MB）。 */
+    private fun addAttachmentFromUri(uri: android.net.Uri, fallbackName: String?, fallbackMime: String?, kindHint: String) {
+        val cr = contentResolver
+        var name = fallbackName ?: uri.lastPathSegment?.substringAfterLast('/') ?: "附件"
+        var mime = fallbackMime ?: cr.getType(uri) ?: ""
+        try {
+            cr.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) { val n = c.getString(0); if (!n.isNullOrEmpty()) name = n }
+            }
+        } catch (e: Exception) {}
+        val isImage = kindHint == "image" || mime.startsWith("image/")
+        val bytes: ByteArray
+        if (isImage) {
+            val bmp = try { cr.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it) } } catch (e: Exception) { null }
+            if (bmp != null) {
+                val maxDim = 1568
+                val scale = minOf(1f, maxDim.toFloat() / maxOf(bmp.width, bmp.height))
+                val outBmp = if (scale < 1f) android.graphics.Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true) else bmp
+                val bos = java.io.ByteArrayOutputStream()
+                outBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 84, bos)
+                bytes = bos.toByteArray()
+                if (mime.isEmpty() || !mime.startsWith("image/")) mime = "image/jpeg"
+                if (mime == "image/png" || mime == "image/webp" || mime == "image/gif") mime = "image/jpeg"
+                if (!name.contains('.')) name += ".jpg"
+                addAttachment("image", name, "image/jpeg", bytes)
+                return
+            }
+            addSystem("无法解码图片", true); return
+        }
+        val raw = cr.openInputStream(uri)?.use { it.readBytes() } ?: return
+        if (raw.size > 8 * 1024 * 1024) { addSystem("文件太大（>8MB），请选择更小的文件", true); return }
+        addAttachment(if (mime.startsWith("image/")) "image" else "file", name, mime.ifEmpty { "application/octet-stream" }, raw)
+    }
+
+    private fun addAttachment(kind: String, name: String, mime: String, bytes: ByteArray) {
+        if (attachments.size >= 8) { addSystem("一次最多 8 个附件", true); return }
+        val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+        attachments.add(JSONObject().put("kind", kind).put("name", name).put("mime", mime).put("data", b64))
+        renderAttachments()
+    }
+
+    private fun renderAttachments() {
+        val row = attachRow ?: return
+        row.removeAllViews()
+        if (attachments.isEmpty()) { row.visibility = View.GONE; return }
+        row.visibility = View.VISIBLE
+        attachments.forEachIndexed { idx, att ->
+            val chip = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(6), dp(4), dp(4), dp(4))
+                background = rounded(color(R.color.surface2), 12, dp(1), color(R.color.border))
+            }
+            if (att.optString("kind") == "image") {
+                try {
+                    val bytes = android.util.Base64.decode(att.optString("data"), android.util.Base64.DEFAULT)
+                    val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    val iv = ImageView(this).apply {
+                        setImageBitmap(bmp); scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                        background = rounded(color(R.color.surface3), 8)
+                        layoutParams = LinearLayout.LayoutParams(dp(30), dp(30))
+                    }
+                    chip.addView(iv)
+                } catch (e: Exception) { chip.addView(icon(R.drawable.ic_image, 16, color(R.color.muted)), lp(width = 16, height = 16)) }
+            } else chip.addView(icon(R.drawable.ic_file, 16, color(R.color.muted)), lp(width = 16, height = 16))
+            val nm = att.optString("name")
+            chip.addView(closeable(text(if (nm.length > 14) nm.take(12) + "…" else nm, 12f, color(R.color.text))), lp(start = 6, end = 2))
+            val x = FrameLayout(this).apply {
+                background = rippleCircle(Color.TRANSPARENT)
+                isClickable = true; isFocusable = true
+                setOnClickListener { attachments.removeAt(idx); renderAttachments() }
+                addView(icon(R.drawable.ic_x, 12, color(R.color.muted)), FrameLayout.LayoutParams(dp(12), dp(12), Gravity.CENTER))
+            }
+            chip.addView(x, lp(width = 24, height = 24))
+            row.addView(chip, lp(end = 6))
+        }
+    }
+
+    // ---------------------------------------------------------------- 右侧面板（操作 / 文件 / Git / 上下文 / 旁聊）
+    private fun openRightPanel(tab: String) {
+        rightTab = tab
+        if (rightScrim == null) {
+            closeDrawer(instant = true)
+            val scrim = FrameLayout(this).apply {
+                setBackgroundColor(if (palette.light) 0x55000000 else 0x88000000.toInt())
+                alpha = 0f
+                isClickable = true
+                setOnClickListener { closeRightPanel() }
+            }
+            val panelW = minOf(screenW - dp(20), dp(392))
+            val panel = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = rounded(color(R.color.panel), 0, dp(1), color(R.color.border))
+                isClickable = true; setOnClickListener { }
+            }
+            val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(10), dp(6), dp(10)) }
+            head.addView(closeable(text("会话详情", 16f, color(R.color.text), medium = true)), LinearLayout.LayoutParams(0, -2, 1f))
+            head.addView(iconBtn(R.drawable.ic_x, color(R.color.muted), size = 34, iconSize = 17) { closeRightPanel() })
+            panel.addView(head, LinearLayout.LayoutParams(-1, -2))
+            panel.addView(divider(), lp(width = -1, height = 1))
+            val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(8), dp(8), dp(8)) }
+            val tabDefs = listOf("actions" to "操作", "files" to "文件", "git" to "Git", "context" to "上下文", "sidechat" to "旁聊")
+            for ((tid, label) in tabDefs) {
+                val b = text(label, 13f, color(R.color.muted), medium = true).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(dp(2), dp(8), dp(2), dp(8))
+                    isClickable = true; isFocusable = true
+                    tag = tid
+                    setOnClickListener { rightTab = tid; renderRightPanel(); onRightTab(tid) }
+                }
+                tabs.addView(b, LinearLayout.LayoutParams(0, -2, 1f).apply { if (tid != "actions") leftMargin = dp(4) })
+            }
+            panel.addView(tabs, LinearLayout.LayoutParams(-1, -2))
+            val sv = tidyScroll(ScrollView(this).apply { isFillViewport = true })
+            rightBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(4), dp(14), dp(20)) }
+            sv.addView(rightBody, ViewGroup.LayoutParams(-1, -2))
+            panel.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
+            scrim.addView(panel, FrameLayout.LayoutParams(panelW, -1, Gravity.END))
+            rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+            rightScrim = scrim; rightPanel = panel
+            scrim.animate().alpha(1f).setDuration(180).start()
+            slideInFromRight(panel, panelW)
+        }
+        renderRightPanel()
+        onRightTab(tab)
+    }
+
+    private fun onRightTab(tab: String) {
+        when (tab) {
+            "git" -> send(JSONObject().put("type", "get_git"))
+            "files" -> { filesInfo = null; fileView = null; send(JSONObject().put("type", "list_files").put("path", "")) }
+            "context" -> send(JSONObject().put("type", "get_context_usage"))
+            "sidechat" -> send(JSONObject().put("type", "get_context_usage"))
+        }
+    }
+
+    private fun closeRightPanel(instant: Boolean = false) {
+        val scrim = rightScrim ?: return
+        rightScrim = null; rightPanel = null; rightBody = null
+        if (instant) { (scrim.parent as? ViewGroup)?.removeView(scrim); return }
+        val panel = scrim.getChildAt(0)
+        panel?.animate()?.translationX(panel.width.toFloat())?.setDuration(180)?.start()
+        scrim.animate().alpha(0f).setDuration(180).withEndAction { (scrim.parent as? ViewGroup)?.removeView(scrim) }.start()
+    }
+
+    private fun renderRightPanel() {
+        val body = rightBody ?: return
+        val panel = rightPanel ?: return
+        // 标签高亮
+        (panel.getChildAt(2) as? LinearLayout)?.let { tabs ->
+            for (i in 0 until tabs.childCount) {
+                val v = tabs.getChildAt(i) as? TextView ?: continue
+                val active = v.tag == rightTab
+                v.setTextColor(if (active) color(R.color.text) else color(R.color.muted))
+                v.background = if (active) rounded(color(R.color.surface2), 10, dp(1), color(R.color.border_accent)) else rippleBg(Color.TRANSPARENT, 10)
+            }
+        }
+        body.removeAllViews()
+        when (rightTab) {
+            "actions" -> renderActionsTab(body)
+            "files" -> renderFilesTab(body)
+            "git" -> renderGitTab(body)
+            "context" -> renderContextTab(body)
+            "sidechat" -> renderSideChatTab(body)
+        }
+    }
+
+    private fun renderActionsTab(body: LinearLayout) {
+        fun kv(k: String, v: String) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(2), dp(6), dp(2), dp(6)) }
+            row.addView(closeable(text(k, 12f, color(R.color.muted))), lp(width = 76))
+            row.addView(closeable(text(v.ifEmpty { "—" }, 13f, color(R.color.text), selectable = true)), LinearLayout.LayoutParams(0, -2, 1f))
+            body.addView(row, lp(width = -1))
+        }
+        body.addView(closeable(text(sessionName.ifEmpty { "会话" }, 16f, color(R.color.text), medium = true)).apply { maxLines = 2; ellipsize = TextUtils.TruncateAt.END }, lp(bottom = 6, width = -1))
+        kv("项目", sessionProject.ifEmpty { shortCwd(sessionCwd) })
+        kv("位置", sessionEnv.ifEmpty { "本地" })
+        kv("目录", sessionCwd)
+        kv("模型", (sessionModelName.ifEmpty { sessionModel }) + if (sessionEffort.isNotEmpty()) " · " + (effortLabels[sessionEffort] ?: sessionEffort) else "")
+        kv("Ultracode", if (sessionUltracode) "开启" else "关闭")
+        kv("模式", if (activeKind == "child") "手机控制" else if (activeKind == "live") "真同步" else if (activeKind == "mirror") "只读镜像" else activeKind)
+        if (sessionPinned || sessionArchived || sessionGroupName.isNotEmpty()) kv("分组", listOfNotNull(if (sessionPinned) "置顶" else null, sessionGroupName.ifEmpty { null }, if (sessionArchived) "已归档" else null).joinToString(" · "))
+        body.addView(divider(), lp(top = 8, bottom = 8, width = -1, height = 1))
+
+        fun action(iconRes: Int, label: String, desc: String, danger: Boolean = false, onClick: () -> Unit) {
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(10), dp(8), dp(10))
+                background = rippleBg(Color.TRANSPARENT, 10)
+                isClickable = true; isFocusable = true
+                setOnClickListener { onClick() }
+            }
+            r.addView(icon(iconRes, 17, if (danger) color(R.color.err) else color(R.color.muted)), lp(width = 17, height = 17))
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(closeable(text(label, 14f, if (danger) color(R.color.err) else color(R.color.text), medium = true)))
+            if (desc.isNotEmpty()) col.addView(closeable(text(desc, 11f, color(R.color.muted))), lp(top = 2))
+            r.addView(col, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(12) })
+            r.addView(icon(R.drawable.ic_chevron_right, 14, color(R.color.extra_muted)), lp(width = 14, height = 14))
+            body.addView(r, lp(width = -1))
+        }
+        val sid = activeSid
+        action(R.drawable.ic_pencil, "重命名对话", "给这个会话起个名字") { showRenameDialog(sid, sessionName) }
+        action(if (sessionPinned) R.drawable.ic_unpin else R.drawable.ic_pin, if (sessionPinned) "取消置顶" else "置顶对话", "固定到列表顶部的「置顶」分组") {
+            send(JSONObject().put("type", "pin_session").put("session_id", sid).put("pinned", !sessionPinned))
+        }
+        action(if (sessionArchived) R.drawable.ic_restore else R.drawable.ic_archive, if (sessionArchived) "取消归档" else "归档对话", "移到「已归档」，不删除") {
+            send(JSONObject().put("type", "archive_session").put("session_id", sid).put("archived", !sessionArchived))
+        }
+        action(R.drawable.ic_folder, "移动到分组", if (sessionGroupName.isNotEmpty()) "当前：$sessionGroupName" else "按桌面端分组归类") { showGroupPicker(sid, if (sessionGroupName.isEmpty()) "" else it_groupId()) }
+        action(R.drawable.ic_git_branch, "Fork 副本（在手机续接）", "用 --resume --fork-session 复制一份，手机完全控制，不影响桌面端") {
+            send(JSONObject().put("type", "fork_session").put("session_id", sid))
+        }
+        action(R.drawable.ic_chat, "旁聊 Sidechat", "问一个不影响主对话的小问题（不写入对话、不带工具）") { rightTab = "sidechat"; renderRightPanel() }
+        action(R.drawable.ic_trash, "删除会话", "从列表移除（仅本服务隐藏，不改桌面端文件）", danger = true) {
+            send(JSONObject().put("type", "delete_session").put("session_id", sid))
+            closeRightPanel(); goToList()
+        }
+    }
+
+    private var currentGroupId = ""
+    private fun it_groupId(): String = currentGroupId
+
+    private fun renderFilesTab(body: LinearLayout) {
+        val fv = fileView
+        if (fv != null) {
+            // 文件内容视图
+            val back = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(6), dp(4), dp(6))
+                background = rippleBg(Color.TRANSPARENT, 8); isClickable = true; isFocusable = true
+                setOnClickListener { fileView = null; renderRightPanel() }
+            }
+            back.addView(icon(R.drawable.ic_back, 15, color(R.color.text)), lp(end = 8, width = 15, height = 15))
+            back.addView(closeable(text(fv.optString("path"), 13f, color(R.color.text), medium = true)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE })
+            body.addView(back, lp(width = -1))
+            val content = fv.optString("content")
+            val tv = text(content, 12f, color(R.color.text), mono = true, selectable = true).apply {
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                background = rounded(color(R.color.bg), 10, dp(1), color(R.color.border))
+                setLineSpacing(dpf(2f), 1f)
+            }
+            body.addView(tv, lp(top = 6, width = -1))
+            return
+        }
+        val fi = filesInfo
+        val path = fi?.optString("path", "") ?: ""
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(2), dp(4), dp(2), dp(8)) }
+        if (path.isNotEmpty()) {
+            val up = text("↑ 上一级", 13f, color(R.color.text), medium = true).apply {
+                setPadding(dp(10), dp(6), dp(10), dp(6)); background = rippleBg(color(R.color.surface2), 10)
+                isClickable = true; isFocusable = true
+                setOnClickListener { val parent = path.substringBeforeLast('/', ""); send(JSONObject().put("type", "list_files").put("path", parent)) }
+            }
+            row.addView(up)
+        }
+        row.addView(closeable(text(if (path.isEmpty()) "工作目录" else "/" + path, 13f, color(R.color.muted), medium = true)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.START }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(8) })
+        row.addView(iconBtn(R.drawable.ic_refresh, color(R.color.muted), size = 30, iconSize = 15) { send(JSONObject().put("type", "list_files").put("path", path)) })
+        body.addView(row, lp(width = -1))
+        if (fi == null) { body.addView(closeable(text("读取中…", 13f, color(R.color.muted))), lp(top = 12)); return }
+        if (!fi.optBoolean("ok", false)) { body.addView(closeable(text("无法读取目录: " + fi.optString("error"), 13f, color(R.color.err))), lp(top = 8)); return }
+        val entries = fi.optJSONArray("entries") ?: JSONArray()
+        if (entries.length() == 0) body.addView(closeable(text("空目录", 13f, color(R.color.muted))), lp(top = 8))
+        for (i in 0 until entries.length()) {
+            val e = entries.getJSONObject(i)
+            val name = e.optString("name")
+            val isDir = e.optBoolean("dir")
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(6), dp(9), dp(6), dp(9))
+                background = rippleBg(Color.TRANSPARENT, 8); isClickable = true; isFocusable = true
+                setOnClickListener {
+                    val rel = if (path.isEmpty()) name else "$path/$name"
+                    if (isDir) send(JSONObject().put("type", "list_files").put("path", rel))
+                    else send(JSONObject().put("type", "read_file").put("path", rel))
+                }
+            }
+            r.addView(icon(if (isDir) R.drawable.ic_folder else R.drawable.ic_file, 15, if (isDir) color(R.color.accent_bright) else color(R.color.muted)), lp(end = 10, width = 15, height = 15))
+            r.addView(closeable(text(name, 13f, color(R.color.text))).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE }, LinearLayout.LayoutParams(0, -2, 1f))
+            if (!isDir) r.addView(closeable(text(fmtSize(e.optLong("size", 0)), 11f, color(R.color.extra_muted))), lp(start = 8))
+            body.addView(r, lp(width = -1))
+        }
+    }
+
+    private fun fmtSize(n: Long): String = when {
+        n < 1024 -> "${n}B"
+        n < 1024 * 1024 -> String.format("%.1fK", n / 1024.0)
+        else -> String.format("%.1fM", n / 1024.0 / 1024.0)
+    }
+
+    private fun renderGitTab(body: LinearLayout) {
+        val g = gitInfo
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(2), dp(4), dp(2), dp(8)) }
+        row.addView(icon(R.drawable.ic_git_branch, 16, color(R.color.accent_bright)), lp(end = 8, width = 16, height = 16))
+        row.addView(closeable(text(if (g != null && g.optBoolean("ok")) (g.optString("branch") + (if (g.optInt("ahead") > 0) " ↑${g.optInt("ahead")}" else "") + (if (g.optInt("behind") > 0) " ↓${g.optInt("behind")}" else "")) else "Git", 14f, color(R.color.text), medium = true)), LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(iconBtn(R.drawable.ic_refresh, color(R.color.muted), size = 30, iconSize = 15) { send(JSONObject().put("type", "get_git")) })
+        body.addView(row, lp(width = -1))
+        if (g == null) { body.addView(closeable(text("读取中…", 13f, color(R.color.muted))), lp(top = 8)); return }
+        if (!g.optBoolean("ok", false)) { body.addView(closeable(text("不是 git 仓库，或无法读取: " + g.optString("error"), 13f, color(R.color.muted))), lp(top = 6)); return }
+        val changes = g.optJSONArray("changes") ?: JSONArray()
+        body.addView(closeable(text("变更文件 (${changes.length()})", 12f, color(R.color.muted), medium = true)), lp(top = 6, bottom = 4))
+        if (changes.length() == 0) body.addView(closeable(text("工作区干净", 13f, color(R.color.muted))), lp(bottom = 6))
+        for (i in 0 until changes.length()) {
+            val c = changes.getJSONObject(i)
+            val st = c.optString("status")
+            val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(5), dp(4), dp(5)) }
+            val badge = text(st.ifEmpty { "?" }, 11f, color(if (st.contains("D")) R.color.err else if (st.contains("A") || st.contains("?")) R.color.ok else R.color.warn), medium = true, mono = true).apply {
+                setPadding(dp(5), dp(1), dp(5), dp(1)); background = rounded(color(R.color.surface2), 5); gravity = Gravity.CENTER
+            }
+            r.addView(badge, lp(width = -2, height = -2))
+            r.addView(closeable(text(c.optString("path"), 12f, color(R.color.text), mono = true)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(8) })
+            body.addView(r, lp(width = -1))
+        }
+        val ds = g.optString("diffstat")
+        if (ds.isNotEmpty()) {
+            body.addView(closeable(text("Diff 统计", 12f, color(R.color.muted), medium = true)), lp(top = 12, bottom = 4))
+            body.addView(text(ds, 11f, color(R.color.muted), mono = true, selectable = true).apply { setPadding(dp(10), dp(8), dp(10), dp(8)); background = rounded(color(R.color.bg), 8, dp(1), color(R.color.border)) }, lp(width = -1))
+        }
+        val commits = g.optJSONArray("commits") ?: JSONArray()
+        if (commits.length() > 0) {
+            body.addView(closeable(text("最近提交", 12f, color(R.color.muted), medium = true)), lp(top = 12, bottom = 4))
+            for (i in 0 until commits.length()) {
+                val c = commits.getJSONObject(i)
+                val r = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(4), dp(4), dp(4), dp(4)) }
+                r.addView(closeable(text(c.optString("subject"), 13f, color(R.color.text))).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
+                r.addView(closeable(text(c.optString("hash") + " · " + c.optString("when"), 11f, color(R.color.extra_muted), mono = true)))
+                body.addView(r, lp(width = -1))
+            }
+        }
+    }
+
+    private fun renderContextTab(body: LinearLayout) {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(2), dp(4), dp(2), dp(6)) }
+        row.addView(closeable(text("上下文用量", 14f, color(R.color.text), medium = true)), LinearLayout.LayoutParams(0, -2, 1f))
+        row.addView(iconBtn(R.drawable.ic_refresh, color(R.color.muted), size = 30, iconSize = 15) { send(JSONObject().put("type", "get_context_usage")) })
+        body.addView(row, lp(width = -1))
+        val c = contextInfo
+        if (c == null) { body.addView(closeable(text("读取中…", 13f, color(R.color.muted))), lp(top = 8)); return }
+        if (c.has("error")) { body.addView(closeable(text("获取失败: " + c.optString("error"), 13f, color(R.color.err))), lp(top = 6)); return }
+        val used = c.optLong("used", 0)
+        val max = c.optLong("max", 0)
+        val pct = c.optInt("percent", 0)
+        val estimated = c.optBoolean("estimated", false)
+        val big = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM }
+        big.addView(closeable(text("$pct%", 30f, color(R.color.text), bold = true)))
+        big.addView(closeable(text("  used", 12f, color(R.color.muted))), lp(bottom = 6, start = 2))
+        body.addView(big, lp(top = 4))
+        body.addView(closeable(text("${fmtTokens(used)} / ${fmtTokens(max)}  ·  " + (if (estimated) "估算值（最近一次用量）" else "实时值") + (if (c.optString("autocompact_source").isNotEmpty()) "  ·  auto-compact: " + c.optString("autocompact_source") else ""), 12f, color(R.color.muted))), lp(top = 2, bottom = 8))
+        // 进度条
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; background = rounded(color(R.color.surface2), 5); clipToOutline = true }
+        val fillW = pct.coerceIn(0, 100)
+        if (fillW > 0) bar.addView(View(this).apply { background = rounded(color(R.color.accent), 5) }, LinearLayout.LayoutParams(0, dp(8), fillW.toFloat()))
+        if (fillW < 100) bar.addView(View(this), LinearLayout.LayoutParams(0, dp(8), (100 - fillW).toFloat()))
+        body.addView(bar, lp(width = -1))
+        val cats = c.optJSONArray("categories") ?: JSONArray()
+        if (cats.length() > 0) {
+            body.addView(closeable(text("构成", 12f, color(R.color.muted), medium = true)), lp(top = 14, bottom = 4))
+            for (i in 0 until cats.length()) {
+                val cat = cats.getJSONObject(i)
+                val name = cat.optString("name"); val tokens = cat.optLong("tokens", 0)
+                if (cat.optString("kind") == "free") continue
+                val p = if (max > 0) (tokens * 100.0 / max) else 0.0
+                val r = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(2), dp(5), dp(2), dp(5)) }
+                val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                val dotColor = when (cat.optString("id")) {
+                    "messages" -> color(R.color.accent_bright)
+                    "system_tools" -> color(R.color.dot_warn)
+                    "mcp_tools" -> color(R.color.dot_running)
+                    "skills" -> color(R.color.ok)
+                    "autocompact_buffer" -> color(R.color.surface3)
+                    else -> color(R.color.muted)
+                }
+                line.addView(View(this).apply { background = oval(dotColor) }, lp(end = 8, width = 8, height = 8))
+                line.addView(closeable(text(name, 13f, color(R.color.text))), LinearLayout.LayoutParams(0, -2, 1f))
+                line.addView(closeable(text("${fmtTokens(tokens)}  ·  ${String.format("%.1f", p)}%", 12f, color(R.color.muted), mono = true)))
+                r.addView(line, lp(width = -1))
+                val cb = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; background = rounded(color(R.color.surface2), 3); clipToOutline = true }
+                val fp = p.coerceIn(0.0, 100.0)
+                if (fp > 0) cb.addView(View(this).apply { background = rounded(dotColor, 3) }, LinearLayout.LayoutParams(0, dp(4), fp.toFloat()))
+                if (fp < 100) cb.addView(View(this), LinearLayout.LayoutParams(0, dp(4), (100 - fp).toFloat().coerceAtLeast(0.01f)))
+                r.addView(cb, lp(top = 4, width = -1))
+                body.addView(r, lp(width = -1))
+            }
+        }
+        val ledger = c.optJSONObject("ledger")
+        if (ledger != null) {
+            body.addView(closeable(text("桌面端账本（本会话累计）", 12f, color(R.color.muted), medium = true)), lp(top = 14, bottom = 4))
+            body.addView(closeable(text(String.format("花费 $%.4f  ·  %d 轮  ·  输入 %s / 输出 %s / 缓存读 %s", ledger.optDouble("cost_usd", 0.0), ledger.optInt("turns", 0), fmtTokens(ledger.optLong("input", 0)), fmtTokens(ledger.optLong("output", 0)), fmtTokens(ledger.optLong("cache_read", 0))), 12f, color(R.color.muted))), lp(bottom = 6))
+            val tools = ledger.optJSONArray("tools") ?: JSONArray()
+            val fl = FlowLayout(this)
+            for (i in 0 until minOf(tools.length(), 8)) {
+                val t = tools.getJSONObject(i)
+                val chip = text(t.optString("name") + " ×" + t.optInt("count"), 11f, color(R.color.muted), mono = true).apply {
+                    setPadding(dp(7), dp(3), dp(7), dp(3)); background = rounded(color(R.color.surface2), 6, dp(1), color(R.color.border))
+                }
+                fl.addView(chip, lp(end = 6, bottom = 6))
+            }
+            body.addView(fl, lp(top = 2, width = -1))
+        }
+        body.addView(closeable(text(if (estimated) "只读镜像 / 真同步会话拿不到 CLI 的实时统计，这里按转录里最近一次请求的用量估算；Fork 到手机或新建会话后为实时值。" else "数据来自 CLI 的 get_context_usage 控制请求。", 11f, color(R.color.extra_muted))), lp(top = 12))
+    }
+
+    private fun fmtTokens(n: Long): String = when {
+        n >= 1_000_000 -> String.format("%.2fM", n / 1_000_000.0)
+        n >= 1000 -> String.format("%.1fK", n / 1000.0)
+        else -> n.toString()
+    }
+
+    private fun renderSideChatTab(body: LinearLayout) {
+        body.addView(closeable(text("旁聊 Sidechat", 15f, color(R.color.text), medium = true)), lp(top = 4, bottom = 2))
+        body.addView(closeable(text("不影响主对话：不写入对话记录、不带工具；由同一会话的上下文回答（子进程用 CLI side_question，其它模式用临时 CLI 续接一次）。", 11f, color(R.color.muted))), lp(bottom = 10))
+        sideChatBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        for (h in sideChatHistory) {
+            val q = h.optString("question"); val a = h.optString("answer"); val err = h.optString("error")
+            val qb = text(q, 14f, color(R.color.text), selectable = true).apply {
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                background = GradientDrawable().apply { setColor(color(R.color.surface3)); cornerRadii = floatArrayOf(dpf(14f), dpf(14f), dpf(14f), dpf(14f), dpf(14f), dpf(14f), dpf(3f), dpf(3f)) }
+            }
+            sideChatBox!!.addView(qb, lp(top = 8, bottom = 4, width = -1))
+            val answer = if (a.isNotEmpty()) a else if (err.isNotEmpty()) "（失败：$err）" else "…"
+            val ab = text(answer, 14f, if (err.isNotEmpty() && a.isEmpty()) color(R.color.err) else color(R.color.text), selectable = true).apply {
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+                setLineSpacing(dpf(2f), 1f)
+            }
+            sideChatBox!!.addView(ab, lp(top = 2, bottom = 6, width = -1))
+        }
+        body.addView(sideChatBox, lp(width = -1))
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(4), dp(4), dp(4))
+            background = rounded(color(R.color.surface2), 22, dp(1), color(R.color.border))
+        }
+        val e = EditText(this).apply {
+            hint = "问一个旁聊问题…"
+            setHintTextColor(color(R.color.extra_muted)); setTextColor(color(R.color.text)); textSize = 14f
+            background = null; setPadding(dp(4), dp(10), dp(4), dp(10)); maxLines = 4
+            tintInput(this)
+            setText(sideChatPending)
+        }
+        sideChatInput = e
+        inputRow.addView(e, LinearLayout.LayoutParams(0, -2, 1f))
+        val sb = FrameLayout(this).apply {
+            background = rippleCircle(color(R.color.accent)); isClickable = true; isFocusable = true
+            setOnClickListener { sendSideChat() }
+            addView(icon(R.drawable.ic_arrow_up, 16, onAccent()), FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
+        }
+        inputRow.addView(sb, lp(start = 6, width = 34, height = 34))
+        body.addView(inputRow, lp(top = 10, width = -1))
+    }
+
+    private fun sendSideChat() {
+        val e = sideChatInput ?: return
+        val q = e.text.toString().trim()
+        if (q.isEmpty() || sideChatBusy) return
+        sideChatBusy = true
+        sideChatPending = ""
+        e.setText("")
+        val rid = "sc-" + (++sideChatSeq) + "-" + System.currentTimeMillis()
+        val hist = JSONArray()
+        for (h in sideChatHistory) if (h.optString("answer").isNotEmpty()) hist.put(JSONObject().put("question", h.optString("question")).put("response", h.optString("answer")))
+        sideChatHistory.add(JSONObject().put("request_id", rid).put("question", q).put("answer", "").put("error", ""))
+        send(JSONObject().put("type", "sidechat_ask").put("request_id", rid).put("question", q).put("history", hist))
+        if (rightTab == "sidechat") renderRightPanel()
     }
 
     // ---------------------------------------------------------------- 连接
@@ -704,16 +1858,28 @@ class MainActivity : Activity() {
     // ---------------------------------------------------------------- 收发消息
     private fun sendInput() {
         val t = input.text.toString().trim()
-        if (t.isEmpty()) return
+        if (t.isEmpty() && attachments.isEmpty()) return
         if (!authed) { addSystem("尚未连接"); return }
+        if (!writableMode) { addSystem("当前会话只读：点右上「⋯」→ Fork 副本 后在手机输入"); return }
+        val att = JSONArray()
+        for (a in attachments) att.put(JSONObject(a.toString()))
         input.setText("")
-        send(JSONObject().put("type", "user_message").put("text", t))
+        attachments.clear()
+        renderAttachments()
+        val msg = JSONObject().put("type", "user_message").put("text", t)
+        if (att.length() > 0) msg.put("attachments", att)
+        send(msg)
     }
+
+    /** 点会话行的「⋯」：在列表里直接弹出操作菜单。 */
+    private fun showRowMenu(it: JSONObject) { showSessionMenu(it) }
 
     private fun goToList() {
         send(JSONObject().put("type", "list_sessions"))
         showScreen("list")
     }
+
+    /** 抽屉里的会话行点击：切到该会话并关闭抽屉（列表主界面直接走 attach）。 */
 
     private fun onServerMessage(raw: String) {
         val ev = try { JSONObject(raw) } catch (e: Exception) { return }
@@ -726,12 +1892,18 @@ class MainActivity : Activity() {
                 val wasReconnect = wantConnected && reconnectAttempts > 0
                 authed = true
                 reconnectAttempts = 0
+                getSharedPreferences("conn", MODE_PRIVATE).edit().putBoolean("last_ok", true).apply()
                 defaultCwd = ev.optString("default_cwd", ev.optString("cwd", ""))
                 serverPlatform = ev.optString("platform", "")
+                ev.optJSONArray("models")?.let { models = it }
+                ev.optJSONArray("efforts")?.let { arr -> val l = ArrayList<String>(); for (i in 0 until arr.length()) l.add(arr.optString(i)); if (l.isNotEmpty()) efforts = l }
+                defaultEffort = ev.optString("default_effort", defaultEffort)
+                defaultModel = ev.optString("default_model", defaultModel)
                 Prefs.rememberHost(this, currentUrl, currentToken)
                 val st = if (ev.optBoolean("busy")) "busy" else "ready"
                 updateStatusDot(st)
                 updateBusyUi(st)
+                send(JSONObject().put("type", "list_projects"))
                 // 断线重连后：若之前在会话页/设置页，恢复原页面而不是弹回列表
                 when {
                     screen == "chat" && activeSid.isNotEmpty() -> send(JSONObject().put("type", "attach_session").put("session_id", activeSid))
@@ -741,7 +1913,15 @@ class MainActivity : Activity() {
                 if (wasReconnect) main.postDelayed({ if (authed) send(JSONObject().put("type", "list_sessions")) }, 300)
             }
             "sessions" -> {
-                if (screen == "list") renderSessions(ev.optJSONArray("items"))
+                lastSessionsItems = ev.optJSONArray("items")
+                ev.optJSONArray("sections")?.let { lastSections = it }
+                ev.optJSONArray("groups")?.let { lastGroups = it }
+                if (screen == "list") renderSessions(lastSessionsItems)
+                if (drawerScrim != null) renderDrawer()
+            }
+            "projects" -> {
+                projects = ev.optJSONArray("items")
+                if (overlay != null && screen == "list") { /* 新建会话对话框打开时不需要重绘 */ }
             }
             "attached" -> {
                 activeSid = ev.optString("session_id", "")
@@ -754,7 +1934,19 @@ class MainActivity : Activity() {
                 if (serverMode.isEmpty()) serverMode = "default"
                 modeIndex = modes.indexOf(serverMode).coerceAtLeast(0)
                 updateModeLabel(serverMode)
-                applySessionMeta(ev.optString("name", ""), ev.optString("cwd", ""), ev.optString("model", ""), ev.optString("env", ""))
+                canChangeModel = ev.optBoolean("can_change_model", false)
+                canChangeEffort = ev.optBoolean("can_change_effort", false)
+                sessionEffort = ev.optString("effort", "")
+                sessionUltracode = ev.optBoolean("ultracode", false)
+                sessionPinned = ev.optBoolean("pinned", false)
+                sessionArchived = ev.optBoolean("archived", false)
+                sessionProject = ev.optString("project", "")
+                sessionGroupName = ev.optString("group_name", "")
+                currentGroupId = ev.optString("group_id", "")
+                sessionName = ""; sessionModel = ""; sessionModelName = ""; sessionEnv = ""; sessionCwd = ""
+                applySessionMeta(ev.optString("name", ""), ev.optString("cwd", ""), ev.optString("model", ""), ev.optString("env", ""), ev.optString("model_name", ""))
+                if (sessionProject.isEmpty()) sessionProject = shortCwd(sessionCwd).substringAfterLast('/')
+                chipFolder?.text = sessionProject
                 applyComposerState(
                     readonly = ev.optBoolean("readonly", false),
                     live = ev.optBoolean("live", false),
@@ -765,6 +1957,12 @@ class MainActivity : Activity() {
                 updateBusyUi(st)
                 val pending = ev.optJSONArray("pending")
                 if (pending != null) for (i in 0 until pending.length()) renderPermission(pending.getJSONObject(i))
+                // 进入会话后顺手取一次 git / 上下文（底部 chips 与右侧面板要用）
+                gitInfo = null; contextInfo = null; filesInfo = null; fileView = null
+                if (chipBranch != null) chipBranch?.text = "branch"
+                if (chipContext != null) chipContext?.text = "上下文 —"
+                send(JSONObject().put("type", "get_git"))
+                send(JSONObject().put("type", "get_context_usage"))
             }
             "auth_failed" -> {
                 wantConnected = false
@@ -780,10 +1978,15 @@ class MainActivity : Activity() {
                     if (type == "permission_request" || type == "permission_resolved" || type == "status" || type == "hello" || type == "history") continue
                     renderHistoryItem(it)
                 }
+                scrollBottom()
             }
             "session" -> {
                 if (ev.optString("session_id").isNotEmpty()) activeSid = ev.optString("session_id")
-                applySessionMeta(ev.optString("name", ""), ev.optString("cwd", ""), ev.optString("model", ""), ev.optString("env", ""))
+                if (ev.has("effort")) sessionEffort = ev.optString("effort", "")
+                if (ev.has("ultracode")) sessionUltracode = ev.optBoolean("ultracode", false)
+                val nm = ev.optString("name", "")
+                if (nm.isNotEmpty()) sessionName = nm
+                applySessionMeta(nm, ev.optString("cwd", ""), ev.optString("model", ""), ev.optString("env", ""), ev.optString("model_name", ""))
                 val pm = ev.optString("permission_mode", "default")
                 serverMode = pm.ifEmpty { "default" }
                 modeIndex = modes.indexOf(serverMode).coerceAtLeast(0)
@@ -795,22 +1998,50 @@ class MainActivity : Activity() {
                 updateBusyUi(st)
                 if (st == "exited") { clearStreaming(); addSystem("Claude 进程已退出" + if (ev.has("code")) " (code ${ev.optInt("code")})" else "") }
             }
-            "user" -> { clearStreaming(); addBubble(ev.optString("text"), true) }
+            "user" -> { clearStreaming(); addUserMessage(ev.optString("text"), ev.optJSONArray("attachments")) }
             "delta" -> onDelta(ev.optString("kind"), ev.optString("text"), live = true)
-            "tool_use" -> { clearStreaming(); addToolUse(ev.optString("id"), ev.optString("name"), ev.optString("summary")) }
-            "tool_result" -> { addToolResult(ev.optString("tool_use_id"), ev.optBoolean("is_error"), ev.optString("preview"), ev.optBoolean("truncated")) }
+            "tool_use" -> { clearStreaming(); addToolUse(ev.optString("id"), ev.optString("name"), ev.optString("summary"), ev.optString("input", "")) }
+            "tool_result" -> { addToolResult(ev.optString("tool_use_id"), ev.optBoolean("is_error"), ev.optString("preview"), ev.optBoolean("truncated"), ev.optString("full", "")) }
             "permission_request" -> renderPermission(ev)
             "permission_resolved" -> resolvePermission(ev.optString("request_id"), ev.optBoolean("allow"), ev.optBoolean("expired"), ev.optBoolean("released"), ev.optBoolean("interrupted"))
             "turn_end" -> { clearStreaming(); onTurnEnd(ev) }
+            "context_usage" -> {
+                contextInfo = ev
+                if (!ev.has("error")) chipContext?.text = "上下文 " + ev.optInt("percent", 0) + "%" + (if (ev.optBoolean("estimated", false)) " ≈" else "")
+                if (rightTab == "context" && rightScrim != null) renderRightPanel()
+            }
+            "git" -> {
+                gitInfo = ev
+                if (ev.optBoolean("ok", false)) chipBranch?.text = ev.optString("branch", "branch") + (if (ev.optInt("ahead") > 0) " ↑" + ev.optInt("ahead") else "") + (if (ev.optInt("behind") > 0) " ↓" + ev.optInt("behind") else "")
+                if (rightTab == "git" && rightScrim != null) renderRightPanel()
+            }
+            "files" -> { filesInfo = ev; fileView = null; if (rightTab == "files" && rightScrim != null) renderRightPanel() }
+            "file" -> { fileView = ev; if (rightTab == "files" && rightScrim != null) renderRightPanel() }
+            "sidechat_reply" -> {
+                val rid = ev.optString("request_id")
+                sideChatBusy = false
+                for (h in sideChatHistory) {
+                    if (h.optString("request_id") == rid) { h.put("answer", ev.optString("answer", "")); h.put("error", ev.optString("error", "")); break }
+                }
+                if (rightTab == "sidechat" && rightScrim != null) renderRightPanel()
+            }
             "notice" -> addSystem(ev.optString("text"))
         }
     }
 
-    private fun applySessionMeta(name: String, cwd: String, model: String, env: String = "") {
-        titleText.text = if (name.isNotEmpty()) name else "Claude 会话"
-        val m = if (model.isNotEmpty() && model != "null") " · $model" else ""
-        val e = if (env.isNotEmpty()) "$env · " else ""
-        meta.text = e + shortCwd(cwd) + m
+    private fun applySessionMeta(name: String, cwd: String, model: String, env: String = "", modelName: String = "") {
+        if (name.isNotEmpty()) sessionName = name
+        titleText.text = sessionName.ifEmpty { "Claude 会话" }
+        if (cwd.isNotEmpty()) sessionCwd = cwd
+        if (env.isNotEmpty()) sessionEnv = env else if (activeKind == "child" && sessionEnv.isEmpty()) sessionEnv = ""
+        if (model.isNotEmpty() && model != "null") { sessionModel = model; sessionModelName = if (modelName.isNotEmpty()) modelName else model.replace(Regex("\\[[^\\]]*\\]$"), "") }
+        val m = if (sessionModel.isNotEmpty()) " · " + sessionModelName + (if (sessionEffort.isNotEmpty()) " " + (effortLabels[sessionEffort] ?: sessionEffort) else "") + (if (sessionUltracode) " · Ultracode" else "") else ""
+        val e = if (sessionEnv.isNotEmpty()) "$sessionEnv · " else ""
+        meta.text = e + shortCwd(sessionCwd) + m
+        if (sessionProject.isEmpty()) sessionProject = shortCwd(sessionCwd).substringAfterLast('/')
+        chipFolder?.text = sessionProject.ifEmpty { "项目" }
+        chipLocation?.text = sessionEnv.ifEmpty { "本地" }
+        chipModel?.text = (sessionModelName.ifEmpty { sessionModel }.ifEmpty { "模型" }) + (if (sessionEffort.isNotEmpty()) " " + (effortLabels[sessionEffort] ?: sessionEffort) else "") + (if (sessionUltracode) " · Ultracode" else "")
     }
 
     /** 历史回放：delta 是累积文本而非增量，其他类型与实时相同。 */
@@ -860,27 +2091,6 @@ class MainActivity : Activity() {
         thinkRow = null
     }
 
-    private fun addBubble(s: String, user: Boolean) {
-        if (user) {
-            val tv = text(s, 15f, color(R.color.text), selectable = true).apply {
-                setPadding(dp(14), dp(10), dp(14), dp(10))
-                background = GradientDrawable().apply {
-                    setColor(color(R.color.surface3))
-                    val big = dpf(16f); val small = dpf(3f)
-                    cornerRadii = floatArrayOf(big, big, small, small, big, big, big, big)
-                }
-                setLineSpacing(dpf(3f), 1f)
-            }
-            tv.maxWidth = ((dp(chatW) - dp(40)) * 0.86f).toInt()
-            val p = lp(top = 14, bottom = 8)
-            p.gravity = Gravity.END
-            msgBox.addView(tv, p)
-        } else {
-            val tv = text(s, 15f, color(R.color.text), selectable = true)
-            msgBox.addView(tv, lp(top = 6, width = -1))
-        }
-        scrollBottom()
-    }
 
     private fun addSystem(s: String, err: Boolean = false) {
         if (s.isEmpty()) return
@@ -904,15 +2114,20 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun addToolUse(id: String, name: String, summary: String): LinearLayout {
+    private fun addToolUse(id: String, name: String, summary: String, input: String = ""): LinearLayout {
         val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.TOP
-            setPadding(0, dp(5), 0, dp(5))
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(2), 0, dp(2))
         }
-        row.addView(icon(toolIcon(name), 15, color(R.color.muted)), lp(end = 8, width = 15, height = 15).apply { topMargin = dp(2) })
-        val inner = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val head = TextView(this).apply {
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+            background = rippleBg(Color.TRANSPARENT, 8)
+            isClickable = true; isFocusable = true
+        }
+        head.addView(icon(toolIcon(name), 15, color(R.color.muted)), lp(end = 8, width = 15, height = 15))
+        val headText = TextView(this).apply {
             textSize = 13f
             setIncludeFontPadding(false)
             setTextIsSelectable(false)
@@ -931,32 +2146,107 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
             maxLines = 1
         }
-        inner.addView(head, lp(width = -1))
-        val res = text("", 12f, color(R.color.muted)).apply {
-            visibility = View.GONE
+        head.addView(headText, LinearLayout.LayoutParams(0, -2, 1f))
+        val arrow = icon(R.drawable.ic_chevron_down, 13, color(R.color.extra_muted))
+        head.addView(arrow, lp(start = 6, width = 13, height = 13))
+
+        // 展开区：输入 + 输出（默认隐藏；整行默认收成一行，和桌面端一致）
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        val inputLabel = closeable(text("输入", 11f, color(R.color.extra_muted), medium = true))
+        val inputView = text("", 12f, color(R.color.muted), mono = true, selectable = true).apply {
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = rounded(color(R.color.bg), 8, dp(1), color(R.color.border))
             setLineSpacing(dpf(2f), 1f)
-            maxLines = 6
-            ellipsize = TextUtils.TruncateAt.END
         }
-        inner.addView(res, lp(top = 2, width = -1))
-        row.addView(inner, LinearLayout.LayoutParams(0, -2, 1f))
-        if (id.isNotEmpty()) { toolResults[id] = res; toolRows[id] = row }
-        msgBox.addView(row, lp(top = 2, width = -1))
+        val resultLabel = closeable(text("输出", 11f, color(R.color.extra_muted), medium = true))
+        val resultView = text("", 12f, color(R.color.muted), mono = true, selectable = true).apply {
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = rounded(color(R.color.bg), 8, dp(1), color(R.color.border))
+            setLineSpacing(dpf(2f), 1f)
+        }
+        body.addView(inputLabel, lp(start = 2, top = 2, bottom = 3))
+        body.addView(inputView, lp(width = -1))
+        body.addView(resultLabel, lp(start = 2, top = 8, bottom = 3))
+        body.addView(resultView, lp(bottom = 4, width = -1))
+        row.addView(head, lp(width = -1))
+        row.addView(body, lp(start = 23, width = -1))
+
+        val tr = ToolRow(id, row, head, arrow, body, inputView, resultView, resultLabel)
+        tr.input = input
+        if (id.isNotEmpty()) { toolViews[id] = tr; toolResults[id] = resultView; toolRows[id] = row }
+        lastToolId = id
+        head.setOnClickListener { tr.applyExpanded(!tr.expanded); scrollBottom() }
+        tr.refresh()
+        if (toolDefaultExpanded) tr.applyExpanded(true)
+        msgBox.addView(row, lp(width = -1))
+        fadeIn(row, 6f)
         scrollBottom()
         return row
     }
 
-    private fun addToolResult(toolUseId: String, isError: Boolean, preview: String, truncated: Boolean) {
-        val res = toolResults[toolUseId] ?: toolResults.values.lastOrNull()
-        val line = (if (isError) "✗ " else "✓ ") + preview.replace("\n", " ").take(240) + if (truncated) " …" else ""
-        if (res != null) {
-            res.text = line
-            res.setTextColor(if (isError) color(R.color.err) else color(R.color.muted))
-            res.visibility = if (showToolResult || isError) View.VISIBLE else View.GONE
-        } else {
-            if (showToolResult || isError) addSystem(line, isError)
+    private fun addToolResult(toolUseId: String, isError: Boolean, preview: String, truncated: Boolean, full: String = "") {
+        val tr = toolViews[toolUseId] ?: toolViews[lastToolId]
+        if (tr != null) {
+            tr.isError = isError
+            tr.hasResult = true
+            tr.result = if (full.isNotEmpty()) full else preview
+            tr.refresh()
+            // 默认收起时只保留单行头部；结果是否可见由展开状态决定（出错时头部图标也没变，展开能看到 ✗ 输出）
+        } else if (showToolResult || isError) {
+            addSystem((if (isError) "✗ " else "✓ ") + preview.replace("\n", " ").take(240) + if (truncated) " …" else "", isError)
         }
         scrollBottom()
+    }
+
+    /** 用户消息气泡（可带附件小卡片）。 */
+    private fun addUserMessage(s: String, atts: JSONArray?) {
+        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
+        if (atts != null && atts.length() > 0) {
+            val row = FlowLayout(this)
+            for (i in 0 until atts.length()) {
+                val a = atts.getJSONObject(i)
+                val isImg = a.optString("kind") == "image"
+                val c = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
+                    background = rounded(color(R.color.surface2), 8, dp(1), color(R.color.border))
+                }
+                c.addView(icon(if (isImg) R.drawable.ic_image else R.drawable.ic_file, 13, color(R.color.muted)), lp(end = 6, width = 13, height = 13))
+                val nm = a.optString("name"); c.addView(closeable(text(if (nm.length > 18) nm.take(16) + "…" else nm, 12f, color(R.color.muted))))
+                row.addView(c, lp(end = 6, bottom = 4))
+            }
+            wrap.addView(row, lp(width = -2))
+        }
+        if (s.isNotEmpty()) {
+            val tv = text(s, 15f, color(R.color.text), selectable = true).apply {
+                setPadding(dp(14), dp(10), dp(14), dp(10))
+                background = GradientDrawable().apply {
+                    setColor(color(R.color.surface3))
+                    val big = dpf(16f); val small = dpf(3f)
+                    cornerRadii = floatArrayOf(big, big, small, small, big, big, big, big)
+                }
+                setLineSpacing(dpf(3f), 1f)
+            }
+            tv.maxWidth = ((dp(chatW) - dp(40)) * 0.86f).toInt()
+            // 必须显式 WRAP_CONTENT：竖向 LinearLayout 默认给 MATCH_PARENT，父容器是 wrap_content 时
+            // 会先按附件行宽度二次测量，导致气泡被压成一行的宽度并把文字裁掉
+            wrap.addView(tv, LinearLayout.LayoutParams(-2, -2))
+        }
+        val p = lp(top = 14, bottom = 8)
+        p.gravity = Gravity.END
+        msgBox.addView(wrap, p)
+        fadeIn(wrap, 10f)
+        scrollBottom()
+    }
+
+    private fun addBubble(s: String, user: Boolean) {
+        if (user) addUserMessage(s, null)
+        else {
+            val tv = text(s, 15f, color(R.color.text), selectable = true)
+            msgBox.addView(tv, lp(top = 6, width = -1))
+            fadeIn(tv, 8f)
+            scrollBottom()
+        }
     }
 
     // ---------------------------------------------------------------- 权限审批卡片（Paseo 卡片样式）
@@ -1289,6 +2579,10 @@ class MainActivity : Activity() {
             val r = ev.optString("result")
             if (r.isNotEmpty()) addSystem("错误: " + r.take(300), err = true)
         }
+        // 本轮结束后顺手刷新上下文用量与 git（chips / 面板显示最新值）
+        if (ev.optString("subtype") == "success") {
+            send(JSONObject().put("type", "get_context_usage"))
+        }
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(10), 0, dp(4)) }
         row.addView(icon(R.drawable.ic_spark, 13, if (ev.optBoolean("is_error")) color(R.color.err) else color(R.color.muted)), lp(end = 6, width = 13, height = 13))
         row.addView(closeable(text(parts.joinToString(" · "), 12f, if (ev.optBoolean("is_error")) color(R.color.err) else color(R.color.muted))))
@@ -1296,32 +2590,55 @@ class MainActivity : Activity() {
         scrollBottom()
     }
 
-    // ---------------------------------------------------------------- 会话列表
+    // ---------------------------------------------------------------- 会话列表（按桌面端分组）
+    /** 主列表：置顶 / 桌面端手建分组 / 未分组 / 已归档（归档默认折叠，顶栏按钮打开）。 */
     private fun renderSessions(items: JSONArray?) {
         sessionsBox.removeAllViews()
         if (items == null || items.length() == 0) {
             sessionsBox.addView(text("没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
             return
         }
-        var i = 0
-        while (i < items.length()) {
-            val live = items.getJSONObject(i).optBoolean("live", false)
-            var j = i
-            while (j < items.length() && items.getJSONObject(j).optBoolean("live", false) == live) j++
-            // 分组标题
+        val all = ArrayList<JSONObject>()
+        for (i in 0 until items.length()) all.add(items.getJSONObject(i))
+        val pinned = all.filter { it.optBoolean("pinned") && !it.optBoolean("archived") }
+        val archived = all.filter { it.optBoolean("archived") }
+        val sections = ArrayList<Pair<String, String>>()
+        lastSections?.let { sec -> for (i in 0 until sec.length()) { val s = sec.getJSONObject(i); if (s.optString("kind") == "manual" && s.optString("name").isNotEmpty()) sections.add(s.optString("id") to s.optString("name")) } }
+        if (sections.isEmpty()) lastGroups?.let { grp -> for (i in 0 until grp.length()) { val g = grp.getJSONObject(i); sections.add(g.optString("id") to g.optString("name")) } }
+        val groupedIds = sections.map { it.first }.toSet()
+        val ungrouped = all.filter { !it.optBoolean("archived") && !it.optBoolean("pinned") && (it.optString("group_id").isEmpty() || !groupedIds.contains(it.optString("group_id"))) }
+        fun sorted(list: List<JSONObject>) = list.sortedWith(compareByDescending<JSONObject> { it.optBoolean("live") }.thenByDescending { it.optLong("updated_at", 0) })
+        fun addGroup(key: String, title: String, iconRes: Int, list: List<JSONObject>, count: Int = list.size, forceCollapsed: Boolean = false, accent: Boolean = false) {
+            if (list.isEmpty() && !forceCollapsed) return
+            val isCollapsed = listCollapsed.contains(key)
             val gh = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(6), dp(16), dp(6), dp(6))
+                setPadding(dp(6), dp(14), dp(6), dp(6))
+                background = rippleBg(Color.TRANSPARENT, 8)
+                isClickable = true; isFocusable = true
+                setOnClickListener { if (isCollapsed) listCollapsed.remove(key) else listCollapsed.add(key); renderSessions(lastSessionsItems) }
             }
-            gh.addView(icon(if (live) R.drawable.ic_power else R.drawable.ic_clock, 14, color(R.color.muted)), lp(end = 8, width = 14, height = 14))
-            gh.addView(closeable(text(if (live) "正在运行" else "历史会话", 13f, color(R.color.muted), medium = true)))
+            gh.addView(icon(if (isCollapsed) R.drawable.ic_chevron_right else R.drawable.ic_chevron_down, 12, color(R.color.extra_muted)), lp(end = 4, width = 12, height = 12))
+            gh.addView(icon(iconRes, 14, if (accent) color(R.color.accent_bright) else color(R.color.muted)), lp(end = 6, width = 14, height = 14))
+            gh.addView(closeable(text(title, 13f, color(R.color.muted), medium = true)))
             gh.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-            gh.addView(closeable(text("${j - i}", 12f, color(R.color.extra_muted))))
+            gh.addView(closeable(text("$count", 12f, color(R.color.extra_muted))))
             sessionsBox.addView(gh, lp(width = -1))
-            for (k in i until j) sessionsBox.addView(buildSessionRow(items.getJSONObject(k)), lp(width = -1))
-            i = j
+            if (isCollapsed) return
+            for (it in sorted(list)) {
+                val r = buildSessionRow(it)
+                sessionsBox.addView(r, lp(width = -1))
+            }
         }
+        addGroup("pinned", "置顶", R.drawable.ic_pin, pinned, accent = true)
+        for ((gid, name) in sections) {
+            val list = all.filter { !it.optBoolean("archived") && !it.optBoolean("pinned") && it.optString("group_id") == gid }
+            addGroup("g:" + gid, name, R.drawable.ic_folder, list)
+        }
+        addGroup("sessions", "未分组", R.drawable.ic_clock, ungrouped)
+        if (archived.isNotEmpty() && showArchived) addGroup("archived", "已归档", R.drawable.ic_archive, archived, forceCollapsed = false)
+        // 归档保持折叠，只有点顶栏归档按钮才展开（showArchived=true 时默认展开）
     }
 
     private fun buildSessionRow(it: JSONObject): View {
@@ -1334,10 +2651,13 @@ class MainActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(10), dp(6), dp(10))
+            setPadding(dp(6), dp(10), dp(2), dp(10))
             background = rippleBg(Color.TRANSPARENT, 12)
             isClickable = true; isFocusable = true
-            setOnClickListener { send(JSONObject().put("type", "attach_session").put("session_id", sid)) }
+            setOnClickListener {
+                if (drawerScrim != null) closeDrawer(instant = true)
+                send(JSONObject().put("type", "attach_session").put("session_id", sid))
+            }
         }
         // 字形 + 状态角标
         val glyph = FrameLayout(this)
@@ -1360,45 +2680,45 @@ class MainActivity : Activity() {
             background = rounded(color(R.color.surface2), 9)
             addView(glyph, FrameLayout.LayoutParams(-1, -1))
         }
-        row.addView(glyphWrap, lp(width = 32, height = 32))
+        row.addView(glyphWrap, lp(width = 34, height = 34))
 
         val main = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val name = it.optString("name", "")
         val env = it.optString("env", "")
         val nameRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        nameRow.addView(closeable(text(if (name.isNotEmpty()) name else "会话 " + sid.take(8), 15f, color(R.color.text))).apply {
+        if (it.optBoolean("pinned")) nameRow.addView(icon(R.drawable.ic_pin, 11, color(R.color.accent_bright)), lp(end = 4, width = 11, height = 11))
+        nameRow.addView(closeable(text(if (name.isNotEmpty()) name else "会话 " + sid.take(8), 14.5f, if (it.optBoolean("archived")) color(R.color.muted) else color(R.color.text))).apply {
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END
         }, LinearLayout.LayoutParams(0, -2, 1f))
         if (env.isNotEmpty()) {
-            nameRow.addView(text(env, 11f, color(R.color.accent_bright), medium = true).apply {
-                setPadding(dp(6), dp(2), dp(6), dp(2))
+            nameRow.addView(text(env, 10.5f, color(R.color.accent_bright), medium = true).apply {
+                setPadding(dp(5), dp(1), dp(5), dp(1))
                 background = rounded(color(R.color.surface2), 6, dp(1), color(R.color.border_accent))
             }, lp(start = 6, width = -2))
         }
         main.addView(nameRow, lp(width = -1))
         val subParts = ArrayList<String>()
-        subParts.add(shortCwd(it.optString("cwd", "")))
+        val eff = it.optString("effort", "")
+        val proj = it.optString("project", "")
+        subParts.add(if (proj.isNotEmpty()) proj else shortCwd(it.optString("cwd", "")))
+        if (eff.isNotEmpty()) subParts.add(effortLabels[eff] ?: eff)
         if (!live && it.optLong("updated_at", 0) > 0) subParts.add(ago(it.optLong("updated_at", 0)))
         if (live) subParts.add(if (isRemote) (if (busy) "手机控制中 · 运行" else "手机控制中") else (if (busy) "运行中" else "空闲"))
         main.addView(closeable(text(subParts.joinToString(" · "), 12f, color(R.color.muted))).apply {
-            maxLines = 1; ellipsize = TextUtils.TruncateAt.START
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
         }, lp(top = 2, width = -1))
-        row.addView(main, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(12) })
+        row.addView(main, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(10) })
 
-        if (live && !isRemote) {
-            val pill = text("续接", 13f, color(R.color.text), medium = true).apply {
-                gravity = Gravity.CENTER
-                setPadding(dp(14), 0, dp(14), 0)
-                background = rippleBg(color(R.color.surface2), 999, dp(1), color(R.color.border_accent))
-                isClickable = true; isFocusable = true
-                setOnClickListener {
-                    send(JSONObject().put("type", "attach_session").put("session_id", sid).put("fork", true))
-                }
-            }
-            row.addView(pill, lp(start = 8, width = -2, height = 30))
-        } else {
-            row.addView(icon(R.drawable.ic_chevron_right, 16, color(R.color.extra_muted)), lp(start = 4, end = 4, width = 16, height = 16))
+        // 「⋯」操作菜单（重命名/置顶/归档/分组/Fork/删除）
+        val item = it
+        val dismissDrawer = drawerScrim != null
+        val more = FrameLayout(this).apply {
+            background = rippleCircle(Color.TRANSPARENT)
+            isClickable = true; isFocusable = true
+            setOnClickListener { showRowMenu(item) }
+            addView(icon(R.drawable.ic_more, 16, color(R.color.extra_muted)), FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
         }
+        row.addView(more, lp(width = 32, height = 32))
         return row
     }
 
@@ -1417,10 +2737,10 @@ class MainActivity : Activity() {
             isClickable = true
             setOnClickListener { }
         }
-        card.addView(text("新建会话", 17f, color(R.color.text), medium = true), lp(width = -1))
-        card.addView(closeable(text("在指定工作目录启动一个由手机控制的新会话", 12f, color(R.color.muted))), lp(top = 4, width = -1))
+        card.addView(text("新建对话", 17f, color(R.color.text), medium = true), lp(width = -1))
+        card.addView(closeable(text("选择项目目录，启动一个由手机控制的新会话", 12f, color(R.color.muted))), lp(top = 4, width = -1))
         val edit = EditText(this).apply {
-            hint = "工作目录，例如 E:\\project"
+            hint = "工作目录，例如 E:\\project 或 /home/zzx/project"
             setHintTextColor(color(R.color.extra_muted))
             setTextColor(color(R.color.text))
             textSize = 15f
@@ -1434,7 +2754,51 @@ class MainActivity : Activity() {
             }
             tintInput(this)
         }
-        card.addView(edit, lp(top = 14, width = -1))
+        card.addView(edit, lp(top = 12, width = -1))
+
+        // 项目列表（最近用过的目录，来自桌面端记录 + 历史 + 运行中 + 本机/ WSL 家目录）
+        val projList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun fillProjects() {
+            projList.removeAllViews()
+            val arr = projects ?: return
+            if (arr.length() == 0) return
+            projList.addView(closeable(text("最近的项目", 12f, color(R.color.muted), medium = true)), lp(start = 4, top = 12, bottom = 4))
+            val shown = minOf(arr.length(), 12)
+            for (i in 0 until shown) {
+                val p = arr.getJSONObject(i)
+                val cwd = p.optString("cwd")
+                val name = p.optString("name", cwd)
+                val env = p.optString("env", "")
+                val count = p.optInt("count", 0)
+                val live = p.optInt("live", 0)
+                val r = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(8), dp(10), dp(8), dp(10))
+                    background = rippleBg(Color.TRANSPARENT, 10)
+                    isClickable = true; isFocusable = true
+                    setOnClickListener { edit.setText(cwd); edit.setSelection(edit.text.length) }
+                }
+                r.addView(icon(if (env.isNotEmpty()) R.drawable.ic_terminal else R.drawable.ic_folder, 16, color(R.color.muted)), lp(end = 10, width = 16, height = 16))
+                val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                val nr = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+                nr.addView(closeable(text(name, 14f, color(R.color.text), medium = true)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(0, -2, 1f))
+                if (live > 0) nr.addView(closeable(text("● 运行", 10.5f, color(R.color.dot_success), medium = true)), lp(start = 6))
+                if (env.isNotEmpty()) nr.addView(closeable(text(env, 10.5f, color(R.color.accent_bright), medium = true)), lp(start = 6))
+                nr.addView(closeable(text("$count", 11f, color(R.color.extra_muted))), lp(start = 6))
+                col.addView(nr, lp(width = -1))
+                col.addView(closeable(text(shortCwd(cwd), 11.5f, color(R.color.muted), mono = true)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.START }, lp(top = 2, width = -1))
+                r.addView(col, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(10) })
+                projList.addView(r, lp(width = -1))
+            }
+        }
+        fillProjects()
+        if (projects == null) {
+            projList.addView(closeable(text("读取项目列表…", 12f, color(R.color.extra_muted))), lp(start = 4, top = 10))
+            send(JSONObject().put("type", "list_projects"))
+        }
+        val pv = tidyScroll(ScrollView(this).apply { isFillViewport = false })
+        pv.addView(projList, ViewGroup.LayoutParams(-1, -2))
+        card.addView(pv, LinearLayout.LayoutParams(-1, dp(216)).apply { topMargin = dp(4) })
 
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END or Gravity.CENTER_VERTICAL }
         val cancel = text("取消", 14f, color(R.color.text), medium = true).apply {
@@ -1452,21 +2816,18 @@ class MainActivity : Activity() {
             setOnClickListener {
                 val cwd = edit.text.toString().trim()
                 hideOverlay()
-                send(JSONObject().put("type", "new_session").put("cwd", cwd))
+                send(JSONObject().put("type", "new_session").put("cwd", cwd).put("effort", defaultEffort).put("model", defaultModel))
             }
         }
         actions.addView(cancel, lp(height = 38, width = -2))
         actions.addView(ok, lp(start = 8, height = 38, width = -2))
-        card.addView(actions, lp(top = 16, width = -1))
+        card.addView(actions, lp(top = 12, width = -1))
 
-        val cardW = minOf(screenW - dp(48), dp(420))
+        val cardW = minOf(screenW - dp(32), dp(440))
         scrim.addView(card, FrameLayout.LayoutParams(cardW, -2, Gravity.CENTER))
         rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
         overlay = scrim
-        edit.requestFocus()
-        edit.post {
-            (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)?.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT)
-        }
+        popIn(card)
     }
 
     // ---------------------------------------------------------------- 设置页
@@ -1479,6 +2840,8 @@ class MainActivity : Activity() {
     private fun closeSettings() {
         showScreen(settingsReturnScreen)
         if (settingsReturnScreen == "list") send(JSONObject().put("type", "list_sessions"))
+        // 从设置里切主题会整套重建视图：聊天页是新建的空视图，必须重新 attach 才能拿回历史与状态
+        if (settingsReturnScreen == "chat" && activeSid.isNotEmpty() && authed) send(JSONObject().put("type", "attach_session").put("session_id", activeSid))
     }
 
     private fun settingsCard(title: String, build: (LinearLayout) -> Unit): LinearLayout {
@@ -1637,15 +3000,27 @@ class MainActivity : Activity() {
                 renderSettings()
             }, lp(width = -1))
             card.addView(divider(), lp(top = 2, bottom = 2, width = -1, height = 1))
-            card.addView(toggleRow("显示每轮用时与费用", "每轮回答结束后显示用时和花费", showMeta) { v ->
+            card.addView(toggleRow("工具调用默认展开", "关闭时工具调用行收成一行（和桌面端一致），点一下展开", toolDefaultExpanded) { v ->
+                toolDefaultExpanded = v
+                sp.edit().putBoolean(Prefs.TOOL_EXPANDED, v).apply()
+                renderSettings()
+            }, lp(width = -1))
+            card.addView(divider(), lp(top = 2, bottom = 2, width = -1, height = 1))
+            card.addView(toggleRow("显示工具结果摘要", "展开工具调用时显示输出内容", showToolResult) { v ->
+                showToolResult = v
+                sp.edit().putBoolean(Prefs.SHOW_TOOL_RESULT, v).apply()
+                renderSettings()
+            }, lp(width = -1))
+            card.addView(divider(), lp(top = 2, bottom = 2, width = -1, height = 1))
+            card.addView(toggleRow("显示每轮用时与费用", "回复结束时显示本轮用时、花费与 token 用量", showMeta) { v ->
                 showMeta = v
                 sp.edit().putBoolean(Prefs.SHOW_META, v).apply()
                 renderSettings()
             }, lp(width = -1))
             card.addView(divider(), lp(top = 2, bottom = 2, width = -1, height = 1))
-            card.addView(toggleRow("显示工具结果摘要", "在工具调用行下方显示结果预览", showToolResult) { v ->
-                showToolResult = v
-                sp.edit().putBoolean(Prefs.SHOW_TOOL_RESULT, v).apply()
+            card.addView(toggleRow("显示「续接副本」条", "只读镜像 / 真同步时在输入框上方显示续接副本按钮（默认关闭）", showForkButton) { v ->
+                showForkButton = v
+                sp.edit().putBoolean(Prefs.SHOW_FORK_BUTTON, v).apply()
                 renderSettings()
             }, lp(width = -1))
         }, lp(bottom = 18, width = -1))
@@ -1756,12 +3131,13 @@ class MainActivity : Activity() {
         sendBtn.background = rippleCircle(if (writable) color(R.color.accent) else color(R.color.surface2))
         sendIcon.setColorFilter(if (writable) onAccent() else color(R.color.extra_muted))
         input.hint = when {
-            readonly -> "只读镜像：点上方「在手机续接」后在手机输入"
+            readonly -> "只读镜像：点右上「⋯」→ Fork 副本后在手机输入"
             live -> "输入消息…（真同步到桌面端原会话）"
             else -> "输入消息…"
         }
         modeBtn.visibility = if (canSetMode) View.VISIBLE else View.GONE
-        roBar.visibility = if (readonly || live) View.VISIBLE else View.GONE
+        // 「续接副本」条默认隐藏（没什么用）；只有设置里打开开关才显示（需求 7）
+        roBar.visibility = if ((readonly || live) && showForkButton) View.VISIBLE else View.GONE
         if (readonly) {
             roBarText.text = "只读镜像 · 桌面端正在使用此会话"
             roBarBtn.text = "在手机续接（副本）"
@@ -1782,6 +3158,8 @@ class MainActivity : Activity() {
         msgBox.removeAllViews()
         toolResults.clear()
         toolRows.clear()
+        toolViews.clear()
+        lastToolId = ""
         permCards.clear()
         permActions.clear()
         clearStreaming()

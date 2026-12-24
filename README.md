@@ -1,14 +1,43 @@
-# Claude 远程控制（安卓 + PC 桥接服务 + 桌面端插件）
+# Claude 远程控制（安卓 App + 浏览器 + PC 桥接服务 + 桌面端插件）
 
-用手机（安卓 App 或浏览器）远程查看和操控跑在你电脑上的 Claude Code / Claude 桌面端会话：会话列表、实时流式输出、工具调用、在手机上**批准/拒绝**权限请求、回答 `AskUserQuestion`、批准计划、中断、切换审批模式；对桌面端**正在运行**的会话还能**真同步**——手机发的消息直接注入原会话，手机上的审批 / 中断 / 切换模式也直接作用于原会话，两端看到的是同一份对话。桥接服务可以装成 Claude Code 插件（`plugin/`），**跟随桌面端会话自动启动**，不需要手动开服务。
+用手机（安卓 App 或浏览器）远程查看和操控跑在你电脑上的 Claude Code / Claude 桌面端会话：
+
+- **会话列表与桌面端同步**：左侧抽屉直接按 Claude 桌面端侧栏的分组展示（置顶、各个手动分组、未分组、已归档），会话的标题、置顶、归档、模型、思考强度、Ultracode、WSL 发行版都来自桌面端的数据；支持重命名、置顶、归档、移动到分组、Fork 副本、删除。
+- **实时同步**：实时流式输出、工具调用（默认收成一行，点开看输入/输出，和桌面端一样）、在手机上**批准/拒绝**权限请求、回答 `AskUserQuestion`、批准计划、中断、切换审批模式；对桌面端**正在运行**的会话还能**真同步**——手机发的消息直接注入原会话，手机上的审批 / 中断也直接作用于原会话。
+- **右侧详情面板**：操作（重命名/置顶/归档/移动分组/Fork/旁聊/删除）、文件浏览器（直接读项目目录与文件）、Git（分支、变更、diff 统计、最近提交）、上下文用量（实时百分比与构成 + 桌面端账本）、**旁聊 Sidechat**（不写入主对话、不带工具，用同一会话的上下文回答）。
+- **底部信息胶囊**：项目 · 位置（本地 / WSL · Debian）· 当前分支 · 模型（点开可切模型 / 思考强度 / Ultracode）· 上下文用量百分比。
+- **新建对话可选项目**：列出最近的项目（带是否运行、WSL 标记、会话数），点一下填进目录。
+- **附件**：输入框左侧「＋」可拍照、选图片（可多选，自动压缩）、选任意文件，图片以 base64 直接作为 image 内容块发给 Claude。
+- **5 套主题（无绿色）**：石墨蓝（默认）、锌灰、午夜蓝、Claude 暖橙、浅色；界面带淡入/滑入/弹层动画，适配竖屏手机。
+- **桥接服务可装成 Claude Code 插件**（`plugin/`），**跟随桌面端会话自动启动**，不需要手动开服务。
 
 ```
 安卓 App ──WebSocket──▶ 桥接服务 server.js（Windows / Debian / Linux / macOS 均可运行）
                           ├─ 运行中的会话：跟随转录 jsonl 实时镜像 + cc-msg 消息管道注入原会话（真同步）
                           │    + PermissionRequest hook（设置里的 HTTP hook）把桌面端审批/提问/计划确认转发到手机
-                          ├─ 续接副本：claude --resume --fork-session 派生副本，手机全权控制
-                          └─ 历史会话/新会话：claude CLI（stream-json 双向管道），手机全权控制
+                          ├─ 续接副本 / 历史会话 / 新会话：claude CLI（stream-json 双向管道），手机全权控制
+                          └─ 桌面端数据：会话元数据（标题/置顶/归档/分组/模型/effort）、侧栏分组、用量账本
 ```
+
+## 截图
+
+| 对话（工具调用收起） | 工具调用展开 | 左侧抽屉（桌面端分组） | 新建对话选项目 |
+| --- | --- | --- | --- |
+| <img src="docs/screenshots/app-chat.png" width="230"> | <img src="docs/screenshots/app-tool-expanded.png" width="230"> | <img src="docs/screenshots/app-drawer.png" width="230"> | <img src="docs/screenshots/app-new-session.png" width="230"> |
+
+| 右侧面板 · 操作 | 上下文用量 | Git | 文件 |
+| --- | --- | --- | --- |
+| <img src="docs/screenshots/app-panel-actions.png" width="230"> | <img src="docs/screenshots/app-panel-context.png" width="230"> | <img src="docs/screenshots/app-panel-git.png" width="230"> | <img src="docs/screenshots/app-panel-files.png" width="230"> |
+
+| 旁聊 Sidechat | 模型 / 思考强度 / Ultracode | 附件菜单 | 设置（主题等） |
+| --- | --- | --- | --- |
+| <img src="docs/screenshots/app-sidechat.png" width="230"> | <img src="docs/screenshots/app-model-menu.png" width="230"> | <img src="docs/screenshots/app-attach-menu.png" width="230"> | <img src="docs/screenshots/app-settings.png" width="230"> |
+
+浏览器客户端（同一套功能，深色主题）：
+
+| 会话列表（桌面端分组） | 对话（工具收起） |
+| --- | --- |
+| <img src="docs/screenshots/web-list.jpg" width="330"> | <img src="docs/screenshots/web-chat.jpg" width="330"> |
 
 ## 目录
 
@@ -16,22 +45,87 @@
 | --- | --- |
 | `dist/ClaudeRemote-demo.apk` | 可安装的安卓 APK（debug 签名） |
 | `server/server.js` | 桥接服务（Node.js + ws，单文件） |
-| `server/public/index.html` | 浏览器客户端（同一服务同时提供，可先用它确认链路） |
+| `server/public/index.html` | 浏览器客户端（同一服务同时提供，功能与 App 对齐） |
 | `server/deploy/claude-remote.service` | Debian/Ubuntu 上的 systemd 服务示例 |
 | `plugin/` | Claude Code 插件（marketplace + `remote-bridge` 插件）与安装脚本 `plugin/install.mjs` |
 | `android/` | 安卓源码（Kotlin + 原生 View + OkHttp，无 AndroidX 依赖） |
+| `docs/screenshots/` | 上面的截图 |
+
+## 界面与功能（安卓 App / 浏览器）
+
+### 会话列表与左侧抽屉
+
+- 会话按**桌面端侧栏分组**排列：`置顶` → 各手动分组（名字与顺序来自桌面端 `claude_desktop_config.json` 的 `dframe-code-sections` / `dframe-group-scopes`）→ `未分组` → `已归档`（默认折叠，列表右上角归档图标可切换显示）。
+- 列表/抽屉里的分组标题可点击折叠；每行显示会话名、项目、思考强度、相对时间、运行状态、`WSL · Debian` 等环境标签。
+- 每行的「⋯」菜单：**重命名**（写进转录的 `custom-title` 并覆盖显示名）、**置顶/取消置顶**、**归档/取消归档**、**移动到分组**、**Fork 副本**（在手机/网页续接）、**删除会话**（只在本服务的 `~/.claude-remote/overrides.json` 里记为删除，不改桌面端文件）。
+- 对话页左上角菜单按钮打开抽屉，底部「＋ 新建对话」与列表/设置入口。
+
+### 对话页
+
+- 顶部：返回抽屉、标题、`环境 · 目录 · 模型 effort` 副标题、连接状态点、右侧「⋯」打开详情面板。
+- 消息区：用户气泡（带附件标签）、思考过程、助手正文、工具调用行、每轮用时/费用。
+- **工具调用默认收成一行**（图标 + 工具名 + 摘要 + 箭头），点一下展开/收起，展开后显示「输入」与「输出」（错误输出标红）。设置里可改为默认展开，或关闭输出摘要。
+- 底部输入区：输入框（多行自适应）、`＋` 附件菜单、审批模式下拉（`default / auto / acceptEdits / plan / dontAsk / bypassPermissions`）、中断按钮、发送按钮。
+- 输入框下方 **chips**：`项目`（打开文件面板）、`位置`（本地 / WSL · Debian，打开操作面板）、`分支`（打开 Git 面板）、`模型 effort`（弹出模型/思考强度/Ultracode 菜单）、`上下文 N%`（打开上下文面板）。上下文为实时值时显示 `N%`，估算值时带 `≈`。
+- **续接副本**条默认隐藏：只读镜像 / 真同步时不再占用输入框上方，可在 **设置 → 对话显示 → 显示「续接副本」条** 打开；Fork 入口在「⋯」面板与行菜单里。
+
+### 附件上传
+
+- `＋` → **拍照**（系统相机，`IMAGE_CAPTURE`）、**选择图片**（相册多选，自动缩放到 ≤1568px、JPEG 84%）、**选择文件**（任意类型，≤8MB）。一次最多 8 个附件。
+- 图片在子进程会话里以 `{type:"image", source:{type:"base64", ...}}` 内容块直接发给 Claude（模型能直接看图）；在真同步会话里图片与文件会保存到磁盘（Windows：`~/.claude-remote/uploads/<会话>/`；WSL：`/tmp/claude-remote-uploads/`），并把保存路径作为说明注入原会话。
+- 浏览器端同样支持 `＋` 菜单 / 粘贴图片，读取为 base64 发送。
+
+### 右侧详情面板（「⋯」）
+
+| 标签 | 内容 |
+| --- | --- |
+| **操作** | 会话信息（项目 / 位置 / 目录 / 模型 / Ultracode / 模式 / 分组）+ 重命名、置顶、归档、移动到分组、Fork 副本、旁聊、删除 |
+| **文件** | 浏览会话工作目录（含 WSL 路径），点文件直接读取内容（≤512KB 文本），带「上一级」与刷新 |
+| **Git** | 当前分支、ahead/behind、变更文件（带状态徽标）、`diff --stat`、最近提交 |
+| **上下文** | 实时/估算用量百分比、进度条、构成分类（System prompt / System tools / MCP / Skills / Messages / Autocompact buffer 等，来自 CLI `get_context_usage`），以及桌面端用量账本（累计花费、轮数、输入/输出/缓存读、工具调用计数） |
+| **旁聊** | 见下 |
+
+### 旁聊 Sidechat
+
+问一个**不影响主对话**的小问题：不写入对话记录、不带工具、由同一会话的上下文回答。
+
+- 子进程会话（Fork / 历史 / 新会话）：通过 CLI 控制协议 `side_question` 直接问，主对话可以同时在跑。
+- 只读镜像 / 真同步会话：起一个临时的 `claude -p --no-session-persistence [--resume <id> --fork-session]` 进程回答（不写入任何会话文件）。
+- 多轮旁聊会带上之前的问答作为 history。
+
+### 模型 / 思考强度 / Ultracode
+
+- 点「模型」chip 打开菜单：模型列表（别名 · 显示名 · 描述，读取桌面端 `settings.json` 的 `ANTHROPIC_DEFAULT_*_MODEL*`；多个别名映射到同一个上游模型时用 `Fable / Opus / Sonnet / Haiku` 前缀区分）、思考强度 `Low / Medium / High / Extra / Max`、Ultracode 开关。
+- 子进程会话（`can_change_model / can_change_effort` 为 true）：走 CLI 控制协议 `set_model` 与 `apply_flag_settings {effortLevel, ultracode}`，即时生效。
+- 只读镜像 / 真同步：模型与强度跟随桌面端（菜单里会提示），要切换请 Fork 副本。
+
+### 新建对话
+
+「＋ 新建对话」弹出对话框：工作目录输入框 + **最近的项目**列表（来自桌面端与历史转录的 cwd 聚合，显示项目名、短路径、是否运行中、WSL 标记、会话数），点项目即填入目录；「开始」后以桌面端默认模型 / 思考强度 / effort 启动新的 CLI 子进程会话。
+
+### 主题与动画
+
+- 5 套主题：**石墨蓝**（默认，蓝色强调色，无绿色）、**锌灰**、**午夜蓝**、**Claude 暖橙**、**浅色**。颜色全部走 `colors.xml` 令牌，状态栏/导航栏、气泡、卡片、抽屉、弹层跟着变。
+- 动画：新消息淡入上浮、抽屉从左侧滑入、右侧面板从右侧滑入、弹层弹入、发送/工具按钮按压缩放、状态点脉冲、工具行箭头旋转。
 
 ## 会话类型与手机上的能力
 
-打开 App 后先看到**会话列表**，分两组：「正在运行」和「历史会话」。
-
 | 会话 | 手机上点开后的行为 | 手机能力 |
 | --- | --- | --- |
-| **正在运行**（Claude 桌面端 / 终端里的交互式会话） | **真同步**：实时跟随转录文件；输入框里发的消息通过该会话的消息管道（cc-msg）注入原会话；审批 / 提问 / 计划确认通过 PermissionRequest hook 转发到手机；中断走管道的 `priority:"now"` 帧；原会话的思考和回复也会流回手机。 | 发送消息、审批、回答提问、批准计划、中断、切换审批模式（见下）。底部有「续接副本」按钮可一键派生副本。 |
-| 运行中的会话找不到消息管道或令牌 | 退化为**只读镜像**：桌面端里发生的一切手机都能看到，输入框禁用。 | 只读；底部「在手机续接（副本）」派生副本。 |
-| **续接副本**（`--resume <id> --fork-session`） | 从桌面端会话派生的独立副本，桌面端原会话完全不受影响。 | 发送、审批、问答、计划批准、中断、切换模式（全功能）。 |
+| **正在运行**（Claude 桌面端 / 终端里的交互式会话） | **真同步**：实时跟随转录文件；输入框里发的消息通过该会话的消息管道（cc-msg）注入原会话；审批 / 提问 / 计划确认通过 PermissionRequest hook 转发到手机；中断走管道的 `priority:"now"` 帧；原会话的思考和回复也会流回手机。 | 发送消息（含附件）、审批、回答提问、批准计划、中断、切换审批模式（见下）；Fork 副本在「⋯」面板。 |
+| 运行中的会话找不到消息管道或令牌 | 退化为**只读镜像**：桌面端里发生的一切手机都能看到，输入框禁用。 | 只读；Fork 副本在「⋯」面板（设置里可打开「续接副本」条）。 |
+| **Fork 副本**（`--resume <id> --fork-session`） | 从桌面端会话派生的独立副本，桌面端原会话完全不受影响。 | 发送、审批、问答、计划批准、中断、切换模式、切模型/强度/Ultracode、旁聊（全功能）。 |
 | **历史会话**（`~/.claude/projects` 里已关闭的转录） | 直接 `claude --resume <id>` 续接。 | 全功能。 |
 | **手机新建 / 手机控制中** | 桥接服务自己拉起的 `claude` CLI 子进程。 | 全功能。 |
+
+### 桌面端数据同步
+
+桥接服务直接读取桌面端的数据文件（只读，不改写）：
+
+- **会话元数据**：`%LOCALAPPDATA%/Claude-3p/claude-code-sessions/<账号>/<工作区>/local_<uuid>.json`（Linux/macOS 对应 `local-agent-mode-sessions` 目录）里的 `title / titleSource / isStarred / isArchived / model / effort / sessionSettings.ultracode / permissionMode / wslConfig.distro / cwd / lastActivityAt` 等。
+- **侧栏分组**：`claude_desktop_config.json` → `preferences.epitaxyPrefs['dframe-code-sections']`、`['dframe-group-scopes']`、`['dframe-local-slice'].pinnedOrder`。
+- **用量账本**：`local-agent-mode-sessions/<账号>/.../usage-ledger/*.ndjson`（最近 14 天），按会话聚合花费、轮数、token、工具调用次数。
+- 本服务自己的修改（重命名 / 置顶 / 归档 / 移动分组 / 删除）存在 `~/.claude-remote/overrides.json`；重命名还会往转录末尾追加一行 `custom-title`，桌面端也能看到新名字。
 
 ### 真同步是怎么做到的
 
@@ -42,8 +136,8 @@
   - 不接管的情况一律返回 `{}`（不做决策）：手机没连、hook 的 `session_id` 不是当前真同步的那个会话（比如桥接服务自己拉起的子进程、别的桌面会话）、等待手机超时（默认 5 分钟）——CLI 会照常弹出桌面端原生审批框。手机也可以点卡片上的「桌面端处理」主动把这次审批交还桌面端。
   - 手机端点击「允许 / 始终允许 / 拒绝 / 提交回答 / 批准并执行」分别对应 hook 决策的 `allow`（`updatedInput` 带上 AskUserQuestion 的 `answers`；「始终允许」带上 `permission_suggestions` 作为 `updatedPermissions`；批准 `ExitPlanMode` 时附加 `setMode: acceptEdits`）与 `deny`。
 - **中断**：管道接受带顶层 `priority:"now"` 的 user 帧——CLI 会立即中止正在生成的回合（结果为 `error_during_execution`），随后把这条消息作为 peer 消息送达并开启一个短回合。桥接服务发的文本是明确的停止指令（“请立即停止当前任务…只回复一句‘已停止’”），所以原会话会立刻停下并只回一句“已停止”。若此时正有一张等待手机的 hook 审批卡片，则改为回 `deny` + `interrupt:true`，直接结束这一轮。
-- **切换审批模式**：运行中的原会话的权限模式只存在于桌面端进程里，管道（cc-msg）只能注入用户消息、没有改模式的控制帧。所以真同步下手机选的新模式先记为「待生效」：在下一次手机端批准（hook allow）时，桥接服务把 `updatedPermissions: [{type:"setMode", mode, destination:"session"}]` 附在 hook 决策里下发给 CLI；CLI 接受后转录里下一轮用户行会带上新的 `permissionMode`，手机标签随之更新。手机端会明确提示「待生效」，不会把标签提前显示成已切换；若桌面端拒绝（尤其是 `bypassPermissions`），到桌面端切换或点「续接副本」在手机子进程里直接切。**副本 / 历史续接 / 新会话**（本服务拉起的 CLI 子进程）走 stdio 控制协议 `set_permission_mode`，六种模式（默认审批 `default` / 自动判断 `auto` / 接受编辑 `acceptEdits` / 计划模式 `plan` / 不询问 `dontAsk` / 绕过权限 `bypassPermissions`）都能即时切换；子进程启动时带 `--allow-dangerously-skip-permissions`，否则 CLI 会拒绝切到 `bypassPermissions`。
-- 如果管道不可用（会话不是交互式、令牌读不到、连接失败），发送时会收到提示，可改用「续接副本」。
+- **切换审批模式**：运行中的原会话的权限模式只存在于桌面端进程里，管道（cc-msg）只能注入用户消息、没有改模式的控制帧。所以真同步下手机选的新模式先记为「待生效」：在下一次手机端批准（hook allow）时，桥接服务把 `updatedPermissions: [{type:"setMode", mode, destination:"session"}]` 附在 hook 决策里下发给 CLI；CLI 接受后转录里下一轮用户行会带上新的 `permissionMode`，手机标签随之更新。手机端会明确提示「待生效」，不会把标签提前显示成已切换；若桌面端拒绝（尤其是 `bypassPermissions`），到桌面端切换或 Fork 副本在手机子进程里直接切。**副本 / 历史续接 / 新会话**（本服务拉起的 CLI 子进程）走 stdio 控制协议 `set_permission_mode`，六种模式（默认审批 `default` / 自动判断 `auto` / 接受编辑 `acceptEdits` / 计划模式 `plan` / 不询问 `dontAsk` / 绕过权限 `bypassPermissions`）都能即时切换；子进程启动时带 `--allow-dangerously-skip-permissions`，否则 CLI 会拒绝切到 `bypassPermissions`。
+- 如果管道不可用（会话不是交互式、令牌读不到、连接失败），发送时会收到提示，可改用 Fork 副本。
 
 ## 桌面端插件（随桌面端启动自动运行）
 
@@ -117,9 +211,9 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 
 桥接服务跑在 Windows 上时，会自动把**正在运行的 WSL 发行版**里的会话也列出来（不需要在 WSL 里另起服务）：
 
-- **发现**：通过 \wsl.localhost\<发行版>\home\<用户>\.claude 读取 WSL 里的 `sessions/` 注册表与 `projects/` 转录；进程存活看 \wsl.localhost\<发行版>\proc\<pid> 是否存在。列表里 WSL 的会话会带一个绿色的 `WSL · Debian` 小标签（App、网页、会话标题下都会显示）。
+- **发现**：通过 `\\wsl.localhost\<发行版>\home\<用户>\.claude` 读取 WSL 里的 `sessions/` 注册表与 `projects/` 转录；进程存活看 `\\wsl.localhost\<发行版>\proc\<pid>` 是否存在。列表里 WSL 的会话会带一个 `WSL · Debian` 小标签（App、网页、会话标题下都会显示）。
 - **真同步**：转录直接从 UNC 路径增量读取；发消息 / 中断时，Windows 的 Node 连不上 Linux 的 Unix socket，服务会把一小段中继脚本写到 WSL 的 `/tmp/claude-remote-wsl-relay.mjs`，用 `wsl.exe -d <发行版> -u <用户> -- node /tmp/...` 连上原会话的 cc-msg 管道发帧。令牌只经本机 stdin 传给中继，不出现在命令行里。
-- **续接 / 副本 / 新建**：选 WSL 的历史会话（或在「新建会话」里填 Linux 路径如 `/home/<user>/project`）时，服务用 `wsl.exe -d <发行版> -u <用户> --cd <Linux目录> -- node /tmp/claude-remote-wsl-launch.mjs <WSL 里的 claude> ...` 启动子进程：启动器先读 WSL 自己的 `~/.claude/settings.json` 的 `env` 块（API 网关 / 令牌 / 模型映射），再探测 Windows 桌面端 settings.json 的网关是否可达——可达（镜像网络下 WSL 能直连 Windows 的本地网关）就与桌面端一致地用它覆盖：合并进进程环境，并把这份 env 写成 600 权限的 `/tmp/claude-remote-wsl-settings.json` 通过 `--settings` 传给 claude（CLI 启动时会用自己读到的用户设置覆盖进程环境，所以只设进程环境不够）；不可达则保留 WSL 自己的 env。优先使用桌面端自带的 `~/.claude/remote/ccd-cli/` 最新版二进制。
+- **续接 / 副本 / 新建**：选 WSL 的历史会话（或在「新建会话」里选 WSL 项目 / 填 Linux 路径如 `/home/<user>/project`）时，服务用 `wsl.exe -d <发行版> -u <用户> --cd <Linux目录> -- node /tmp/claude-remote-wsl-launch.mjs <WSL 里的 claude> ...` 启动子进程：启动器先读 WSL 自己的 `~/.claude/settings.json` 的 `env` 块（API 网关 / 令牌 / 模型映射），再探测 Windows 桌面端 settings.json 的网关是否可达——可达（镜像网络下 WSL 能直连 Windows 的本地网关）就与桌面端一致地用它覆盖：合并进进程环境，并把这份 env 写成 600 权限的 `/tmp/claude-remote-wsl-settings.json` 通过 `--settings` 传给 claude（CLI 启动时会用自己读到的用户设置覆盖进程环境，所以只设进程环境不够）；不可达则保留 WSL 自己的 env。优先使用桌面端自带的 `~/.claude/remote/ccd-cli/` 最新版二进制。
 - **审批 hook**：安装脚本会把 PermissionRequest hook 同时写进 Windows 和 WSL 各用户（`--no-wsl` 可跳过）的 `~/.claude/settings.json`——只增删自己的那一条，其它字段（`env`、`sandbox`、`permissions`、别人的 hook）原样保留；每个文件先备份，WSL 里的备份会收紧为 600 权限。WSL 里正在运行的会话需要重启一次才会加载新 hook（新开的会话直接生效）。
 - **前提**：WSL 发行版处于运行状态（有进程在跑）；`wsl.exe` 可用；WSL 里有 `node`（Debian 自带或 `apt install nodejs`）。`/health` 里的 `wslHookInstalled` / `wslRoots` 可确认 hook 与根目录发现情况。
 
@@ -136,28 +230,30 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 | `--claude` | `claude` | claude 可执行文件路径（不在 PATH 时用） |
 | `--hook-wait` | `300000` | 真同步 hook 审批等待手机回答的最长时间（毫秒）；超时后把审批交还桌面端原生弹窗 |
 
+### WebSocket 协议速查
+
+客户端 → 服务端：`auth`、`list_sessions`、`list_projects`、`attach_session`、`fork_session`、`new_session {cwd, model, effort, ultracode, permission_mode, name}`、`user_message {text, attachments?}`、`permission_response`、`permission_release`、`interrupt`、`set_permission_mode`、`set_model`、`set_effort`、`set_ultracode`、`get_context_usage`、`get_git {cwd?}`、`list_files {path}`、`read_file {path}`、`sidechat_ask {request_id, question, history}`、`rename_session`、`pin_session`、`archive_session`、`move_session {session_id, group_id}`、`delete_session`、`ping`。
+
+服务端 → 客户端：`hello {cwd, default_cwd, active, busy, mode, platform, models, efforts, default_effort, default_model}`、`sessions {items, active, sections, groups}`、`projects {items}`、`attached {…}`、`history {items}`、`session`、`status`、`user`、`delta`、`tool_use {id, name, summary, input}`、`tool_result {tool_use_id, is_error, preview, truncated, full}`、`permission_request`、`permission_resolved`、`turn_end {…, context_used, context_window}`、`context_usage`、`git`、`files`、`file`、`sidechat_reply`、`notice`。
+
 ## 第二步：安卓端连接
 
-1. 把 `dist/ClaudeRemote-demo.apk` 装到手机（Android 8.0+）。
+1. 把 `dist/ClaudeRemote-demo.apk` 装到手机（Android 8.0+）。竖屏手机和平板都适配（横竖屏切换会重排界面）。
 2. 手机和 PC 连同一个 Wi-Fi（或 Tailscale），打开 App，填服务启动时打印的**局域网地址** `ws://<PC的IP>:8787/ws` 和令牌，点“连接”。连过一次后地址/令牌会记住，下次打开直接连。
-3. 进入**会话列表**：顶部「正在运行」是桌面端/终端会话（点开即真同步；右侧「续接」直接派生副本），下面是历史会话；右上角 ⚙ 进**设置**，＋ 新建会话。
-4. 对话页底部：
-   - 真同步：输入框可用（提示“真同步到桌面端原会话”），底部提示条「真同步 · 消息 / 审批 / 中断作用于桌面端原会话」+「续接副本」按钮；运行中显示中断圆钮；左下角模式菜单可用（切换通过原会话自己的会话管理工具执行，见上）。
-   - 副本/历史/新会话：左下角审批模式选择（默认审批 / 自动判断 / 接受编辑 / 计划模式 / 不询问 / 绕过权限），运行中显示中断圆钮，发送圆钮。
+3. 进入**会话列表**：按桌面端分组展示；左上角菜单打开同一份会话抽屉，右上角是归档显示开关、刷新、新建对话（＋）与设置（⚙）。
+4. 对话页：见上面「界面与功能」。
 5. 权限审批卡片（真同步走 hook，副本/历史/新会话走 stdin 控制协议，卡片样式相同）：
    - 普通工具：`允许` / `始终允许`（把本次 `permission_suggestions` 一并交给 CLI，后续同类操作不再询问）/ `拒绝`；真同步时多一个 `桌面端处理`（把这次审批交还桌面端原生弹窗）
    - `AskUserQuestion`：多问题用标签页切换，逐题点选选项或填写“其他回答”，再「提交回答」
    - `ExitPlanMode`：展示计划全文，`批准并开始执行` 后自动切到 `acceptEdits`
 6. 断线后 App 自动重连（0.5s 起、最长 2s 间隔），并自动回到原来的会话。
 
-### 设置界面（右上角 ⚙）
-
-参考 Paseo 的 Appearance / Chat 设置和 Claude 桌面端的外观习惯：
+### 设置界面（列表右上角 / 抽屉底部 ⚙）
 
 | 分组 | 设置项 |
 | --- | --- |
-| **外观 · 主题** | 5 套主题磁贴（实时预览 + 即时切换，保存在本机）：**Paseo 深绿**（默认）、**锌灰**、**午夜蓝**、**Claude 暖橙**、**浅色**。颜色令牌取自 Paseo 内置主题，状态栏/导航栏、输入框、气泡、卡片、按钮全部跟着变。 |
-| **对话显示** | **显示思考过程**：`完整`（始终显示全文）/ `折叠`（默认，逐字流式显示，正文开始后收起）/ `隐藏`；**显示每轮用时与费用** 开关；**显示工具结果摘要** 开关。 |
+| **外观 · 主题** | 5 套主题磁贴（实时预览 + 即时切换，保存在本机）：**石墨蓝**（默认）、**锌灰**、**午夜蓝**、**Claude 暖橙**、**浅色**。状态栏/导航栏、输入框、气泡、卡片、按钮全部跟着变。 |
+| **对话显示** | **显示思考过程**：`完整` / `折叠` / `隐藏`；**工具调用默认展开**（默认关闭：工具调用收成一行，点一下展开）；**显示工具结果摘要**；**显示每轮用时与费用**；**显示「续接副本」条**（默认关闭）。 |
 | **主机** | 当前连接地址与服务端平台（Windows / Linux / macOS）、已保存主机列表（连过的自动记住，点按切换，🗑 删除），用于在 Windows 本机和 Debian 主机之间切换。 |
 | **关于** | 版本与真同步/副本的行为说明。 |
 
@@ -167,18 +263,24 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 - 模拟器（如 MuMu）里 App 的流量可能到不了宿主机局域网，用 ADB 反向转发：`adb reverse tcp:8787 tcp:8787`，App 里填 `ws://127.0.0.1:8787/ws`（MuMu 实测用这个已跑通）。
 - 不放心明文走局域网的话，用 Tailscale/ZeroTier 组一个私有网络，填 Tailscale 的 IP 即可。
 
-## 已验证的行为（MuMu 模拟器 / Android 12 实测）
+## 已验证的行为（MuMu 模拟器 / Android 12 实测 + 浏览器实测）
 
-- 会话列表：正在运行的桌面端会话 + 最近 80 条历史会话，带状态点、“续接”胶囊与相对时间。
-- **真同步**：点开正在运行的桌面端会话 → `attached.mode = "live"`、`writable = true`、`can_interrupt = true`、`can_set_mode = true`；手机上发消息 → 管道注入原会话（原会话以跨会话 peer 消息收到）→ 原会话的思考/工具/回复实时镜像回手机；自己发的消息也作为用户气泡出现在对话里（来自 `queued_command` attachment 的还原）；服务重启后 App 自动重连并回到该会话。
-- **真同步 · 审批（hook）**：实验室里用真实 `claude` CLI 进程（带 cc-msg 管道、登记进 `~/.claude/sessions`）跑一个要写文件的回合；桥接服务 attach 后，CLI 的 `PermissionRequest` hook 把请求 POST 到 `/hook/permission` → 模拟器上的 App 弹出真实的审批卡片（Write + 文件路径 + 内容）→ 点「允许」→ hook 返回 `allow` 决策 → 文件写出、回合正常结束。手机不在线 / 非当前会话 / 超时一律返回 `{}`，不干预桌面端。
-- **真同步 · 中断**：同一实验室会话里正在生成 2500 字文章时，经桥接发 `interrupt` → 管道收到 `priority:"now"` 帧 → 当前回合立即结束，原会话只回一句“已停止”，之后状态回到空闲。正在等待手机的 hook 审批时中断则回 `deny + interrupt`，直接结束该轮。
-- 点「续接副本」→ 派生副本（新 sessionId），手机发消息、写文件审批「始终允许」→ 文件落盘、回合结束。
+- **会话列表/抽屉**：与桌面端分组一致（置顶、若干手动分组、未分组、已归档）；行内显示项目、effort、时间、运行状态、`WSL · Debian` 标签。
+- **左侧抽屉**：滑入动画、分组折叠、会话「⋯」菜单（重命名 / 置顶 / 归档 / 移动到分组 / Fork / 删除）、底部新建对话与设置入口。
+- **右侧面板**：操作（重命名 → 转录追加 `custom-title` 并广播 `session`）、文件（列目录 / 读文件）、Git（本仓库：`feat/desktop-sync`、27 个变更、diffstat、最近提交）、上下文（子进程会话 6% 实时值 31.1K/500K + 4 个构成分类；只读/真同步显示估算值）、旁聊（App 与网页都实测得到回复）。
+- **底部 chips**：项目 / 位置 / 分支 / 模型 effort / 上下文百分比；模型菜单（Fable/Opus/Sonnet/Haiku 前缀区分 + 思考强度分段 + Ultracode 开关）；`set_effort high`、`set_model claude-haiku-5-5` 在子进程里即时生效并收到 notice。
+- **新建对话选项目**：列出最近项目（运行中 / WSL 标记 / 会话数），点选后 `new_session` 启动子进程。
+- **附件**：网页端上传 1×1 红色 PNG → 模型回答“红”；App 端 `＋` 菜单（拍照 / 选择图片 / 选择文件）与附件预览条；用户气泡里的附件标签与完整文字（修掉了带附件时气泡被压窄裁剪的问题）。
+- **工具调用折叠**：默认一行（图标 + 名称 + 摘要 + 箭头），点击展开显示「输入」「输出」，再点收起；网页端同样。
+- **主题**：石墨蓝（默认，蓝色，无绿色）/ 锌灰 / 午夜蓝 / Claude 暖橙 / 浅色 全部可用；设置里切主题后整套界面重建并重新 attach 回原会话（实测深色聊天、抽屉、面板、设置页截图）。
+- **真同步**：点开正在运行的桌面端会话 → `attached.mode = "live"`、`writable = true`、`can_interrupt = true`、`can_set_mode = true`；手机上发消息 → 管道注入原会话 → 原会话的思考/工具/回复实时镜像回手机；服务重启后 App 自动重连并回到该会话。
+- **真同步 · 审批（hook）**：用真实 `claude` CLI 进程（带 cc-msg 管道、登记进 `~/.claude/sessions`）跑一个要写文件的回合；桥接服务 attach 后，CLI 的 `PermissionRequest` hook 把请求 POST 到 `/hook/permission` → 模拟器上的 App 弹出真实的审批卡片 → 点「允许」→ hook 返回 `allow` 决策 → 文件写出、回合正常结束。手机不在线 / 非当前会话 / 超时一律返回 `{}`，不干预桌面端。
+- **真同步 · 中断**：正在生成 2500 字文章时经桥接发 `interrupt` → 管道收到 `priority:"now"` 帧 → 当前回合立即结束，原会话只回一句“已停止”，之后状态回到空闲。正在等待手机的 hook 审批时中断则回 `deny + interrupt`，直接结束该轮。
+- **Fork 副本**：派生副本（新 sessionId），手机发消息、写文件审批「始终允许」→ 文件落盘、回合结束。
 - 历史会话续接（`--resume`）：发消息得到回复；审批卡片 → 允许后文件写出；拒绝后文件不创建、Claude 如实回复未执行。
 - 新建会话：`new_session` → 发送 → 流式输出 → 回合结束。
 - 审批重发：服务端断线/重连后 `attached.pending` 会带上未决请求，新设备也能接着审批。
-- 多个客户端（手机 + 浏览器/测试脚本）同时连上，都收到 `attached` / `history` 与后续广播。
-- 设置：5 套主题切换（深色 / 浅色系统栏图标适配）、思考显示 完整/折叠/隐藏、用时费用与工具摘要开关、主机列表切换与删除。
+- 多个客户端（手机 + 浏览器）同时连上，都收到 `attached` / `history` 与后续广播。
 - 只读镜像（找不到管道时）：回放历史 + 实时状态，发送被拦截并提示。
 - **插件安装**：`node plugin/install.mjs` → 插件 `remote-bridge@remote-bridge` 已启用、`~/.claude/settings.json` 里新增我们的 PermissionRequest hook 且保留 Clawd 的 23333 条目、配置写入 `~/.claude-remote/config.json`。
 
@@ -186,17 +288,23 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 
 - 活动会话是**全局单例**：同一时刻所有设备看同一个会话（谁最后 attach 就跟谁），没有按用户隔离；令牌是单用户共享令牌，无 TLS（仅适合本机/局域网/私有网络试用）。
 - **真同步的能力边界**：
-  - 审批依赖用户设置里的 `PermissionRequest` hook（`plugin/install.mjs` 安装）。没装 hook、或桌面端会话启动时没加载到它，原会话的审批就只在桌面端弹出（手机端看不到）；此时用「续接副本」。
+  - 审批依赖用户设置里的 `PermissionRequest` hook（`plugin/install.mjs` 安装）。没装 hook、或桌面端会话启动时没加载到它，原会话的审批就只在桌面端弹出（手机端看不到）；此时用 Fork 副本。
   - `crossSessionInbound` 为 hold/refuse 时，经管道注入的消息可能被扣住或拒绝，此时原会话不会收到。
   - 中断是先立即中止当前回合、再让原会话接收一条“停止指令”消息（因此对话里会多一句“已停止”，不会继续原任务）；`priority:"now"` 不是纯粹的“无消息中断”。
-  - 真同步下切换审批模式是「待生效」：新模式在**下一次手机端批准的审批**里随 hook 决策的 `updatedPermissions(setMode)` 下发给原会话；如果一直不出现审批，模式不会变。`bypassPermissions` 这类放宽权限的切换可能被桌面端拒绝，需要到桌面端确认或改用「续接副本」。副本/历史/新会话的子进程模式切换是即时的。
+  - 真同步下切换审批模式是「待生效」：新模式在**下一次手机端批准的审批**里随 hook 决策的 `updatedPermissions(setMode)` 下发给原会话；如果一直不出现审批，模式不会变。`bypassPermissions` 这类放宽权限的切换可能被桌面端拒绝，需要到桌面端确认或改用 Fork 副本。子进程会话的模式切换是即时的。
+  - 真同步 / 只读镜像下不能切模型、思考强度、Ultracode（跟随桌面端）；附件里的图片在真同步下只能存到磁盘给路径，不能作为 image 块注入原会话。
   - 桌面端原会话如果正在运行一个很长的工具调用（如长命令），中断只能中止模型生成，不能强杀正在执行的工具。
   - WSL 里的会话：需要 WSL 处于运行状态且 `wsl.exe` / `node` 可用；WSL 会话要重启一次才会加载新装的 PermissionRequest hook（否则审批只在桌面端弹出，手机端仍可看和发消息）；WSL 里如果只有某些用户装了 hook，以会话所属用户为准。
-- 只读镜像（找不到管道）不解析桌面端正在等待的权限气泡；需要手机审批请用真同步（需 hook）或「续接副本」。
+- 只读镜像（找不到管道）不解析桌面端正在等待的权限气泡；需要手机审批请用真同步（需 hook）或 Fork 副本。
 - 子代理（Task）内部的工具调用不单独展示（转录里 `isSidechain` 的行被过滤）；每个会话历史只保留最近 500 条事件回放；转录里的压缩摘要（`isCompactSummary`）不再被当成用户气泡显示。
 - 新会话/续接会话默认以 `default` 权限模式启动，桌面端原来的 `auto` 等模式不会继承（可在手机切换）。
 - 通过 `--resume` 续接一个已关闭的桌面端会话后，桌面端 App 列表里仍会保留旧条目；两者不会自动合并。
-- 主题/思考显示等设置只作用于安卓 App；浏览器客户端固定深色主题。
+- **桌面端数据同步是只读快照**：桌面端打开时才会写这些文件，桥接服务每 3 秒重读一次；在桌面端里改的分组/置顶在手机抽屉里最多延迟几秒出现。移动分组、重命名、置顶、归档、删除只在桥接服务自己的 `overrides.json` 里生效（重命名额外写 `custom-title`），**不会**写回桌面端的 `claude_desktop_config.json` 或会话索引文件。
+- **上下文用量**：子进程会话（Fork / 历史 / 新会话）能拿到 CLI 的实时 `get_context_usage`（首轮对话前不可用，会先显示估算值）；只读镜像 / 真同步会话拿不到实时值，按转录里最近一次请求的用量估算（带 `≈` 标记）。桌面端账本来自 `usage-ledger`，只统计桌面端记录的轮次。
+- **旁聊**：子进程会话用 CLI 的 `side_question` 控制请求；只读/真同步会临时起一个 `claude -p` 子进程，耗时几秒到十几秒，且要等它结束才返回，不能中途打断；旁聊历史只保存在当前页面/App 进程里，不写入会话。
+- **附件**：单文件 ≤8MB，一次 ≤8 个；图片在 App 里压缩到 ≤1568px JPEG；网页端不压缩（直接 base64 原图）。选择文件在模拟器里没有文件管理器可测，只验证了网页端的文件选择路径。
+- 主题/思考显示等设置只作用于安卓 App；浏览器客户端固定深色（石墨蓝）主题，没有设置面板（续接副本条在网页端已默认去掉，Fork 入口在「⋯」面板）。
+- 模型列表来自桌面端 `settings.json` 的 `ANTHROPIC_DEFAULT_*_MODEL*`；若所有别名映射到同一个上游模型，菜单里用 `Fable / Opus / Sonnet / Haiku` 前缀区分，但显示名仍是上游模型名。
 - APK 是 debug 签名，仅用于试用。
 
 ## 从源码重新构建
@@ -216,6 +324,6 @@ $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 
 1. **并发会话**：目前同一时刻只有一个活动会话；改成每个会话一个 session 对象、按客户端订阅，手机侧才能真正“多标签”。
 2. **传输安全**：wss + 设备配对码 + 多令牌，或直接把桥接服务挂在 Tailscale 上。
-3. **真同步里的更多控制**：原生权限模式切换（等待 Claude Code 提供对运行中会话的外部控制通道）；用 `Elicitation` hook 覆盖 MCP 提问；`Stop`/`Notification` hook 把桌面端原生通知推到手机。
-4. **子代理进度**：展示 `isSidechain` 事件 / `parent_tool_use_id` 嵌套步骤，以及上下文用量、模型切换。
-5. **浏览器客户端跟随设置**：把主题/思考显示也做成网页端可调（现在只在安卓 App 有设置界面）。
+3. **写回桌面端**：把重命名 / 置顶 / 归档 / 分组同步回桌面端的会话索引与 `claude_desktop_config.json`（需处理桌面端正在运行时的文件锁与冲突）。
+4. **真同步里的更多控制**：原生权限模式切换（等待 Claude Code 提供对运行中会话的外部控制通道）；用 `Elicitation` hook 覆盖 MCP 提问；`Stop`/`Notification` hook 把桌面端原生通知推到手机。
+5. **子代理进度**：展示 `isSidechain` 事件 / `parent_tool_use_id` 嵌套步骤；文件面板里直接预览图片 / diff；网页端跟随主题与设置。

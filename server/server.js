@@ -75,6 +75,10 @@ let childRoot = null;               // 子进程运行在哪个根：Windows 本
 let childReady = false;
 let stdoutBuf = '';
 let spawnSeq = 0;                   // 每次启动/杀死子进程递增，用来忽略旧进程的迟到事件
+let childContextWindow = null;      // 最近一次 result.modelUsage 给出的上下文窗口大小
+let childContextUsed = null;        // 最近一次 result.usage 估算的上下文占用
+let lastTurnModel = '';             // 最近一次 assistant 消息里报告的实际模型
+let contextCache = { at: 0, data: null }; // get_context_usage 的结果缓存（做完一轮后失效）
 
 // 镜像（attachMode === 'mirror'）
 let mirror = null;                  // { sessionId, pid, file, offset, pending, lastStatus, timer, regTimer }
@@ -149,6 +153,248 @@ function cwdExistsIn(root, cwd) {
 function rootOfFile(file) {
   for (const r of allRoots()) if (file && file.startsWith(r.claude)) return r;
   return winRoot();
+}
+
+// =====================================================================
+// 桌面端会话存储 / 侧栏分组 / 用量账本（只读）
+// 桌面端把每个会话登记在 %LOCALAPPDATA%/Claude-3p/claude-code-sessions/<账号>/<工作区>/local_<uuid>.json，
+// 侧栏分组在 claude_desktop_config.json 的 preferences.epitaxyPrefs，用量账本在 local-agent-mode-sessions/…/usage-ledger/*.ndjson。
+// 手机端的改名 / 置顶 / 归档 / 删除 / 移动分组不直接改桌面端文件（桌面端内存里有一份状态，会被覆盖），
+// 而是记在本服务自己的 ~/.claude-remote/overrides.json（按会话 ID），展示时覆盖在桌面端记录之上。
+// =====================================================================
+const CLAUDE_REMOTE_DIR = path.join(os.homedir(), '.claude-remote');
+const OVERRIDES_FILE = path.join(CLAUDE_REMOTE_DIR, 'overrides.json');
+const DESKTOP_CONFIG_FILE = IS_WIN ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Claude-3p', 'claude_desktop_config.json') : '';
+
+function desktopBaseDir() {
+  if (!IS_WIN) return '';
+  return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Claude-3p');
+}
+
+function findDesktopStoreDirs() {
+  const base = path.join(desktopBaseDir(), 'claude-code-sessions');
+  if (!IS_WIN) return [];
+  const out = [];
+  try {
+    for (const acct of fs.readdirSync(base)) {
+      const a = path.join(base, acct);
+      try { if (!fs.statSync(a).isDirectory()) continue; } catch { continue; }
+      for (const ws of fs.readdirSync(a)) {
+        const w = path.join(a, ws);
+        try { if (fs.statSync(w).isDirectory() && fs.readdirSync(w).some((f) => /^local_.*\.json$/.test(f))) out.push(w); } catch {}
+      }
+    }
+  } catch {}
+  return out;
+}
+
+let desktopCache = { at: 0, records: [], byCli: new Map(), byId: new Map() };
+function desktopStore() {
+  if (Date.now() - desktopCache.at < 3000) return desktopCache;
+  const records = []; const byCli = new Map(); const byId = new Map();
+  for (const dir of findDesktopStoreDirs()) {
+    let names = [];
+    try { names = fs.readdirSync(dir).filter((f) => /^local_.*\.json$/.test(f)); } catch { continue; }
+    for (const f of names) {
+      let j; try { j = JSON.parse(fs.readFileSync(dir + '/' + f, 'utf8')); } catch { continue; }
+      if (!j || typeof j.sessionId !== 'string') continue;
+      const rec = {
+        id: j.sessionId, cli: typeof j.cliSessionId === 'string' ? j.cliSessionId : '',
+        title: typeof j.title === 'string' ? j.title : '', titleSource: j.titleSource || '',
+        cwd: j.cwd || '', originCwd: j.originCwd || '', isStarred: !!j.isStarred, isArchived: !!j.isArchived,
+        model: j.model || '', effort: j.effort || '', ultracode: !!(j.sessionSettings && j.sessionSettings.ultracode),
+        permissionMode: j.permissionMode || '', completedTurns: j.completedTurns || 0,
+        lastActivityAt: j.lastActivityAt || j.lastFocusedAt || 0, createdAt: j.createdAt || 0,
+        sourceRepo: j.sourceRepo || '', distro: (j.wslConfig && j.wslConfig.distro) || '',
+      };
+      records.push(rec); byId.set(rec.id, rec); if (rec.cli) byCli.set(rec.cli, rec);
+    }
+  }
+  records.sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0));
+  desktopCache = { at: Date.now(), records, byCli, byId };
+  return desktopCache;
+}
+
+let desktopPrefsCache = { at: 0, sections: [], groups: [], assignments: {}, pinnedOrder: [] };
+function desktopPrefs() {
+  if (Date.now() - desktopPrefsCache.at < 3000) return desktopPrefsCache;
+  let sections = [], groups = [], assignments = {}, pinnedOrder = [];
+  try {
+    const j = JSON.parse(fs.readFileSync(DESKTOP_CONFIG_FILE, 'utf8'));
+    const prefs = (j && j.preferences && j.preferences.epitaxyPrefs) || {};
+    for (const [k, v] of Object.entries(prefs)) {
+      if (!v || typeof v !== 'object') continue;
+      if (/dframe-code-sections$/.test(k)) {
+        for (const scope of Object.values(v)) {
+          if (scope && Array.isArray(scope.sections) && !sections.length) {
+            sections = scope.sections.map((s) => ({ id: String(s.id || ''), kind: String(s.kind || ''), name: String(s.name || ''), order: Number(s.order) || 0, collapsed: !!s.collapsed, shown: s.shown !== false })).sort((a, b) => a.order - b.order);
+          }
+        }
+      } else if (/dframe-group-scopes$/.test(k)) {
+        for (const scope of Object.values(v)) {
+          if (scope && Array.isArray(scope.groups) && !groups.length) {
+            groups = scope.groups.map((g) => ({ id: String((g && g.id) || ''), name: String((g && g.name) || '') }));
+            if (scope.assignments && typeof scope.assignments === 'object') assignments = scope.assignments;
+          }
+        }
+      } else if (/dframe-local-slice$/.test(k)) {
+        for (const scope of Object.values(v)) {
+          if (scope && Array.isArray(scope.pinnedOrder) && !pinnedOrder.length) pinnedOrder = scope.pinnedOrder.slice();
+        }
+      }
+    }
+  } catch { /* 没有桌面端配置就按空分组处理 */ }
+  desktopPrefsCache = { at: Date.now(), sections, groups, assignments, pinnedOrder };
+  return desktopPrefsCache;
+}
+
+/** 桌面端用量账本（逐轮汇总到会话）：为只读/真同步会话提供花费、轮数、工具次数等桌面端看不到的统计。 */
+let ledgerCache = { at: 0, bySession: new Map() };
+function usageLedger() {
+  if (Date.now() - ledgerCache.at < 10000) return ledgerCache;
+  const bySession = new Map();
+  if (IS_WIN) {
+    const base = path.join(desktopBaseDir(), 'local-agent-mode-sessions');
+    const dayFiles = [];
+    try {
+      for (const acct of fs.readdirSync(base)) {
+        const a = path.join(base, acct);
+        let ws = []; try { ws = fs.readdirSync(a); } catch { continue; }
+        for (const w of ws) {
+          const led = path.join(a, w, 'usage-ledger');
+          try { for (const f of fs.readdirSync(led)) if (/^\d{4}-\d{2}-\d{2}\.ndjson$/.test(f)) dayFiles.push(path.join(led, f)); } catch {}
+        }
+      }
+    } catch {}
+    dayFiles.sort();
+    for (const p of dayFiles.slice(-14)) {
+      let txt; try { txt = fs.readFileSync(p, 'utf8'); } catch { continue; }
+      for (const line of txt.split('\n')) {
+        if (!line.trim()) continue;
+        let j; try { j = JSON.parse(line); } catch { continue; }
+        const sid = j && j.sessionId;
+        if (typeof sid !== 'string' || !sid.startsWith('local_')) continue;
+        const e = bySession.get(sid) || { input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0, turns: 0, tools: {}, last: 0 };
+        for (const m of Object.values(j.models || {})) {
+          e.input += m.inputTokens || 0; e.output += m.outputTokens || 0;
+          e.cache_read += m.cacheReadTokens || 0; e.cache_write += m.cacheWriteTokens || 0;
+          if (m.cost && typeof m.cost.usd === 'number') e.cost += m.cost.usd;
+        }
+        for (const [t, n] of Object.entries(j.tools || {})) e.tools[t] = (e.tools[t] || 0) + (n || 0);
+        if (j.origin === 'turn') e.turns++;
+        if (j.ts > e.last) e.last = j.ts;
+        bySession.set(sid, e);
+      }
+    }
+  }
+  ledgerCache = { at: Date.now(), bySession };
+  return ledgerCache;
+}
+
+let overrides = null;
+function loadOverrides() {
+  if (overrides) return overrides;
+  try { overrides = JSON.parse(fs.readFileSync(OVERRIDES_FILE, 'utf8')); } catch { overrides = {}; }
+  if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) overrides = {};
+  return overrides;
+}
+function saveOverrides() {
+  try {
+    fs.mkdirSync(CLAUDE_REMOTE_DIR, { recursive: true });
+    const tmp = OVERRIDES_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(overrides, null, 2));
+    fs.renameSync(tmp, OVERRIDES_FILE);
+    return true;
+  } catch (e) { log('保存覆盖文件失败:', e.message); return false; }
+}
+function overrideOf(sid) { const o = loadOverrides(); return (o && o[sid]) || {}; }
+
+function baseNameOf(p) {
+  const parts = String(p || '').split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : String(p || '');
+}
+function projectNameOf(rec) {
+  if (rec.sourceRepo) return baseNameOf(rec.sourceRepo);
+  return baseNameOf(rec.cwd || rec.originCwd);
+}
+
+/** 桌面端记录 + 本服务覆盖层合并出的会话元信息（没有记录时返回 null）。 */
+function desktopMetaFor(sid) {
+  if (!sid) return null;
+  const rec = desktopStore().byCli.get(sid) || null;
+  const ov = overrideOf(sid);
+  const hasOv = Object.keys(ov).length > 0;
+  if (!rec && !hasOv) return null;
+  const prefs = desktopPrefs();
+  let group = null;
+  if (rec) {
+    const gid = prefs.assignments['code:' + rec.id];
+    if (gid) { const g = prefs.groups.find((x) => x.id === gid); if (g) group = { id: g.id, name: g.name }; }
+  }
+  if (ov.group_id) {
+    if (ov.group_id === '__none') group = null;
+    else { const g = prefs.groups.find((x) => x.id === ov.group_id); if (g) group = { id: g.id, name: g.name }; }
+  }
+  return {
+    desktop_id: rec ? rec.id : '',
+    title: ov.title != null ? String(ov.title) : (rec ? rec.title : ''),
+    pinned: ov.pinned != null ? !!ov.pinned : !!(rec && rec.isStarred),
+    archived: ov.archived != null ? !!ov.archived : !!(rec && rec.isArchived),
+    deleted: !!ov.deleted,
+    group,
+    project: rec ? projectNameOf(rec) : '',
+    effort: ov.effort != null ? ov.effort : (rec ? rec.effort : ''),
+    ultracode: ov.ultracode != null ? !!ov.ultracode : !!(rec && rec.ultracode),
+    completed_turns: rec ? rec.completedTurns : 0,
+    last_activity: rec ? rec.lastActivityAt : 0,
+  };
+}
+
+/** 设置里的模型映射：把别名（fable/opus/sonnet/haiku）解析成实际模型 ID 和显示名（第三方网关下显示名可能是 deepseek 等）。 */
+function modelEnv() {
+  const env = {};
+  try {
+    const s = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.claude', 'settings.json'), 'utf8'));
+    if (s && s.env && typeof s.env === 'object') Object.assign(env, s.env);
+  } catch {}
+  let defaultEffort = '';
+  try {
+    const s = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.claude', 'settings.json'), 'utf8'));
+    defaultEffort = typeof s.effortLevel === 'string' ? s.effortLevel : '';
+  } catch {}
+  return { env, defaultEffort };
+}
+function modelsInfo() {
+  const { env, defaultEffort } = modelEnv();
+  const defs = [
+    ['fable', 'ANTHROPIC_DEFAULT_FABLE_MODEL', 'claude-fable-5[1m]'],
+    ['opus', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'claude-opus-5[1m]'],
+    ['sonnet', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'claude-sonnet-5[1m]'],
+    ['haiku', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'claude-haiku-5-5'],
+  ];
+  const seen = new Set(); const models = [];
+  for (const [alias, key, def] of defs) {
+    const id = env[key] || def; if (seen.has(id)) continue; seen.add(id);
+    const base = id.replace(/\[[^\]]*\]$/, '');
+    const name = env['ANTHROPIC_DEFAULT_' + alias.toUpperCase() + '_MODEL_NAME'] || base;
+    models.push({
+      id, alias,
+      name,
+      // 用户把多个别名都映射到同一个上游模型时，用别名前缀区分，避免菜单出现看起来一模一样的行
+      label: name.toLowerCase() === base.toLowerCase() ? name : alias[0].toUpperCase() + alias.slice(1) + ' · ' + name,
+      description: env['ANTHROPIC_DEFAULT_' + alias.toUpperCase() + '_MODEL_DESCRIPTION'] || '',
+    });
+  }
+  return { models, efforts: ['low', 'medium', 'high', 'xhigh', 'max'], default_effort: defaultEffort || 'high', default_model: NEW_SESSION_MODEL };
+}
+/** 把会话的模型 ID（可能已去掉 [1m] 后缀）映射成桌面端样式的显示名。 */
+function displayModelName(model) {
+  const m = String(model || '').replace(/\[[^\]]*\]$/, '');
+  if (!m) return '';
+  for (const x of modelsInfo().models) {
+    if (x.id.replace(/\[[^\]]*\]$/, '') === m || x.alias === m) return x.name;
+  }
+  return m;
 }
 
 /** Claude 桌面端把每个交互式会话登记在 ~/.claude/sessions/<pid>.json（进程退出后文件会被清理）。 */
@@ -295,7 +541,7 @@ function listHistorySessions(limit = 80) {
   return out;
 }
 
-/** 合并三类会话：桌面端运行中（Windows + WSL）、本服务正在控制的、历史会话。 */
+/** 合并三类会话：桌面端运行中（Windows + WSL）、本服务正在控制的、历史会话；再叠上桌面端存储里的标题/置顶/归档/分组。 */
 function buildSessions() {
   const out = new Map();
   for (const s of listLiveSessions()) {
@@ -316,13 +562,76 @@ function buildSessions() {
     });
   }
   for (const h of listHistorySessions()) if (!out.has(h.session_id)) out.set(h.session_id, h);
-  const list = [...out.values()];
+
+  // 桌面端存储里有记录、但转录还没被扫进历史列表的会话（例如刚建的、或转录较旧的）也补进来
+  for (const rec of desktopStore().records) {
+    if (!rec.cli || out.has(rec.cli)) continue;
+    out.set(rec.cli, {
+      session_id: rec.cli, name: rec.title || '', cwd: rec.cwd || rec.originCwd || '',
+      owner: 'desktop', live: false, status: '',
+      updated_at: rec.lastActivityAt || rec.createdAt || 0,
+      env: rec.distro ? ('WSL · ' + rec.distro) : '',
+    });
+  }
+
+  const list = [];
+  for (const item of out.values()) {
+    const dm = desktopMetaFor(item.session_id);
+    if (dm) {
+      if (dm.deleted) continue; // 已从手机端删除（本服务覆盖层）
+      if (dm.title) item.name = dm.title;
+      item.pinned = dm.pinned; item.archived = dm.archived;
+      item.desktop_id = dm.desktop_id;
+      item.group_id = dm.group ? dm.group.id : ''; item.group_name = dm.group ? dm.group.name : '';
+      item.project = dm.project || baseNameOf(item.cwd);
+      item.effort = dm.effort || ''; item.ultracode = dm.ultracode;
+      item.completed_turns = dm.completed_turns;
+      if (dm.last_activity > (item.updated_at || 0)) item.updated_at = dm.last_activity;
+    } else {
+      item.pinned = false; item.archived = false; item.group_id = ''; item.group_name = '';
+      item.project = baseNameOf(item.cwd); item.effort = ''; item.ultracode = false;
+    }
+    list.push(item);
+  }
   list.sort((a, b) => (Number(b.live) - Number(a.live)) || (b.updated_at - a.updated_at));
-  return list.map(({ model, ...rest }) => rest);
+  return list;
+}
+
+/** 桌面端侧栏结构（置顶 / 手建分组 / 未分组 / 已归档）+ 项目列表（新建会话时选项目用）。 */
+function sectionsInfo() {
+  const prefs = desktopPrefs();
+  const sections = prefs.sections
+    .filter((s) => s.shown && (s.kind === 'pinned' || s.kind === 'manual' || s.kind === 'sessions'))
+    .map((s) => ({ id: s.id, kind: s.kind, name: s.name, collapsed: s.collapsed }));
+  return { sections, groups: prefs.groups };
+}
+
+function listProjects() {
+  const map = new Map();
+  const add = (cwd, env, last, repo, live) => {
+    if (!cwd) return;
+    const key = env + '|' + cwd;
+    const p = map.get(key) || { cwd, env, repo: '', count: 0, live: 0, last_at: 0 };
+    p.count++; if (live) p.live++;
+    if (last > p.last_at) p.last_at = last;
+    if (repo) p.repo = repo;
+    map.set(key, p);
+  };
+  for (const r of desktopStore().records) {
+    if (overrideOf(r.cli).deleted) continue;
+    add(r.cwd || r.originCwd, r.distro ? ('WSL · ' + r.distro) : '', r.lastActivityAt || 0, r.sourceRepo, 0);
+  }
+  for (const s of listLiveSessions()) add(s.cwd, s._root && s._root.kind === 'wsl' ? ('WSL · ' + s._root.distro) : '', s.updatedAt || Date.now(), '', 1);
+  for (const h of listHistorySessions()) add(h.cwd, h.env || '', h.updated_at || 0, '', 0);
+  add(CWD, '', 0, '', 0);
+  for (const r of wslRoots()) add(r.linuxHome, 'WSL · ' + r.distro, 0, '', 0);
+  const items = [...map.values()].map((p) => ({ ...p, name: p.repo ? baseNameOf(p.repo) : baseNameOf(p.cwd) }))
+    .sort((a, b) => (b.last_at - a.last_at) || (b.count - a.count));
+  return { type: 'projects', items };
 }
 
 function sessionsPayload() {
-  return { type: 'sessions', items: buildSessions(), active: attachMode !== 'none' ? sessionInfo.session_id : null };
+  return { type: 'sessions', items: buildSessions(), active: attachMode !== 'none' ? sessionInfo.session_id : null, ...sectionsInfo() };
 }
 
 // =====================================================================
@@ -348,8 +657,27 @@ function flattenToolResult(content) {
   return '';
 }
 
+/** 工具输入的可读全文（展开工具调用行时显示）：命令/路径/参数等，截断到 2400 字。 */
+function toolInputText(input) {
+  if (!input || typeof input !== 'object') return '';
+  try {
+    const parts = [];
+    for (const k of ['command', 'file_path', 'path', 'pattern', 'url', 'description', 'prompt', 'content', 'old_string', 'new_string', 'query']) {
+      if (typeof input[k] === 'string' && input[k].trim()) parts.push(k + ': ' + input[k].slice(0, 800));
+    }
+    if (!parts.length) parts.push(JSON.stringify(input).slice(0, 1200));
+    return parts.join('\n').slice(0, 2400);
+  } catch { return ''; }
+}
+
 function emitSessionEvent() {
-  broadcast({ type: 'session', session_id: sessionInfo.session_id, cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name, permission_mode: sessionInfo.permission_mode, env: sessionInfo.env || '', readonly: attachMode === 'mirror', live: attachMode === 'live' });
+  broadcast({
+    type: 'session', session_id: sessionInfo.session_id, cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name,
+    permission_mode: sessionInfo.permission_mode, env: sessionInfo.env || '', readonly: attachMode === 'mirror', live: attachMode === 'live',
+    effort: sessionInfo.effort || '', ultracode: !!sessionInfo.ultracode,
+    model_name: displayModelName(sessionInfo.model),
+    fork_allowed: attachMode === 'child', sidechat_allowed: true,
+  });
 }
 
 /** 把桌面端转录的一行转换成手机端事件（可能 0 个或多个）。 */
@@ -390,7 +718,7 @@ function convertDesktopLine(j) {
               }
             }
             const text = flattenToolResult(b.content);
-            out.push({ type: 'tool_result', tool_use_id: b.tool_use_id, is_error: !!b.is_error, preview: text.slice(0, 500), truncated: text.length > 500 });
+            out.push({ type: 'tool_result', tool_use_id: b.tool_use_id, is_error: !!b.is_error, preview: text.slice(0, 500), truncated: text.length > 500, full: text.slice(0, 4000) });
           } else if (b.type === 'text' && humanOrigin) {
             humanText += stripSystemReminders(b.text || '');
           }
@@ -412,7 +740,7 @@ function convertDesktopLine(j) {
               const mm = b.input.mode || b.input.permission_mode;
               if (typeof mm === 'string' && mm) mirror.modeSwitches.set(b.id, mm);
             }
-            out.push({ type: 'tool_use', id: b.id, name: b.name, summary: summarizeInput(b.name, b.input) });
+            out.push({ type: 'tool_use', id: b.id, name: b.name, summary: summarizeInput(b.name, b.input), input: toolInputText(b.input) });
           }
         }
       }
@@ -863,7 +1191,8 @@ function startMirror(s) {
   const socketPath = s.messagingSocketPath || '';
   const token = socketPath ? findSessionKey(root, s.pid, socketPath) : null;
   attachMode = socketPath && token ? 'live' : 'mirror';
-  sessionInfo = { session_id: s.sessionId, cwd: s.cwd, model: null, name: s.name || '', permission_mode: '', env: root.kind === 'wsl' ? ('WSL · ' + root.distro) : '' };
+  const dm = desktopMetaFor(s.sessionId) || {};
+  sessionInfo = { session_id: s.sessionId, cwd: s.cwd, model: null, name: s.name || dm.title || '', permission_mode: '', env: root.kind === 'wsl' ? ('WSL · ' + root.distro) : '', effort: dm.effort || '', ultracode: !!dm.ultracode };
   mirror = { sessionId: s.sessionId, pid: s.pid, file, offset: 0, pending: '', lastStatus: '', timer: null, regTimer: null, socketPath, token, root, lastStopText: '', modeSwitches: new Map(), isDesktop: String(s.entrypoint || '').startsWith('claude-desktop') };
   log((attachMode === 'live' ? '真同步（管道可写）' : '只读镜像（无管道）') + '会话:', s.name || s.sessionId, '| pid', s.pid, '| 转录', file, '| 管道', socketPath ? '有' : '无', root.kind === 'wsl' ? '| WSL ' + root.distro : '');
   readNewTranscript(true);               // 历史回放进 transcript（不广播，attach 时统一随 attached/history 下发）
@@ -877,7 +1206,7 @@ function startMirror(s) {
 // =====================================================================
 // 子进程模式：本服务拉起的 claude CLI（可写：发送、审批、中断、切换模式）
 // =====================================================================
-function claudeArgs({ resume, fork, model, permissionMode }) {
+function claudeArgs({ resume, fork, model, permissionMode, effort, ephemeral }) {
   const args = [
     '-p',
     '--input-format', 'stream-json',
@@ -889,11 +1218,13 @@ function claudeArgs({ resume, fork, model, permissionMode }) {
     // 允许运行中把模式切到 bypassPermissions（CLI 默认拒绝该模式，桌面端自己也带这个参数）
     '--allow-dangerously-skip-permissions',
   ];
+  if (effort) args.push('--effort', String(effort).replace(/[^a-z]/gi, ''));
   if (model) args.push('--model', String(model).replace(/\s+/g, ''));
   if (resume) {
     args.push('--resume', resume);
     if (fork) args.push('--fork-session');
   }
+  if (ephemeral) args.push('--no-session-persistence'); // 侧聊 / 临时分析：不写入磁盘、不能续接
   return args;
 }
 
@@ -936,6 +1267,17 @@ function writeCli(obj) {
   try { child.stdin.write(JSON.stringify(obj) + '\n'); return true; } catch { return false; }
 }
 
+/** 发一个控制请求并在 pendingControl 里登记回调；没有子进程时返回 false。 */
+function cliControl(request, meta = {}) {
+  if (!child) return false;
+  const request_id = (meta.prefix || 'ctl') + '-' + crypto.randomUUID();
+  pendingControl.set(request_id, { ...meta, subtype: request.subtype });
+  return writeCli({ type: 'control_request', request_id, request });
+}
+function sendFlagSettings(settings) {
+  return cliControl({ subtype: 'apply_flag_settings', settings }, { prefix: 'flag', settings });
+}
+
 function spawnChild(opts = {}) {
   killChild();
   const mySeq = spawnSeq;
@@ -943,6 +1285,7 @@ function spawnChild(opts = {}) {
   const root = opts.root || childRoot || winRoot();
   stdoutBuf = '';
   childReady = false;
+  childContextWindow = null; childContextUsed = null; lastTurnModel = ''; contextCache = { at: 0, data: null };
   const args = claudeArgs(opts);
   let c;
   if (root.kind === 'wsl') {
@@ -1042,10 +1385,14 @@ function onCliMessage(m) {
           name: sessionInfo.name || m.name || '',
           permission_mode: m.permissionMode || sessionInfo.permission_mode || PERMISSION_MODE,
           env: sessionInfo.env || '',
+          effort: sessionInfo.effort || '',
+          ultracode: !!sessionInfo.ultracode,
         };
         emitSessionEvent();
         broadcast({ type: 'status', state: busy ? 'busy' : 'ready' });
         broadcast(sessionsPayload(), { store: false });
+        // 启动时带过来的思考强度 / Ultracode（--effort 已在命令行里；Ultracode 走 apply_flag_settings）
+        if (sessionInfo.ultracode) sendFlagSettings({ ultracode: true });
       } else if (m.subtype === 'session_title_changed' && m.title && m.title !== sessionInfo.name) {
         sessionInfo.name = m.title;
         emitSessionEvent();
@@ -1066,8 +1413,12 @@ function onCliMessage(m) {
       const content = (m.message && m.message.content) || [];
       for (const block of content) {
         if (block && block.type === 'tool_use') {
-          broadcast({ type: 'tool_use', id: block.id, name: block.name, summary: summarizeInput(block.name, block.input) });
+          broadcast({ type: 'tool_use', id: block.id, name: block.name, summary: summarizeInput(block.name, block.input), input: toolInputText(block.input) });
         }
+      }
+      if (m.message && typeof m.message.model === 'string' && m.message.model !== '<synthetic>') {
+        lastTurnModel = m.message.model;
+        if (m.message.model !== sessionInfo.model) { sessionInfo.model = m.message.model; emitSessionEvent(); }
       }
       break;
     }
@@ -1077,7 +1428,7 @@ function onCliMessage(m) {
         for (const block of content) {
           if (block && block.type === 'tool_result') {
             const text = flattenToolResult(block.content);
-            broadcast({ type: 'tool_result', tool_use_id: block.tool_use_id, is_error: !!block.is_error, preview: text.slice(0, 500), truncated: text.length > 500 });
+            broadcast({ type: 'tool_result', tool_use_id: block.tool_use_id, is_error: !!block.is_error, preview: text.slice(0, 500), truncated: text.length > 500, full: text.slice(0, 4000) });
           }
         }
       }
@@ -1112,6 +1463,28 @@ function onCliMessage(m) {
             emitSessionEvent();
             broadcast({ type: 'notice', text: `切换权限模式为 ${pending.mode} 失败：${typeof err === 'string' ? err : JSON.stringify(err).slice(0, 200)}` });
           }
+        } else if (pending.subtype === 'set_model') {
+          if (m.response.subtype === 'success') {
+            const mm = (m.response.response && m.response.response.model) || pending.model || '';
+            if (mm) sessionInfo.model = mm;
+            emitSessionEvent();
+            broadcast({ type: 'notice', text: `模型已切换为: ${displayModelName(mm) || mm}` });
+          } else {
+            const err = m.response.error || (m.response.response && m.response.response.error) || '未知原因';
+            log('切换模型失败:', pending.model, err);
+            emitSessionEvent();
+            broadcast({ type: 'notice', text: `切换模型失败：${typeof err === 'string' ? err : JSON.stringify(err).slice(0, 200)}` });
+          }
+        } else if (pending.subtype === 'apply_flag_settings') {
+          if (pending.settings && pending.settings.effortLevel) sessionInfo.effort = pending.settings.effortLevel;
+          if (pending.settings && pending.settings.ultracode !== undefined) sessionInfo.ultracode = !!pending.settings.ultracode;
+          emitSessionEvent();
+        } else if (pending.subtype === 'get_context_usage') {
+          if (m.response.subtype === 'success') broadcast(buildContextUsageFromCli(m.response.response || {}));
+          else broadcast({ type: 'context_usage', error: String(m.response.error || '获取上下文用量失败').slice(0, 200) });
+        } else if (pending.subtype === 'side_question') {
+          const ans = (m.response.subtype === 'success' && m.response.response) ? String(m.response.response.response || '') : '';
+          broadcast({ type: 'sidechat_reply', request_id: pending.clientReq || id, question: pending.question || '', answer: ans, error: ans ? '' : String(m.response.error || '没有回答') });
         } else if (pending.subtype === 'interrupt' && m.response.subtype !== 'success') {
           const err = m.response.error || '';
           log('中断请求失败:', err);
@@ -1122,6 +1495,11 @@ function onCliMessage(m) {
     }
     case 'result': {
       busy = false;
+      const lastUsage = m.modelUsage && typeof m.modelUsage === 'object' ? Object.values(m.modelUsage)[0] : null;
+      const win = lastUsage && typeof lastUsage.contextWindow === 'number' ? lastUsage.contextWindow : null;
+      if (typeof win === 'number' && win > 0) childContextWindow = win;
+      const used = m.usage && typeof m.usage.input_tokens === 'number' ? (m.usage.input_tokens + (m.usage.cache_read_input_tokens || 0) + (m.usage.cache_creation_input_tokens || 0)) : null;
+      if (used != null) childContextUsed = used;
       broadcast({
         type: 'turn_end',
         is_error: !!m.is_error,
@@ -1130,6 +1508,7 @@ function onCliMessage(m) {
         cost_usd: typeof m.total_cost_usd === 'number' ? m.total_cost_usd : null,
         duration_ms: typeof m.duration_ms === 'number' ? m.duration_ms : null,
         num_turns: typeof m.num_turns === 'number' ? m.num_turns : null,
+        context_used: used, context_window: win,
       });
       broadcast({ type: 'status', state: 'ready' });
       broadcast(sessionsPayload(), { store: false });
@@ -1145,6 +1524,7 @@ function onCliMessage(m) {
 // =====================================================================
 function attachedPayload() {
   const live = attachMode === 'live';
+  const dm = desktopMetaFor(sessionInfo.session_id) || {};
   return {
     type: 'attached',
     session_id: sessionInfo.session_id,
@@ -1155,9 +1535,15 @@ function attachedPayload() {
     // 真同步：中断走 cc-msg 管道的 priority:"now"；审批/问答/计划走 PermissionRequest hook（需在用户设置里装好 hook）
     can_interrupt: attachMode === 'child' || (live && !!(mirror && mirror.token)),
     can_set_mode: attachMode === 'child' || (live && !!(mirror && mirror.isDesktop)),
+    can_change_model: attachMode === 'child',
+    can_change_effort: attachMode === 'child' || (live && !!(mirror && mirror.isDesktop)),
+    can_sidechat: true,
     hook_installed: hookInstalled(mirror && mirror.root),
-    cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name, env: sessionInfo.env || '',
+    cwd: sessionInfo.cwd, model: sessionInfo.model, model_name: displayModelName(sessionInfo.model), name: sessionInfo.name, env: sessionInfo.env || '',
     busy, permission_mode: sessionInfo.permission_mode,
+    effort: sessionInfo.effort || '', ultracode: !!sessionInfo.ultracode,
+    pinned: !!dm.pinned, archived: !!dm.archived, group_id: dm.group ? dm.group.id : '', group_name: dm.group ? dm.group.name : '',
+    project: dm.project || baseNameOf(sessionInfo.cwd), desktop_title: dm.title || '',
     pending: [...pendingPermissions.entries()].map(([request_id, p]) => buildPermissionPayload(request_id, {
       tool_name: p.tool_name, input: p.input, description: p.description, permission_suggestions: p.suggestions, source: p.source,
     })),
@@ -1188,10 +1574,12 @@ function detachCurrent() {
 }
 
 /** 手机端打开某个会话。live 桌面会话 → 只读镜像；fork=true → 派生副本由手机控制；历史会话 → 直接续接。 */
-function attachSession(sid, fork) {
+function attachSession(sid, fork, opts = {}) {
   if (!sid) return;
-  if (attachMode !== 'none' && sessionInfo.session_id === sid && !fork) { broadcastAttached(); return; }
+  if (attachMode !== 'none' && sessionInfo.session_id === sid && !fork && attachMode !== 'pending') { broadcastAttached(); return; }
 
+  const dm = desktopMetaFor(sid);
+  if (dm && dm.deleted) { broadcast({ type: 'notice', text: '该会话已被删除', }, { store: false }); return; }
   const live = listLiveSessions().find((s) => s.sessionId === sid) || null;
   let histFile = (live && live._root && findTranscriptInRoot(live._root, sid, live.cwd)) || findTranscript(sid, live ? live.cwd : '');
   let meta = { cwd: live ? live.cwd : '', name: live ? (live.name || '') : '', model: null, firstPrompt: '' };
@@ -1223,35 +1611,312 @@ function attachSession(sid, fork) {
 
   // 模型选择：桌面端会话的 --model 形如 "claude-fable-5[1m]"，转录里记录的是去掉后缀的 "claude-fable-5"。
   // 续接旧会话时优先沿用其模型；拿不准就用桌面端默认模型。
+  const dModel = dm && dm.model ? String(dm.model) : '';
   const metaModel = meta.model ? String(meta.model).replace(/\[[^\]]*\]$/, '') : '';
-  const resumeModel = MODEL || (metaModel ? metaModel + '[1m]' : NEW_SESSION_MODEL);
+  const resumeModel = opts.model || (MODEL || (dModel || (metaModel ? metaModel + '[1m]' : NEW_SESSION_MODEL)));
+  const resumeEffort = opts.effort || (dm && dm.effort) || modelsInfo().default_effort;
   const wslEnv = root.kind === 'wsl' ? ('WSL · ' + root.distro) : '';
   detachCurrent(); resetConversation();
   attachMode = 'child';
   childRoot = root;
-  sessionInfo = { session_id: sid, cwd, model: metaModel || NEW_SESSION_MODEL, name: meta.name || '', permission_mode: PERMISSION_MODE, env: wslEnv };
+  sessionInfo = {
+    session_id: sid, cwd, model: resumeModel.replace(/\[[^\]]*\]$/, ''), name: (dm && dm.title) || meta.name || '',
+    permission_mode: (dm && dm.permissionMode) || PERMISSION_MODE, env: wslEnv,
+    effort: resumeEffort, ultracode: !!(dm && dm.ultracode),
+  };
   if (histFile && fs.existsSync(histFile)) loadHistoryFromTranscript(histFile); // 先回放旧内容
-  log('客户端打开会话（' + (fork ? '派生副本' : '续接') + '）:', meta.name || sid, '| cwd', cwd, wslEnv ? '| ' + wslEnv : '');
+  log('客户端打开会话（' + (fork ? '派生副本' : '续接') + '）:', meta.name || sid, '| cwd', cwd, '| effort', resumeEffort, wslEnv ? '| ' + wslEnv : '');
   broadcastAttached();
-  spawnChild({ resume: sid, fork, cwd, model: resumeModel, permissionMode: PERMISSION_MODE, root });
+  spawnChild({ resume: sid, fork, cwd, model: resumeModel, permissionMode: sessionInfo.permission_mode, effort: resumeEffort, root });
   broadcast(sessionsPayload(), { store: false });
 }
 
-function startNewSession(cwdArg) {
+function startNewSession(cwdArg, opts = {}) {
   const raw = cwdArg && cwdArg.trim() ? cwdArg.trim() : '';
   // Linux 风格的路径（/home/...）表示在 WSL 里新建会话；Windows 路径按本机处理
   const root = raw.startsWith('/') ? findRootForCwd(raw) : winRoot();
   const cwd = raw.startsWith('/') ? raw : path.resolve(raw || CWD || os.homedir());
   if (!root || !cwdExistsIn(root, cwd)) { broadcast({ type: 'notice', text: '目录不存在: ' + cwd }, { store: false }); return; }
   const wslEnv = root.kind === 'wsl' ? ('WSL · ' + root.distro) : '';
+  const model = opts.model || NEW_SESSION_MODEL;
+  const effort = opts.effort || modelsInfo().default_effort;
   detachCurrent(); resetConversation();
   attachMode = 'child';
   childRoot = root;
-  sessionInfo = { session_id: null, cwd, model: NEW_SESSION_MODEL.replace(/\[[^\]]*\]$/, ''), name: '', permission_mode: PERMISSION_MODE, env: wslEnv };
-  log('客户端新建会话:', cwd, wslEnv ? '| ' + wslEnv : '');
+  sessionInfo = {
+    session_id: null, cwd, model: model.replace(/\[[^\]]*\]$/, ''), name: opts.name || '',
+    permission_mode: opts.permissionMode && PERMISSION_MODES.includes(opts.permissionMode) ? opts.permissionMode : PERMISSION_MODE,
+    env: wslEnv, effort, ultracode: !!opts.ultracode,
+  };
+  log('客户端新建会话:', cwd, '| model', model, '| effort', effort, opts.ultracode ? '| ultracode' : '', wslEnv ? '| ' + wslEnv : '');
   broadcastAttached();
-  spawnChild({ cwd, model: NEW_SESSION_MODEL, permissionMode: PERMISSION_MODE, root });
+  spawnChild({ cwd, model, permissionMode: sessionInfo.permission_mode, effort, root, name: opts.name || '', ultra: !!opts.ultracode });
   broadcast(sessionsPayload(), { store: false });
+}
+
+// =====================================================================
+// 会话操作（改名 / 置顶 / 归档 / 删除 / 移动分组 / fork / sidechat）、git / 文件 / 上下文用量、附件
+// =====================================================================
+function updateOverride(sid, patch) {
+  if (!sid) return;
+  const o = loadOverrides();
+  o[sid] = { ...(o[sid] || {}), ...patch };
+  saveOverrides();
+}
+
+/** 把 custom-title 行追加到转录文件（CLI 的 /rename 也是这么做的），续接/恢复时 CLI 会显示新名字。 */
+function appendCustomTitle(sid, name) {
+  try {
+    const file = (mirror && mirror.file) || findTranscript(sid, sessionInfo.cwd || '');
+    if (!file) return false;
+    fs.appendFileSync(file, JSON.stringify({ type: 'custom-title', customTitle: name, sessionId: sid }) + '\n');
+    return true;
+  } catch { return false; }
+}
+
+/** 当前会话的根（Windows 本机 / 某个 WSL 发行版）。 */
+function sessionRootFor(cwd) {
+  return childRoot || (mirror && mirror.root) || findRootForCwd(cwd || sessionInfo.cwd || '') || winRoot();
+}
+
+/** 在会话的工作目录里执行一条命令（Windows 本机直接跑；WSL 经 wsl.exe --cd）。返回 { ok, out, err }。 */
+function runInSession(root, cwd, cmd, args, timeout = 8000) {
+  try {
+    let r;
+    if (root && root.kind === 'wsl') {
+      r = spawnSync('wsl.exe', ['-d', root.distro, '-u', root.user, '--cd', cwd, '--', cmd, ...args], { timeout, windowsHide: true });
+    } else {
+      r = spawnSync(cmd, args, { cwd, timeout, windowsHide: true });
+    }
+    const out = r && r.stdout ? r.stdout.toString('utf8') : '';
+    const err = r && r.stderr ? r.stderr.toString('utf8') : '';
+    return { ok: !!r && r.status === 0, out, err: err || (r && r.error ? r.error.message : '') };
+  } catch (e) { return { ok: false, out: '', err: e.message }; }
+}
+
+function gitInfoFor(root, cwd) {
+  const top = runInSession(root, cwd, 'git', ['rev-parse', '--show-toplevel']);
+  if (!top.ok) return { type: 'git', ok: false, error: (top.err || '不是 git 仓库').trim().split('\n')[0].slice(0, 200), cwd };
+  const branch = runInSession(root, cwd, 'git', ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const status = runInSession(root, cwd, 'git', ['status', '--porcelain=v1', '-b']);
+  const stat = runInSession(root, cwd, 'git', ['diff', '--stat', '--no-color']);
+  const statCached = runInSession(root, cwd, 'git', ['diff', '--cached', '--stat', '--no-color']);
+  const log = runInSession(root, cwd, 'git', ['log', '-6', '--pretty=format:%h%x09%s%x09%ar']);
+  let ahead = 0, behind = 0;
+  const changes = [];
+  for (const line of (status.out || '').split('\n')) {
+    if (!line.trim()) continue;
+    if (line.startsWith('## ')) {
+      const a = /ahead (\d+)/.exec(line); const b = /behind (\d+)/.exec(line);
+      if (a) ahead = Number(a[1]); if (b) behind = Number(b[1]);
+      continue;
+    }
+    const m = /^(.{1,2}) (.+)$/.exec(line);
+    if (m) changes.push({ status: m[1].trim(), path: m[2] });
+  }
+  const commits = (log.out || '').split('\n').filter(Boolean).map((l) => { const [hash, subject, when] = l.split('\t'); return { hash, subject, when }; });
+  return {
+    type: 'git', ok: true, cwd, root: top.out.trim(),
+    branch: (branch.out || '').trim(), ahead, behind, changes, commits,
+    diffstat: ((stat.out || '') + (statCached.out || '')).trim().slice(0, 4000),
+  };
+}
+
+function sessionAbsPath(root, cwd, rel) {
+  // 只允许访问会话工作目录内的文件（相对路径或落在 cwd 下的绝对路径）
+  if (root && root.kind === 'wsl') {
+    const base = String(cwd || '').replace(/\/+$/, '');
+    let p = String(rel || '').trim();
+    if (!p) p = base;
+    if (p.startsWith('~/')) p = root.linuxHome + p.slice(1);
+    if (!p.startsWith('/')) p = base + '/' + p;
+    p = path.posix.normalize(p);
+    if (p !== base && !p.startsWith(base + '/')) return null;
+    return { linux: p, fs: root.uncBase + p };
+  }
+  const base = path.resolve(cwd || '');
+  const p = path.resolve(base, String(rel || '').trim() || '.');
+  if (p !== base && !p.startsWith(base + path.sep)) return null;
+  return { linux: p, fs: p };
+}
+
+function listFilesInSession(root, cwd, rel) {
+  const abs = sessionAbsPath(root, cwd, rel || '');
+  if (!abs) return { type: 'files', ok: false, error: '路径超出工作目录', path: rel || '' };
+  let entries = [];
+  try {
+    entries = fs.readdirSync(abs.fs, { withFileTypes: true }).map((d) => {
+      let size = 0, mtime = 0;
+      try { const st = fs.statSync(path.join(abs.fs, d.name)); size = st.size; mtime = st.mtimeMs; } catch {}
+      return { name: d.name, dir: d.isDirectory(), size, mtime: Math.round(mtime) };
+    });
+  } catch (e) { return { type: 'files', ok: false, error: e.message, path: rel || '' }; }
+  entries.sort((a, b) => (Number(b.dir) - Number(a.dir)) || a.name.localeCompare(b.name));
+  if (entries.length > 400) entries = entries.slice(0, 400);
+  const relOut = root && root.kind === 'wsl' ? (path.posix.relative(String(cwd || '').replace(/\/+$/, ''), abs.linux) || '') : (path.relative(path.resolve(cwd || ''), abs.fs) || '');
+  return { type: 'files', ok: true, path: relOut, cwd, entries };
+}
+
+function readFileInSession(root, cwd, rel) {
+  const abs = sessionAbsPath(root, cwd, rel);
+  if (!abs) return { type: 'file', ok: false, error: '路径超出工作目录' };
+  let st; try { st = fs.statSync(abs.fs); } catch (e) { return { type: 'file', ok: false, error: '文件不存在' }; }
+  if (st.isDirectory()) return { type: 'file', ok: false, error: '这是目录' };
+  if (st.size > 512 * 1024) return { type: 'file', ok: false, error: '文件太大（>512KB），手机上不预览' };
+  let buf; try { buf = fs.readFileSync(abs.fs); } catch (e) { return { type: 'file', ok: false, error: e.message }; }
+  const binary = buf.includes(0);
+  if (binary) return { type: 'file', ok: false, error: '二进制文件，无法以文本显示', size: st.size };
+  return { type: 'file', ok: true, path: rel, content: buf.toString('utf8'), size: st.size, truncated: false };
+}
+
+/** 从转录文件估算上下文占用（只读/真同步会话拿不到 CLI 的 get_context_usage 时用）：取最后一条 assistant 消息的 usage。 */
+function estimateContextFromTranscript(file) {
+  if (!file) return null;
+  let st; try { st = fs.statSync(file); } catch { return null; }
+  const len = Math.min(st.size, 400 * 1024);
+  let txt = '';
+  try {
+    const fd = fs.openSync(file, 'r'); const buf = Buffer.alloc(len);
+    try { fs.readSync(fd, buf, 0, len, st.size - len); } finally { fs.closeSync(fd); }
+    txt = buf.toString('utf8');
+  } catch { return null; }
+  let used = null;
+  for (const line of txt.split('\n')) {
+    if (!line.includes('"usage"')) continue;
+    let j; try { j = JSON.parse(line); } catch { continue; }
+    const u = j && j.type === 'assistant' && j.message && j.message.usage;
+    if (u && typeof u.input_tokens === 'number') used = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+  }
+  return used;
+}
+
+function ledgerFor(sid) {
+  const dm = desktopMetaFor(sid);
+  if (!dm || !dm.desktop_id) return null;
+  const e = usageLedger().bySession.get(dm.desktop_id);
+  if (!e) return null;
+  return { cost_usd: e.cost, turns: e.turns, input: e.input, output: e.output, cache_read: e.cache_read, cache_write: e.cache_write, tools: Object.entries(e.tools).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([name, count]) => ({ name, count })) };
+}
+
+function buildContextUsageFromCli(data) {
+  const cats = Array.isArray(data.categories) ? data.categories : [];
+  const max = typeof data.maxTokens === 'number' ? data.maxTokens : null;
+  const used = typeof data.totalTokens === 'number' ? data.totalTokens : cats.filter((c) => c.kind === 'used').reduce((s, c) => s + (c.tokens || 0), 0);
+  return {
+    type: 'context_usage', estimated: false,
+    used, max, percent: typeof data.percentage === 'number' ? data.percentage : (max ? Math.round(used / max * 100) : 0),
+    autocompact_source: data.autocompactSource || '',
+    categories: cats.map((c) => ({ id: c.id || '', name: c.name || '', tokens: c.tokens || 0, kind: c.kind || 'used' })),
+    grid: data.gridRows || null,
+    ledger: ledgerFor(sessionInfo.session_id),
+    session_id: sessionInfo.session_id,
+  };
+}
+
+function estimateContextUsage() {
+  const sid = sessionInfo.session_id;
+  const file = (mirror && mirror.file) || (sid ? findTranscript(sid, sessionInfo.cwd || '') : null);
+  let used = childContextUsed;
+  if (used == null && file) used = estimateContextFromTranscript(file);
+  if (used == null) used = 0;
+  const model = String(sessionInfo.model || NEW_SESSION_MODEL);
+  const max = childContextWindow || (model.includes('[1m]') ? 1000000 : 500000);
+  return {
+    type: 'context_usage', estimated: true,
+    used, max, percent: max ? Math.min(100, Math.round(used / max * 100)) : 0,
+    autocompact_source: '',
+    categories: used ? [{ id: 'messages', name: '对话上下文（按最近一次用量估算）', tokens: used, kind: 'used' }] : [],
+    grid: null, ledger: ledgerFor(sid), session_id: sid,
+  };
+}
+
+function requestContextUsage() {
+  if (attachMode === 'child' && child && childReady) {
+    if (cliControl({ subtype: 'get_context_usage', detail: 'full' }, { prefix: 'ctx' })) return;
+  }
+  broadcast(estimateContextUsage());
+}
+
+/** 附件落盘：返回保存后的路径（WSL 会话写到 WSL 的 /tmp，Windows 会话写到 ~/.claude-remote/uploads）。 */
+function saveAttachment(root, sid, att, idx) {
+  const raw = String(att.name || ('附件' + (idx + 1)));
+  const safe = raw.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 80) || ('附件' + (idx + 1));
+  const data = Buffer.from(String(att.data || ''), 'base64');
+  if (!data.length) return null;
+  const name = Date.now().toString(36) + '-' + idx + '-' + safe;
+  if (root && root.kind === 'wsl') {
+    const dir = '/tmp/claude-remote-uploads';
+    try { fs.mkdirSync(root.uncBase + dir, { recursive: true }); fs.writeFileSync(root.uncBase + dir + '/' + name, data); return { path: dir + '/' + name, name: raw, kind: att.kind || 'file' }; } catch { return null; }
+  }
+  const dir = path.join(CLAUDE_REMOTE_DIR, 'uploads', String(sid || 'new').slice(0, 8));
+  try { fs.mkdirSync(dir, { recursive: true }); const p = path.join(dir, name); fs.writeFileSync(p, data); return { path: p, name: raw, kind: att.kind || 'file' }; } catch { return null; }
+}
+
+/** 把带附件的 user_message 变成 CLI 的内容块数组（图片直接给 image 块，其他文件落盘并给出路径）。 */
+function buildUserContent(root, sid, text, attachments) {
+  const blocks = [];
+  const notes = [];
+  const list = Array.isArray(attachments) ? attachments.slice(0, 8) : [];
+  list.forEach((att, i) => {
+    if (!att || typeof att.data !== 'string') return;
+    const mime = String(att.mime || '');
+    const isImage = (att.kind === 'image' || /^image\//.test(mime)) && /^image\/(png|jpe?g|gif|webp)$/i.test(mime || 'image/png');
+    if (isImage && attachMode === 'child') {
+      blocks.push({ type: 'image', source: { type: 'base64', media_type: mime || 'image/png', data: att.data } });
+    } else {
+      const saved = saveAttachment(root, sid, att, i);
+      if (saved) notes.push((isImage ? '图片' : '文件') + '「' + saved.name + '」已保存到：' + saved.path);
+    }
+  });
+  let body = text || '';
+  if (notes.length) body = (body ? body + '\n\n' : '') + '[用户从手机上传了附件]\n' + notes.map((n) => '- ' + n).join('\n');
+  if (body) blocks.unshift({ type: 'text', text: body });
+  return blocks;
+}
+
+/** 侧聊（不写入主对话、不带工具副作用的小问题）：子进程用 CLI 的 side_question 控制请求；其他模式起一个临时 CLI（--no-session-persistence）问一次。 */
+function sideQuestion(ws, msg) {
+  const requestId = String(msg.request_id || ('side-' + crypto.randomUUID()));
+  const question = String(msg.question || '').trim();
+  if (!question) return;
+  const history = Array.isArray(msg.history) ? msg.history.filter((h) => h && typeof h.question === 'string').map((h) => ({ question: String(h.question), response: String(h.response || '') })) : [];
+  if (attachMode === 'child' && child && childReady && sessionInfo.session_id) {
+    const ok = cliControl({ subtype: 'side_question', question, history }, { prefix: 'side', clientReq: requestId, question });
+    if (ok) return;
+  }
+  // 其他情况：临时 CLI 续接一次（fork + 不落盘，不影响原会话）
+  const sid = sessionInfo.session_id;
+  const cwd = sessionInfo.cwd || CWD;
+  const root = sessionRootFor(cwd);
+  const model = sessionInfo.model ? (String(sessionInfo.model).includes('[') ? sessionInfo.model : sessionInfo.model) : NEW_SESSION_MODEL;
+  const prompt = (history.length ? '（以下是同一会话的旁聊历史，仅供理解上下文）\n' + history.map((h) => '问：' + h.question + '\n答：' + (h.response || '').slice(0, 800)).join('\n') + '\n\n' : '') + '旁聊问题（简短直接回答，不要执行工具调用）：' + question;
+  const args = ['-p', '--output-format', 'json', '--no-session-persistence'];
+  if (sid) args.push('--resume', sid, '--fork-session');
+  if (model) args.push('--model', String(model).replace(/\s+/g, ''));
+  args.push(prompt);
+  let c;
+  try {
+    if (root.kind === 'wsl') {
+      const bin = wslClaudeBin(root); ensureWslLauncher(root);
+      c = spawn('wsl.exe', ['-d', root.distro, '-u', root.user, '--cd', cwd, '--', 'node', WSL_LAUNCHER_PATH, bin, ...args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } else {
+      c = spawn(CLAUDE_BIN, args, { cwd, env: buildChildEnv(), shell: IS_WIN, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    }
+  } catch (e) { sendTo(ws, { type: 'sidechat_reply', request_id: requestId, question, answer: '', error: e.message }); return; }
+  let out = '', err = '', done = false;
+  const fin = (answer, error) => { if (done) return; done = true; try { c.kill(); } catch {} sendTo(ws, { type: 'sidechat_reply', request_id: requestId, question, answer: answer || '', error: error || '' }); };
+  const timer = setTimeout(() => fin('', '侧聊超时（120s）'), 120000);
+  c.stdout.setEncoding('utf8'); c.stderr.setEncoding('utf8');
+  c.stdout.on('data', (d) => { out += d; });
+  c.stderr.on('data', (d) => { err += d; });
+  c.on('error', (e) => { clearTimeout(timer); fin('', e.message); });
+  c.on('close', () => {
+    clearTimeout(timer);
+    let answer = '';
+    try { const j = JSON.parse(out.trim().split('\n').filter(Boolean).pop() || '{}'); if (typeof j.result === 'string') answer = j.result; else if (j.is_error) return fin('', String(j.result || '侧聊失败').slice(0, 200)); } catch {}
+    if (!answer) { const t = out.trim(); if (t && !t.startsWith('{')) answer = t; }
+    fin(answer.slice(0, 8000), answer ? '' : ((err || '没有回答').trim().slice(0, 200)));
+  });
 }
 
 // =====================================================================
@@ -1271,17 +1936,32 @@ function handleClientMessage(ws, msg) {
       attachSession(String(msg.session_id || ''), !!msg.fork);
       break;
     case 'new_session':
-      startNewSession(typeof msg.cwd === 'string' ? msg.cwd : '');
+      startNewSession(typeof msg.cwd === 'string' ? msg.cwd : '', {
+        model: typeof msg.model === 'string' && msg.model ? msg.model : '',
+        effort: typeof msg.effort === 'string' && msg.effort ? msg.effort : '',
+        ultracode: !!msg.ultracode,
+        permissionMode: typeof msg.permission_mode === 'string' ? msg.permission_mode : '',
+        name: typeof msg.name === 'string' ? msg.name.trim().slice(0, 120) : '',
+      });
       break;
     case 'user_message': {
       const text = typeof msg.text === 'string' ? msg.text.trim() : '';
-      if (!text) return;
+      const attachments = Array.isArray(msg.attachments) ? msg.attachments.filter((a) => a && typeof a.data === 'string' && a.data.length <= 16 * 1024 * 1024) : [];
+      if (!text && !attachments.length) return;
       if (attachMode === 'mirror') { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); return; }
+      const attMeta = attachments.map((a) => ({ name: String(a.name || '附件').slice(0, 120), kind: a.kind === 'image' || /^image\//.test(String(a.mime || '')) ? 'image' : 'file' }));
       if (attachMode === 'live') {
         if (!mirror || !mirror.token) { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); return; }
-        pipeInject(mirror, text).then((r) => {
+        let liveText = text;
+        if (attachments.length) {
+          const notes = [];
+          attachments.forEach((a, i) => { const saved = saveAttachment(mirror.root || winRoot(), sessionInfo.session_id, a, i); if (saved) notes.push((attMeta[i].kind === 'image' ? '图片' : '文件') + '「' + saved.name + '」已保存到：' + saved.path); });
+          liveText = (liveText ? liveText + '\n\n' : '') + '[用户从手机上传了附件]\n' + notes.map((n) => '- ' + n).join('\n');
+        }
+        if (attMeta.length) broadcast({ type: 'user', text: liveText, attachments: attMeta });
+        pipeInject(mirror, liveText).then((r) => {
           if (r.ok) {
-            log('已通过管道向原会话注入消息:', text.slice(0, 40));
+            log('已通过管道向原会话注入消息:', liveText.slice(0, 40));
             // 不回显 notice：原会话会把这条消息记成 queued_command attachment，镜像轮询会把它转成 user 事件广播给所有客户端
           } else {
             log('管道注入失败:', r.error);
@@ -1291,10 +1971,11 @@ function handleClientMessage(ws, msg) {
         return;
       }
       if (attachMode !== 'child') { sendTo(ws, { type: 'notice', text: '请先在会话列表里选择一个会话' }); return; }
-      if (!child) spawnChild({ resume: sessionInfo.session_id || undefined, cwd: sessionInfo.cwd, model: sessionInfo.model || undefined, permissionMode: sessionInfo.permission_mode || PERMISSION_MODE, root: childRoot || winRoot() });
+      if (!child) spawnChild({ resume: sessionInfo.session_id || undefined, cwd: sessionInfo.cwd, model: sessionInfo.model || undefined, permissionMode: sessionInfo.permission_mode || PERMISSION_MODE, effort: sessionInfo.effort || undefined, root: childRoot || winRoot() });
       busy = true;
-      broadcast({ type: 'user', text });
-      const ok = writeCli({ type: 'user', message: { role: 'user', content: [{ type: 'text', text }] } });
+      const content = buildUserContent(childRoot || winRoot(), sessionInfo.session_id, text, attachments);
+      broadcast({ type: 'user', text: text || (attMeta.length ? '（已发送附件）' : ''), attachments: attMeta });
+      const ok = writeCli({ type: 'user', message: { role: 'user', content } });
       if (!ok) broadcast({ type: 'notice', text: '发送失败：Claude 进程未就绪' });
       broadcast({ type: 'status', state: 'busy' });
       break;
@@ -1403,6 +2084,113 @@ function handleClientMessage(ws, msg) {
       writeCli({ type: 'control_request', request_id, request: { subtype: 'set_permission_mode', mode } });
       break;
     }
+    case 'list_projects':
+      sendTo(ws, listProjects());
+      break;
+    case 'get_git': {
+      const cwd = (typeof msg.cwd === 'string' && msg.cwd) || sessionInfo.cwd || CWD;
+      const root = (typeof msg.cwd === 'string' && msg.cwd) ? (findRootForCwd(cwd) || winRoot()) : sessionRootFor(cwd);
+      sendTo(ws, gitInfoFor(root, cwd));
+      break;
+    }
+    case 'list_files': {
+      const root = sessionRootFor(sessionInfo.cwd);
+      sendTo(ws, listFilesInSession(root, sessionInfo.cwd || CWD, typeof msg.path === 'string' ? msg.path : ''));
+      break;
+    }
+    case 'read_file': {
+      const root = sessionRootFor(sessionInfo.cwd);
+      sendTo(ws, readFileInSession(root, sessionInfo.cwd || CWD, String(msg.path || '')));
+      break;
+    }
+    case 'get_context_usage':
+      requestContextUsage();
+      break;
+    case 'rename_session': {
+      const sid = String(msg.session_id || sessionInfo.session_id || '');
+      const name = String(msg.name || '').trim().slice(0, 120);
+      if (!sid || !name) { sendTo(ws, { type: 'notice', text: '会话 ID 或标题为空' }); break; }
+      updateOverride(sid, { title: name });
+      appendCustomTitle(sid, name);
+      if (sessionInfo.session_id === sid) { sessionInfo.name = name; emitSessionEvent(); }
+      broadcast({ type: 'notice', text: `已重命名会话：${name}` });
+      broadcast(sessionsPayload(), { store: false });
+      break;
+    }
+    case 'pin_session': {
+      const sid = String(msg.session_id || sessionInfo.session_id || '');
+      if (!sid) break;
+      updateOverride(sid, { pinned: !!msg.pinned });
+      broadcast(sessionsPayload(), { store: false });
+      break;
+    }
+    case 'archive_session': {
+      const sid = String(msg.session_id || sessionInfo.session_id || '');
+      if (!sid) break;
+      updateOverride(sid, { archived: !!msg.archived });
+      broadcast(sessionsPayload(), { store: false });
+      break;
+    }
+    case 'move_session': {
+      const sid = String(msg.session_id || sessionInfo.session_id || '');
+      if (!sid) break;
+      updateOverride(sid, { group_id: String(msg.group_id || '__none') });
+      broadcast(sessionsPayload(), { store: false });
+      break;
+    }
+    case 'delete_session': {
+      const sid = String(msg.session_id || sessionInfo.session_id || '');
+      if (!sid) break;
+      updateOverride(sid, { deleted: true });
+      if (sessionInfo.session_id === sid && attachMode !== 'none') {
+        detachCurrent(); resetConversation();
+        broadcastAttached();
+      }
+      broadcast({ type: 'notice', text: '已从列表移除该会话（仅本服务隐藏，桌面端原记录与转录文件未改动）' });
+      broadcast(sessionsPayload(), { store: false });
+      break;
+    }
+    case 'fork_session': {
+      const sid = String(msg.session_id || sessionInfo.session_id || '');
+      if (!sid) break;
+      attachSession(sid, true);
+      break;
+    }
+    case 'set_model': {
+      const model = String(msg.model || '').trim();
+      if (!model) break;
+      if (attachMode !== 'child' || !child) { sendTo(ws, { type: 'notice', text: '只有手机控制的会话（续接/新建）才能切换模型；只读镜像与真同步跟随桌面端' }); break; }
+      const ok = cliControl({ subtype: 'set_model', model }, { prefix: 'model', model });
+      if (!ok) sendTo(ws, { type: 'notice', text: 'Claude 进程未就绪，无法切换模型' });
+      else { sessionInfo.model = model.replace(/\[[^\]]*\]$/, ''); emitSessionEvent(); }
+      break;
+    }
+    case 'set_effort': {
+      const effort = String(msg.effort || '').trim().toLowerCase();
+      if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) { sendTo(ws, { type: 'notice', text: '不支持的思考强度: ' + effort }); break; }
+      if (attachMode !== 'child' || !child) {
+        sendTo(ws, { type: 'notice', text: attachMode === 'live' ? '真同步模式下思考强度由桌面端原会话持有，手机只能查看不能修改' : '当前会话不能修改思考强度' });
+        break;
+      }
+      const ok = sendFlagSettings({ effortLevel: effort });
+      if (!ok) sendTo(ws, { type: 'notice', text: 'Claude 进程未就绪' });
+      else { sessionInfo.effort = effort; emitSessionEvent(); }
+      break;
+    }
+    case 'set_ultracode': {
+      if (attachMode !== 'child' || !child) {
+        sendTo(ws, { type: 'notice', text: attachMode === 'live' ? '真同步模式下 Ultracode 由桌面端原会话持有，手机只能查看' : '当前会话不能切换 Ultracode' });
+        break;
+      }
+      const on = !!msg.enabled;
+      const ok = sendFlagSettings({ ultracode: on });
+      if (!ok) sendTo(ws, { type: 'notice', text: 'Claude 进程未就绪' });
+      else { sessionInfo.ultracode = on; emitSessionEvent(); }
+      break;
+    }
+    case 'sidechat_ask':
+      sideQuestion(ws, msg);
+      break;
     case 'ping':
       sendTo(ws, { type: 'pong' });
       break;
@@ -1449,7 +2237,8 @@ wss.on('connection', (ws, req) => {
       if (msg.type === 'auth' && String(msg.token) === TOKEN) {
         authed = true; clearTimeout(authTimer); clients.add(ws);
         log('客户端已认证, 当前在线', clients.size);
-        sendTo(ws, { type: 'hello', cwd: CWD, default_cwd: CWD, active: attachMode !== 'none' ? sessionInfo.session_id : null, busy, mode: attachMode, platform: process.platform });
+        const mi = modelsInfo();
+        sendTo(ws, { type: 'hello', cwd: CWD, default_cwd: CWD, active: attachMode !== 'none' ? sessionInfo.session_id : null, busy, mode: attachMode, platform: process.platform, models: mi.models, efforts: mi.efforts, default_effort: mi.default_effort, default_model: mi.default_model });
         sendTo(ws, sessionsPayload());
         if (attachMode !== 'none') { // 服务端已有活动会话（重连或另一台设备正在使用）→ 直接进入
           sendTo(ws, attachedPayload());
