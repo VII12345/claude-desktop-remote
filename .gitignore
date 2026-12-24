@@ -1,0 +1,14 @@
+# deps & build output
+node_modules/
+android/app/build/
+android/build/
+android/.gradle/
+android/.kotlin/
+android/local.properties
+
+# portable toolchains (large binaries, not source)
+tools/
+
+# runtime
+remote-work/
+*.log

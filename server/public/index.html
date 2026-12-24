@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Claude 远程桥接 · 浏览器测试</title>
+<style>
+  :root { --bg:#0f1115; --panel:#171a21; --line:#2a2f3a; --text:#e6e8ee; --muted:#8b93a3; --accent:#5b8def; --ok:#3fb950; --warn:#d29922; --err:#f85149; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 system-ui,"Segoe UI",sans-serif; }
+  #app { max-width:860px; margin:0 auto; height:100dvh; display:flex; flex-direction:column; }
+  header { padding:10px 14px; border-bottom:1px solid var(--line); display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  header b { color:var(--accent); }
+  #dot { width:9px; height:9px; border-radius:50%; background:var(--muted); }
+  #dot.on { background:var(--ok); } #dot.busy { background:var(--warn); }
+  #meta { color:var(--muted); font-size:12px; flex:1; min-width:120px; }
+  #msgs { flex:1; overflow-y:auto; padding:14px; display:flex; flex-direction:column; gap:10px; }
+  .m { max-width:88%; white-space:pre-wrap; word-break:break-word; border-radius:10px; padding:8px 12px; }
+  .user { align-self:flex-end; background:#27365c; }
+  .assistant { align-self:flex-start; background:var(--panel); border:1px solid var(--line); }
+  .thinking { align-self:flex-start; color:var(--muted); font-size:12px; border-left:2px solid var(--line); padding:2px 10px; }
+  .tool { align-self:flex-start; font-size:13px; border:1px solid var(--line); background:var(--panel); }
+  .tool b { color:var(--accent); } .tool .r { color:var(--muted); font-size:12px; }
+  .sys { align-self:center; color:var(--muted); font-size:12px; }
+  .perm { align-self:stretch; border:1px solid var(--warn); background:#2a2312; border-radius:10px; padding:10px 12px; }
+  .perm .btns { display:flex; gap:8px; margin-top:8px; }
+  button { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:6px 12px; cursor:pointer; }
+  button.p { background:var(--accent); border-color:var(--accent); }
+  button.d { border-color:var(--err); color:var(--err); }
+  button:disabled { opacity:.5; cursor:default; }
+  footer { border-top:1px solid var(--line); padding:10px 14px; display:flex; gap:8px; }
+  textarea { flex:1; resize:none; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px; font:inherit; height:52px; }
+  #login { padding:14px; display:flex; flex-direction:column; gap:8px; }
+  #login input, #login select { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px; font:inherit; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="login">
+    <h3>连接到 PC 上的桥接服务</h3>
+    <input id="url" placeholder="ws://192.168.x.x:8787/ws" value="">
+    <input id="token" placeholder="访问令牌（服务端启动时打印的 6 位数字）" inputmode="numeric">
+    <button class="p" id="go">连接</button>
+    <div id="loginErr" style="color:var(--err)"></div>
+  </div>
+
+  <div id="main" class="hidden" style="display:flex;flex-direction:column;flex:1;min-height:0">
+    <header>
+      <div id="dot"></div><b>Claude 远程</b><div id="meta"></div>
+      <select id="mode">
+        <option value="default">审批模式: 默认</option>
+        <option value="acceptEdits">审批模式: 自动接受编辑</option>
+        <option value="plan">审批模式: 计划</option>
+      </select>
+      <button id="new">新会话</button>
+      <button id="int" class="d">中断</button>
+    </header>
+    <div id="msgs"></div>
+    <footer>
+      <textarea id="in" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+      <button class="p" id="send">发送</button>
+    </footer>
+  </div>
+</div>
+<script>
+const $ = s => document.querySelector(s);
+const qs = new URLSearchParams(location.search);
+if (qs.get('url')) $('#url').value = qs.get('url');
+else if (location.protocol.startsWith('http')) $('#url').value = `ws://${location.host}/ws`;
+
+let ws = null, dot, meta, msgs, cur = null; // cur = 当前累积的 assistant 气泡(流式)
+const perms = new Map();
+
+function setStatus(state) {
+  dot.className = state === 'busy' || state === 'starting' ? 'busy' : state === 'ready' ? 'on' : '';
+}
+function scroll() { msgs.scrollTop = msgs.scrollHeight; }
+function add(el) { msgs.appendChild(el); scroll(); return el; }
+function sys(text) { const d = document.createElement('div'); d.className = 'sys'; d.textContent = text; return add(d); }
+
+function endStream() { cur = null; }
+
+function render(ev) {
+  switch (ev.type) {
+    case 'hello':
+      meta.textContent = `${ev.cwd} · ${ev.model || '?'} · ${ev.permission_mode || ''}`;
+      if (ev.pending) for (const p of ev.pending) render({ ...p, type: 'permission_request' });
+      break;
+    case 'history':
+      endStream();
+      for (const item of ev.items || []) render({ ...item, replay: true });
+      break;
+    case 'session':
+      meta.textContent = `${ev.cwd} · ${ev.model || '?'} · ${ev.permission_mode || ''}`;
+      $('#mode').value = ev.permission_mode || 'default';
+      break;
+    case 'status': setStatus(ev.state); if (ev.state === 'exited') { endStream(); sys('Claude 进程已退出 (code ' + ev.code + ')'); } break;
+    case 'user': { endStream(); const d = document.createElement('div'); d.className = 'm user'; d.textContent = ev.text; add(d); break; }
+    case 'delta': {
+      if (ev.kind === 'thinking') {
+        if (!cur || cur.kind !== 'thinking') { cur = { kind: 'thinking', el: add(Object.assign(document.createElement('div'), { className: 'thinking' })) }; cur.el.textContent = '思考: '; }
+        cur.el.textContent += ev.text;
+      } else {
+        if (!cur || cur.kind !== 'text') { cur = { kind: 'text', el: add(Object.assign(document.createElement('div'), { className: 'm assistant' })) }; cur.el.textContent = ''; }
+        cur.el.textContent += ev.text;
+      }
+      scroll(); break;
+    }
+    case 'tool_use': {
+      endStream();
+      const d = document.createElement('div'); d.className = 'm tool';
+      d.innerHTML = `<b></b>`;
+      d.firstChild.textContent = ev.name;
+      d.appendChild(document.createTextNode(' ' + (ev.summary || '')));
+      d.dataset.id = ev.id;
+      add(d); break;
+    }
+    case 'tool_result': {
+      const t = msgs.querySelector(`.tool[data-id="${CSS.escape(ev.tool_use_id || '')}"] .r`) || (() => {
+        const d = document.createElement('div'); d.className = 'm tool'; add(d); const r = document.createElement('div'); r.className = 'r'; d.appendChild(r); return r;
+      })();
+      t.textContent = (ev.is_error ? '✗ ' : '✓ ') + (ev.preview || '') + (ev.truncated ? ' …' : '');
+      scroll(); break;
+    }
+    case 'permission_request': {
+      if (perms.has(ev.request_id)) break;
+      endStream();
+      const d = document.createElement('div'); d.className = 'perm';
+      d.innerHTML = `<div><b></b> 请求执行</div><div class="s"></div><div class="btns"><button class="p a">允许</button><button class="d x">拒绝</button></div>`;
+      d.querySelector('b').textContent = ev.tool_name;
+      d.querySelector('.s').textContent = (ev.description ? ev.description + ' — ' : '') + (ev.summary || '');
+      const btns = d.querySelector('.btns');
+      d.querySelector('.a').onclick = () => { ws.send(JSON.stringify({ type: 'permission_response', request_id: ev.request_id, allow: true })); btns.textContent = '已允许'; };
+      d.querySelector('.x').onclick = () => { ws.send(JSON.stringify({ type: 'permission_response', request_id: ev.request_id, allow: false })); btns.textContent = '已拒绝'; };
+      perms.set(ev.request_id, d);
+      add(d); break;
+    }
+    case 'permission_resolved': {
+      const d = perms.get(ev.request_id); if (!d) break;
+      const btns = d.querySelector('.btns');
+      if (btns) btns.textContent = ev.expired ? '已过期（进程退出）' : ev.allow ? '已在其他端允许' : '已在其他端拒绝';
+      break;
+    }
+    case 'turn_end': {
+      endStream();
+      const parts = [];
+      if (ev.cost_usd != null) parts.push(`$${ev.cost_usd.toFixed(4)}`);
+      if (ev.duration_ms != null) parts.push(`${(ev.duration_ms / 1000).toFixed(1)}s`);
+      if (ev.is_error) parts.push('错误');
+      if (parts.length) sys('本轮结束 · ' + parts.join(' · '));
+      break;
+    }
+    case 'notice': sys(ev.text); break;
+    case 'auth_failed': $('#loginErr').textContent = '令牌错误，请重试'; break;
+    case 'pong': break;
+  }
+}
+
+function connect() {
+  const url = $('#url').value.trim(); const token = $('#token').value.trim();
+  if (!url || !token) { $('#loginErr').textContent = '请填写地址和令牌'; return; }
+  $('#loginErr').textContent = '';
+  try { ws = new WebSocket(url); } catch (e) { $('#loginErr').textContent = '地址无效'; return; }
+  ws.onopen = () => { ws.send(JSON.stringify({ type: 'auth', token })); };
+  ws.onmessage = e => { let m; try { m = JSON.parse(e.data); } catch { return; } if (m.type === 'auth_failed') { render(m); ws.close(); return; } render(m); };
+  ws.onclose = () => { if (!perms.size) {} sys('连接已断开'); setStatus(''); };
+  ws.onerror = () => { $('#loginErr').textContent = '无法连接，请检查地址/网络'; };
+}
+
+$('#go').onclick = () => {
+  // 先连上收到 hello 后才切换到主界面
+  const origRender = ws;
+  connect();
+  setTimeout(() => { if (ws && ws.readyState === 1) { $('#login').classList.add('hidden'); $('#main').classList.remove('hidden'); } }, 300);
+  ws && (ws.addEventListener('message', e => { try { if (JSON.parse(e.data).type === 'hello') { $('#login').classList.add('hidden'); $('#main').classList.remove('hidden'); } } catch {} }));
+};
+function send() {
+  const t = $('#in').value.trim(); if (!t || !ws || ws.readyState !== 1) return;
+  ws.send(JSON.stringify({ type: 'user_message', text: t })); $('#in').value = '';
+}
+$('#send').onclick = send;
+$('#in').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); } };
+$('#mode').onchange = e => ws && ws.send(JSON.stringify({ type: 'set_permission_mode', mode: e.target.value }));
+$('#new').onclick = () => ws && ws.send(JSON.stringify({ type: 'new_session' }));
+$('#int').onclick = () => ws && ws.send(JSON.stringify({ type: 'interrupt' }));
+
+dot = $('#dot'); meta = $('#meta'); msgs = $('#msgs');
+</script>
+</body>
+</html>
