@@ -34,13 +34,13 @@
 cd server; npm install
 ```
 
-然后启动（`--cwd` 是 Claude 干活的工作目录，`--token` 是手机端要填的访问令牌）：
+默认就是桌面端镜像模式，直接启动：
 
 ```powershell
-node server.js --port 8787 --token 123456 --cwd D:\your\project
+node server.js --port 8787 --token 123456
 ```
 
-启动后会打印本机/局域网地址和令牌。PC 上先用浏览器打开 `http://127.0.0.1:8787/` 填令牌点连接，确认能对话，再试手机。
+启动后会打印本机/局域网地址、令牌，以及被镜像的桌面端会话名。PC 上先用浏览器打开 `http://127.0.0.1:8787/` 填令牌点连接确认，再试手机。想用旧的 CLI 桥接模式加 `--mode cli --cwd D:\your\project`。
 
 > 关于 API 环境：服务会读取 `~/.claude/settings.json` 里的 `env` 块（`ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` 等）来启动 `claude` 子进程，所以你现在这套 API 环境配置可直接用，密钥只留在 PC 上。
 
@@ -49,7 +49,9 @@ node server.js --port 8787 --token 123456 --cwd D:\your\project
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
 | `--port` | `8787` | 监听端口 |
-| `--cwd` | 当前目录 | Claude 会话的工作目录 |
+| `--mode` | `desktop` | `desktop`=镜像桌面端会话（只读）；`cli`=自起 CLI 子进程 |
+| `--session` | 最近活跃 | 镜像模式：按 sessionId 前缀或会话名片段选会话 |
+| `--cwd` | 当前目录 | CLI 模式：Claude 会话的工作目录；镜像模式：按目录筛选桌面端会话 |
 | `--token` | 随机 6 位 | 手机端连接令牌 |
 | `--model` | 不指定 | 传给 `claude --model` |
 | `--permission-mode` | `default` | 默认权限模式（`default`/`acceptEdits`/`plan`/`bypassPermissions`…） |
