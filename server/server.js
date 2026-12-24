@@ -561,23 +561,59 @@ function findSessionKey(root, pid, socketPath) {
 // ---------- WSL 内的子进程启动器 ----------
 // wsl.exe 直接起的 Linux 进程只带 WSL 自己的默认环境，拿不到 ~/.claude/settings.json 的 env 块（API 令牌/网关/模型映射），
 // 直接用会 401。这里写一个常驻 /tmp 的 node 启动器：读取 WSL 家目录 settings.json 的 env 合并进环境，再 spawn 真正的 claude，stdio 直通。
+// 桌面端在 WSL 里跑的会话实际用的是 Windows 桌面端的 API 环境（镜像网络下 WSL 可直连 Windows 的本地网关），
+// 所以启动器会探测 Windows settings.json 的网关是否可达：可达就用它覆盖（与桌面端一致），不可达则保留 WSL 自己的 env。
 // 令牌只在 WSL 进程内存里，不出现在命令行；Windows 宿主注入的 CLAUDE_CODE_* 等变量若经 WSLENV 透传进来会被清掉，免得串到 WSL 会话。
 const WSL_LAUNCHER_PATH = '/tmp/claude-remote-wsl-launch.mjs';
+function winSettingsInWsl() {
+  const m = /^([A-Za-z]):\\(.*)$/.exec(os.homedir());
+  return m ? '/mnt/' + m[1].toLowerCase() + '/' + m[2].replace(/\\/g, '/') + '/.claude/settings.json' : '';
+}
 const WSL_LAUNCHER_SRC = `import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import net from 'node:net';
 import { spawn } from 'node:child_process';
+const WIN_SETTINGS = ${JSON.stringify(winSettingsInWsl())};
 const env = { ...process.env };
 for (const k of Object.keys(env)) {
   if (k === 'CLAUDECODE' || k === 'CLAUDE_PID' || k === 'CLAUDE_EFFORT' || /^CLAUDE_CODE_/.test(k)) delete env[k];
 }
-try {
-  const s = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.claude', 'settings.json'), 'utf8'));
-  if (s && s.env && typeof s.env === 'object') for (const [k, v] of Object.entries(s.env)) if (typeof v === 'string') env[k] = v;
-} catch {}
+function readEnv(file) {
+  try {
+    const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return (s && s.env && typeof s.env === 'object') ? s.env : null;
+  } catch { return null; }
+}
+function applyEnv(e) { if (e) for (const [k, v] of Object.entries(e)) if (typeof v === 'string') env[k] = v; }
+applyEnv(readEnv(path.join(os.homedir(), '.claude', 'settings.json')));
+function probe(urlStr) {
+  return new Promise((resolve) => {
+    let u; try { u = new URL(urlStr); } catch { resolve(false); return; }
+    const sock = net.connect({ host: u.hostname, port: Number(u.port) || (u.protocol === 'https:' ? 443 : 80) });
+    let done = false;
+    const fin = (ok) => { if (!done) { done = true; try { sock.destroy(); } catch {} resolve(ok); } };
+    sock.setTimeout(800, () => fin(false));
+    sock.on('connect', () => fin(true));
+    sock.on('error', () => fin(false));
+  });
+}
+const winEnv = WIN_SETTINGS ? readEnv(WIN_SETTINGS) : null;
+let settingsFile = '';
+if (winEnv && winEnv.ANTHROPIC_BASE_URL && await probe(winEnv.ANTHROPIC_BASE_URL)) {
+  applyEnv(winEnv);
+  // CLI 启动时会用自己读到的 ~/.claude/settings.json 的 env 覆盖进程环境（WSL 那份指向已过期的 OpenCode 网关），
+  // 所以再用 --settings 文件把桌面端的 env 叠到用户设置之上（文件 600 权限，不经过命令行参数）。
+  try {
+    settingsFile = '/tmp/claude-remote-wsl-settings.json';
+    fs.writeFileSync(settingsFile, JSON.stringify({ env: winEnv }), { mode: 0o600 });
+    try { fs.chmodSync(settingsFile, 0o600); } catch {}
+  } catch { settingsFile = ''; }
+}
 const [bin, ...args] = process.argv.slice(2);
 if (!bin) { console.error('missing binary'); process.exit(2); }
-const c = spawn(bin, args, { stdio: 'inherit', env });
+const finalArgs = settingsFile ? ['--settings', settingsFile, ...args] : args;
+const c = spawn(bin, finalArgs, { stdio: 'inherit', env });
 c.on('error', (e) => { console.error('spawn failed:', e.message); process.exit(127); });
 c.on('exit', (code, sig) => process.exit(code == null ? (sig ? 1 : 0) : code));
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { try { c.kill(sig); } catch {} });
@@ -585,7 +621,8 @@ for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { try {
 function ensureWslLauncher(root) {
   const f = root.uncBase + WSL_LAUNCHER_PATH;
   try {
-    if (!fs.existsSync(f) || fs.statSync(f).size !== Buffer.byteLength(WSL_LAUNCHER_SRC)) fs.writeFileSync(f, WSL_LAUNCHER_SRC);
+    let cur = null; try { cur = fs.readFileSync(f, 'utf8'); } catch {}
+    if (cur !== WSL_LAUNCHER_SRC) fs.writeFileSync(f, WSL_LAUNCHER_SRC);
     return true;
   } catch (e) { log('写入 WSL 启动器失败:', e.message); return false; }
 }

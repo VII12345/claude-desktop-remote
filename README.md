@@ -119,7 +119,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 
 - **发现**：通过 \wsl.localhost\<发行版>\home\<用户>\.claude 读取 WSL 里的 `sessions/` 注册表与 `projects/` 转录；进程存活看 \wsl.localhost\<发行版>\proc\<pid> 是否存在。列表里 WSL 的会话会带一个绿色的 `WSL · Debian` 小标签（App、网页、会话标题下都会显示）。
 - **真同步**：转录直接从 UNC 路径增量读取；发消息 / 中断时，Windows 的 Node 连不上 Linux 的 Unix socket，服务会把一小段中继脚本写到 WSL 的 `/tmp/claude-remote-wsl-relay.mjs`，用 `wsl.exe -d <发行版> -u <用户> -- node /tmp/...` 连上原会话的 cc-msg 管道发帧。令牌只经本机 stdin 传给中继，不出现在命令行里。
-- **续接 / 副本 / 新建**：选 WSL 的历史会话（或在「新建会话」里填 Linux 路径如 `/home/<user>/project`）时，服务用 `wsl.exe -d <发行版> -u <用户> --cd <Linux目录> -- node /tmp/claude-remote-wsl-launch.mjs <WSL 里的 claude> ...` 启动子进程：启动器读取 WSL 自己的 `~/.claude/settings.json` 的 `env` 块（API 网关 / 令牌 / 模型映射）合并进环境，所以和 WSL 里桌面端用的是同一套 API 配置；优先使用桌面端自带的 `~/.claude/remote/ccd-cli/` 最新版二进制。
+- **续接 / 副本 / 新建**：选 WSL 的历史会话（或在「新建会话」里填 Linux 路径如 `/home/<user>/project`）时，服务用 `wsl.exe -d <发行版> -u <用户> --cd <Linux目录> -- node /tmp/claude-remote-wsl-launch.mjs <WSL 里的 claude> ...` 启动子进程：启动器先读 WSL 自己的 `~/.claude/settings.json` 的 `env` 块（API 网关 / 令牌 / 模型映射），再探测 Windows 桌面端 settings.json 的网关是否可达——可达（镜像网络下 WSL 能直连 Windows 的本地网关）就与桌面端一致地用它覆盖：合并进进程环境，并把这份 env 写成 600 权限的 `/tmp/claude-remote-wsl-settings.json` 通过 `--settings` 传给 claude（CLI 启动时会用自己读到的用户设置覆盖进程环境，所以只设进程环境不够）；不可达则保留 WSL 自己的 env。优先使用桌面端自带的 `~/.claude/remote/ccd-cli/` 最新版二进制。
 - **审批 hook**：安装脚本会把 PermissionRequest hook 同时写进 Windows 和 WSL 各用户（`--no-wsl` 可跳过）的 `~/.claude/settings.json`——只增删自己的那一条，其它字段（`env`、`sandbox`、`permissions`、别人的 hook）原样保留；每个文件先备份，WSL 里的备份会收紧为 600 权限。WSL 里正在运行的会话需要重启一次才会加载新 hook（新开的会话直接生效）。
 - **前提**：WSL 发行版处于运行状态（有进程在跑）；`wsl.exe` 可用；WSL 里有 `node`（Debian 自带或 `apt install nodejs`）。`/health` 里的 `wslHookInstalled` / `wslRoots` 可确认 hook 与根目录发现情况。
 
