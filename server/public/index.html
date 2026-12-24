@@ -84,8 +84,9 @@ function endStream() { cur = null; }
 function render(ev) {
   switch (ev.type) {
     case 'hello':
-      meta.textContent = `${ev.cwd} · ${ev.model || '?'} · ${ev.permission_mode || ''}`;
+      meta.textContent = (ev.name ? ev.name + ' · ' : '') + `${ev.cwd} · ${ev.model || '?'}`;
       if (ev.pending) for (const p of ev.pending) render({ ...p, type: 'permission_request' });
+      if (ev.readonly) { $('#in').disabled = true; $('#in').placeholder = '只读镜像：请在桌面端 App 输入'; $('#send').disabled = true; $('#mode').style.display = 'none'; $('#new').style.display = 'none'; $('#int').style.display = 'none'; }
       break;
     case 'history':
       endStream();

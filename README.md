@@ -15,6 +15,17 @@
 | `server/public/index.html` | 浏览器测试页（同一个服务同时提供，可先用它确认链路） |
 | `android/` | 安卓源码（Kotlin + 原生 View + OkHttp，无 AndroidX 依赖） |
 
+## 两种模式
+
+| 模式 | 启动参数 | 说明 |
+| --- | --- | --- |
+| **桌面端镜像（默认）** | `node server.js --mode desktop` | 只读同步 Claude 桌面端正在运行的会话：读取 `~/.claude/sessions/<pid>.json` 会话注册表和 `~/.claude/projects/<路径>/<sessionId>.jsonl` 转录文件，实时推送到手机。输入仍在桌面端 App 里做。 |
+| CLI 桥接（旧 demo） | `node server.js --mode cli --cwd D:\proj` | 服务自己起一个 `claude` CLI 子进程，手机可发消息、审批权限。 |
+
+桌面端镜像可选参数：`--session <id或名字片段>` 指定会话（默认取最近活跃的桌面端会话），`--cwd <项目目录>` 按工作目录筛选。桌面端会话结束后，服务每 3 秒轮询注册表，出现新的桌面端会话会自动切换过去。
+
+> 镜像模式为什么是只读：桌面端 App 持有 `claude.exe` 子进程的 stdin/stdout（stream-json 双向管道），外部进程无法插入。Claude Code 内部有会话间消息管道（`cc-msg-*` 命名管道，`SendMessage` 工具），但令牌由桌面 App 独占，不适合作为稳定的第三方接口。
+
 ## 第一步：在 PC 上启动桥接服务
 
 需要 Node.js 18+。先装依赖（只需一次）：

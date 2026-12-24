@@ -20,10 +20,13 @@ function arg(name, def) {
   return i >= 0 && argv[i + 1] ? argv[i + 1] : def;
 }
 const PORT = Number(arg('port', process.env.PORT || 8787));
-const CWD = path.resolve(arg('cwd', process.cwd()));
+let CWD = path.resolve(arg('cwd', process.cwd()));
 const TOKEN = arg('token', String(Math.floor(100000 + Math.random() * 900000)));
 const MODEL = arg('model', '');
 const PERMISSION_MODE = arg('permission-mode', 'default');
+// desktop = 镜像 Claude 桌面端正在运行的会话（只读同步）；cli = 桥接服务自己起一个 claude CLI 子进程（旧行为）
+const MODE = arg('mode', 'desktop');
+const SESSION_ARG = arg('session', '');
 
 // ---------- 子进程环境：以 ~/.claude/settings.json 的 env 块为准（API 环境的关键） ----------
 function buildChildEnv() {
@@ -43,7 +46,7 @@ const pendingControl = new Map();   // request_id -> subtype（我们自己发�
 let child = null;
 let childReady = false;
 let busy = false;
-let sessionInfo = { cwd: CWD, model: null, session_id: null, permission_mode: PERMISSION_MODE };
+let sessionInfo = { cwd: CWD, model: null, session_id: null, permission_mode: PERMISSION_MODE, name: '' };
 let stdoutBuf = '';
 let seq = 0;
 
@@ -307,6 +310,233 @@ function handleClientMessage(ws, msg) {
   }
 }
 
+// ---------- 桌面端会话镜像 (--mode desktop) ----------
+// Claude 桌面端 (Claude-3p) 把每个会话跑成 `claude.exe --input-format stream-json` 子进程，并把转录实时追加到
+// ~/.claude/projects/<项目目录>/<sessionId>.jsonl；会话注册表在 ~/.claude/sessions/<pid>.json。
+// 这里不接管桌面端进程（stdin/stdout 由桌面 App 持有），而是只读地跟随转录文件，把新行转换成手机端事件。
+const CWD_ARG = arg('cwd', '');
+CWD = path.resolve(CWD_ARG || process.cwd());
+
+function sanitizeProjectDir(cwd) {
+  return String(cwd).replace(/[^A-Za-z0-9]/g, '-');
+}
+
+function listDesktopSessions() {
+  const dir = path.join(os.homedir(), '.claude', 'sessions');
+  let files = [];
+  try { files = fs.readdirSync(dir).filter((f) => /^\d+\.json$/.test(f)); } catch { return []; }
+  const out = [];
+  for (const f of files) {
+    try {
+      const j = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+      if (!j || typeof j.pid !== 'number') continue;
+      let alive = false;
+      try { process.kill(j.pid, 0); alive = true; } catch { /* dead or no permission */ }
+      if (!alive || j.entrypoint !== 'claude-desktop-3p') continue;
+      out.push(j);
+    } catch { /* 半写入的文件，下次再读 */ }
+  }
+  return out;
+}
+
+function pickDesktopSession() {
+  let list = listDesktopSessions();
+  if (!list.length) return null;
+  if (SESSION_ARG) {
+    const m = list.filter((s) => s.sessionId === SESSION_ARG || s.sessionId.startsWith(SESSION_ARG) || (s.name || '').includes(SESSION_ARG));
+    if (m.length) list = m;
+  } else if (CWD_ARG) {
+    const m = list.filter((s) => String(s.cwd || '').toLowerCase() === CWD.toLowerCase());
+    if (m.length) list = m;
+  }
+  list.sort((a, b) => (b.updatedAt || b.startedAt || 0) - (a.updatedAt || a.startedAt || 0));
+  return list[0];
+}
+
+function findTranscript(sessionId, cwd) {
+  const base = path.join(os.homedir(), '.claude', 'projects');
+  const direct = path.join(base, sanitizeProjectDir(cwd), sessionId + '.jsonl');
+  if (fs.existsSync(direct)) return direct;
+  try {
+    for (const d of fs.readdirSync(base)) {
+      const p = path.join(base, d, sessionId + '.jsonl');
+      if (fs.existsSync(p)) return p;
+    }
+  } catch { /* project dir 不存在 */ }
+  return null;
+}
+
+function stripSystemReminders(s) {
+  return String(s).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+}
+
+/** 把桌面端转录的一行转换成手机端事件（可能 0 个或多个）。 */
+function convertDesktopLine(j) {
+  const out = [];
+  if (!j || typeof j !== 'object' || j.isSidechain) return out;
+  switch (j.type) {
+    case 'user': {
+      if (j.isMeta) break;
+      const c = j.message && j.message.content;
+      const origin = (j.origin && j.origin.kind) || '';
+      if (typeof c === 'string') {
+        if (origin === 'human') { const t = stripSystemReminders(c); if (t) out.push({ type: 'user', text: t }); }
+        break;
+      }
+      if (Array.isArray(c)) {
+        let humanText = '';
+        for (const b of c) {
+          if (!b || typeof b !== 'object') continue;
+          if (b.type === 'tool_result') {
+            const text = flattenToolResult(b.content);
+            out.push({ type: 'tool_result', tool_use_id: b.tool_use_id, is_error: !!b.is_error, preview: text.slice(0, 500), truncated: text.length > 500 });
+          } else if (b.type === 'text' && origin === 'human') {
+            humanText += stripSystemReminders(b.text || '');
+          }
+        }
+        if (humanText.trim()) out.push({ type: 'user', text: humanText.trim() });
+      }
+      break;
+    }
+    case 'assistant': {
+      const m = j.message || {};
+      const c = m.content;
+      if (Array.isArray(c)) {
+        for (const b of c) {
+          if (!b || typeof b !== 'object') continue;
+          if (b.type === 'thinking' && b.thinking) out.push({ type: 'delta', kind: 'thinking', text: String(b.thinking) });
+          else if (b.type === 'text' && b.text) out.push({ type: 'delta', kind: 'text', text: String(b.text) });
+          else if (b.type === 'tool_use') out.push({ type: 'tool_use', id: b.id, name: b.name, summary: summarizeInput(b.name, b.input) });
+        }
+      }
+      if (m.stop_reason === 'end_turn') out.push({ type: 'turn_end', is_error: false, cost_usd: null, duration_ms: null });
+      if (m.model && m.model !== '<synthetic>' && m.model !== sessionInfo.model) {
+        sessionInfo.model = m.model;
+        out.push({ type: 'session', cwd: sessionInfo.cwd, model: m.model, name: sessionInfo.name, permission_mode: sessionInfo.permission_mode });
+      }
+      break;
+    }
+    case 'custom-title': {
+      if (j.customTitle && j.customTitle !== sessionInfo.name) {
+        sessionInfo.name = j.customTitle;
+        out.push({ type: 'session', cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name, permission_mode: sessionInfo.permission_mode });
+      }
+      break;
+    }
+    default:
+      break; // queue-operation / api-request-* / file-history-* / last-prompt 等不是对话内容
+  }
+  return out;
+}
+
+let mirror = null; // { sessionId, pid, file, offset, pending, lastStatus, lastUpdatedAt, timer, retryTimer }
+let mirrorRetryTimer = null;
+
+function applyDesktopStatus(s) {
+  const state = s.status === 'busy' ? 'busy' : 'ready';
+  if (state !== mirror.lastStatus) {
+    mirror.lastStatus = state;
+    busy = state === 'busy';
+    broadcast({ type: 'status', state });
+  }
+  if (s.name && s.name !== sessionInfo.name) {
+    sessionInfo.name = s.name;
+    broadcast({ type: 'session', cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name, permission_mode: sessionInfo.permission_mode });
+  }
+}
+
+function readNewTranscript() {
+  if (!mirror) return;
+  let st; try { st = fs.statSync(mirror.file); } catch { return; }
+  if (st.size < mirror.offset) { mirror.offset = 0; mirror.pending = ''; } // 文件被替换/清空
+  if (st.size === mirror.offset) return;
+  const len = st.size - mirror.offset;
+  const buf = Buffer.alloc(len);
+  const fd = fs.openSync(mirror.file, 'r');
+  try { fs.readSync(fd, buf, 0, len, mirror.offset); } finally { fs.closeSync(fd); }
+  mirror.offset = st.size;
+  mirror.pending += buf.toString('utf8');
+  let i;
+  while ((i = mirror.pending.indexOf('\n')) >= 0) {
+    const line = mirror.pending.slice(0, i).trim();
+    mirror.pending = mirror.pending.slice(i + 1);
+    if (!line) continue;
+    let j; try { j = JSON.parse(line); } catch { continue; }
+    for (const ev of convertDesktopLine(j)) broadcast(ev);
+  }
+}
+
+function pollRegistry() {
+  if (!mirror) return;
+  const f = path.join(os.homedir(), '.claude', 'sessions', mirror.pid + '.json');
+  let s; try { s = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return; }
+  if (s.sessionId !== mirror.sessionId) { stopMirror('桌面端会话已切换/结束'); return; }
+  let alive = true; try { process.kill(mirror.pid, 0); } catch { alive = false; }
+  if (!alive) { stopMirror('桌面端会话进程已退出'); return; }
+  applyDesktopStatus(s);
+}
+
+function stopMirror(reason) {
+  if (!mirror) return;
+  clearInterval(mirror.timer); clearInterval(mirror.regTimer);
+  mirror = null;
+  busy = false;
+  broadcast({ type: 'status', state: 'exited' });
+  if (reason) broadcast({ type: 'notice', text: reason });
+  scheduleMirrorRetry();
+}
+
+function scheduleMirrorRetry() {
+  if (mirrorRetryTimer) return;
+  mirrorRetryTimer = setInterval(() => {
+    const s = pickDesktopSession();
+    if (!s) return;
+    clearInterval(mirrorRetryTimer); mirrorRetryTimer = null;
+    startDesktopMirror(s);
+  }, 3000);
+}
+
+function startDesktopMirror(preselected) {
+  const s = preselected || pickDesktopSession();
+  if (!s) {
+    log('未找到运行中的 Claude 桌面端会话；等待桌面端会话出现…');
+    scheduleMirrorRetry();
+    return;
+  }
+  const file = findTranscript(s.sessionId, s.cwd);
+  if (!file) {
+    log('找到桌面端会话但没有转录文件:', s.sessionId, s.cwd);
+    scheduleMirrorRetry();
+    return;
+  }
+  const pid = s.pid;
+  if (s.cwd) CWD = path.resolve(s.cwd);
+  sessionInfo = { cwd: s.cwd, model: null, session_id: s.sessionId, permission_mode: '', name: s.name || '' };
+  mirror = { sessionId: s.sessionId, pid, file, offset: 0, pending: '', lastStatus: '', timer: null, regTimer: null };
+  log('镜像桌面端会话:', s.name || s.sessionId, '| pid', pid, '| 转录', file);
+  readNewTranscript();               // 历史回放进 transcript（供新连接客户端回放）
+  log('历史回放事件数:', transcript.length);
+  mirror.timer = setInterval(readNewTranscript, 250);
+  mirror.regTimer = setInterval(pollRegistry, 500);
+  applyDesktopStatus(s);
+}
+
+function handleDesktopClientMessage(ws, msg) {
+  switch (msg.type) {
+    case 'user_message':
+    case 'interrupt':
+    case 'set_permission_mode':
+    case 'new_session': {
+      // 桌面端镜像只读：输入/中断由桌面 App 的 stdin 通道独占，本服务不接管
+      try { ws.send(JSON.stringify({ type: 'notice', text: '桌面端镜像模式只读：请在桌面端 App 里输入/操作，手机会实时同步显示；发送与审批暂不支持。' })); } catch {}
+      break;
+    }
+    case 'ping':
+      try { ws.send(JSON.stringify({ type: 'pong' })); } catch {}
+      break;
+  }
+}
+
 // ---------- HTTP + WebSocket ----------
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const server = http.createServer((req, res) => {
@@ -343,7 +573,7 @@ wss.on('connection', (ws, req) => {
       if (msg.type === 'auth' && String(msg.token) === TOKEN) {
         authed = true; clearTimeout(authTimer); clients.add(ws);
         log('客户端已认证, 当前在线', clients.size);
-        ws.send(JSON.stringify({ type: 'hello', cwd: sessionInfo.cwd, model: sessionInfo.model, busy, permission_mode: sessionInfo.permission_mode, pending: [...pendingPermissions.entries()].map(([request_id, p]) => ({ type: 'permission_request', request_id, tool_name: p.tool_name, description: p.description, summary: summarizeInput(p.tool_name, p.input) })) }));
+        ws.send(JSON.stringify({ type: 'hello', cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name, busy, permission_mode: sessionInfo.permission_mode, readonly: MODE === 'desktop', pending: [...pendingPermissions.entries()].map(([request_id, p]) => ({ type: 'permission_request', request_id, tool_name: p.tool_name, description: p.description, summary: summarizeInput(p.tool_name, p.input) })) }));
         ws.send(JSON.stringify({ type: 'history', items: transcript }));
       } else {
         ws.send(JSON.stringify({ type: 'auth_failed' }));
@@ -351,7 +581,7 @@ wss.on('connection', (ws, req) => {
       }
       return;
     }
-    try { handleClientMessage(ws, msg); } catch (e) { log('处理客户端消息出错:', e.message); }
+    try { (MODE === 'desktop' ? handleDesktopClientMessage : handleClientMessage)(ws, msg); } catch (e) { log('处理客户端消息出错:', e.message); }
   });
   ws.on('close', () => { clearTimeout(authTimer); clients.delete(ws); });
   ws.on('error', () => { clearTimeout(authTimer); clients.delete(ws); });
@@ -370,16 +600,16 @@ function lanAddresses() {
 server.listen(PORT, '0.0.0.0', () => {
   const ips = lanAddresses();
   console.log('==============================================');
-  console.log(' Claude 远程桥接服务已启动 (demo)');
-  console.log(' 工作目录 :', CWD);
+  console.log(MODE === 'desktop' ? ' Claude 远程桥接服务已启动（桌面端镜像 · 只读）' : ' Claude 远程桥接服务已启动 (demo)');
   console.log(' 访问令牌 :', TOKEN, '  (手机端/浏览器里填这个)');
   console.log(' 本机地址 : ws://127.0.0.1:' + PORT + '/ws');
   for (const ip of ips) console.log(' 局域网   : ws://' + ip + ':' + PORT + '/ws');
   console.log(' 浏览器测试: http://127.0.0.1:' + PORT + '/');
   console.log('==============================================');
-  spawnChild();
+  if (MODE === 'desktop') startDesktopMirror();
+  else spawnChild();
 });
 
-function shutdown() { killChild(); try { wss.close(); server.close(); } catch {} process.exit(0); }
+function shutdown() { killChild(); if (mirror) { clearInterval(mirror.timer); clearInterval(mirror.regTimer); mirror = null; } if (mirrorRetryTimer) clearInterval(mirrorRetryTimer); try { wss.close(); server.close(); } catch {} process.exit(0); }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);

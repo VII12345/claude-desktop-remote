@@ -60,6 +60,10 @@ class MainActivity : Activity() {
     private lateinit var dot: TextView
     private lateinit var meta: TextView
     private lateinit var modeBtn: Button
+    private lateinit var intBtn: Button
+    private lateinit var newBtn: Button
+    private lateinit var titleText: TextView
+    private var readonlyMode = false
     private lateinit var msgScroll: ScrollView
     private lateinit var msgBox: LinearLayout
     private lateinit var input: EditText
@@ -162,7 +166,8 @@ class MainActivity : Activity() {
         dot = text("●", 14f, color(R.color.muted))
         header.addView(dot)
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        titleCol.addView(text("Claude 远程", 15f, color(R.color.text), bold = true), lp(start = 8))
+        titleText = text("Claude 远程", 15f, color(R.color.text), bold = true).apply { maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END }
+        titleCol.addView(titleText, lp(start = 8))
         meta = text("未连接", 11f, color(R.color.muted)).apply { maxLines = 1; isSingleLine = true; ellipsize = android.text.TextUtils.TruncateAt.START; setTextIsSelectable(false) }
         titleCol.addView(meta, lp(start = 8))
         header.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f))
@@ -174,11 +179,13 @@ class MainActivity : Activity() {
             updateModeButton(modes[modeIndex])
         }
         header.addView(modeBtn)
-        header.addView(smallBtn("中断") { send(JSONObject().put("type", "interrupt")) }, lp(start = 6))
-        header.addView(smallBtn("新会话") {
+        intBtn = smallBtn("中断") { send(JSONObject().put("type", "interrupt")) }
+        header.addView(intBtn, lp(start = 6))
+        newBtn = smallBtn("新会话") {
             clearMessages()
             send(JSONObject().put("type", "new_session"))
-        }, lp(start = 6))
+        }
+        header.addView(newBtn, lp(start = 6))
         col.addView(header, LinearLayout.LayoutParams(-1, -2))
 
         // 消息区
@@ -342,6 +349,8 @@ class MainActivity : Activity() {
                 meta.text = shortCwd(ev.optString("cwd", "")) + (if (ev.optString("model").isNotEmpty() && !ev.isNull("model")) " · " + ev.optString("model") else "")
                 val pending = ev.optJSONArray("pending")
                 if (pending != null) for (i in 0 until pending.length()) renderPermission(pending.getJSONObject(i))
+                applyReadonly(ev.optBoolean("readonly", false))
+                applySessionName(ev.optString("name", ""))
             }
             "auth_failed" -> {
                 wantConnected = false
@@ -359,6 +368,7 @@ class MainActivity : Activity() {
                 }
             }
             "session" -> {
+                applySessionName(ev.optString("name", ""))
                 val m = ev.optString("model", "")
                 meta.text = shortCwd(ev.optString("cwd", "")) + if (m.isNotEmpty()) " · $m" else ""
                 val pm = ev.optString("permission_mode", "default")
@@ -543,12 +553,33 @@ class MainActivity : Activity() {
             val r = ev.optString("result")
             if (r.isNotEmpty()) addSystem("错误: " + r.take(300))
         }
-        if (parts.isNotEmpty()) addSystem("—— 本轮结束 · " + parts.joinToString(" · ") + " ——")
+        addSystem(if (parts.isNotEmpty()) "—— 本轮结束 · " + parts.joinToString(" · ") + " ——" else "—— 本轮结束 ——")
     }
 
     private fun shortCwd(cwd: String): String {
         val parts = cwd.split("\\", "/").filter { it.isNotEmpty() }
         return if (parts.size >= 2) "…/" + parts[parts.size - 2] + "/" + parts.last() else cwd
+    }
+
+    private fun applyReadonly(ro: Boolean) {
+        readonlyMode = ro
+        input.isEnabled = !ro
+        sendBtn.isEnabled = !ro
+        sendBtn.alpha = if (ro) 0.4f else 1f
+        input.hint = if (ro) "只读镜像：请在桌面端 App 输入" else "输入消息…"
+        if (ro) {
+            modeBtn.visibility = View.GONE
+            intBtn.visibility = View.GONE
+            newBtn.visibility = View.GONE
+        } else {
+            modeBtn.visibility = View.VISIBLE
+            intBtn.visibility = View.VISIBLE
+            newBtn.visibility = View.VISIBLE
+        }
+    }
+
+    private fun applySessionName(name: String) {
+        titleText.text = if (name.isNotEmpty()) name else "Claude 远程"
     }
 
     private fun clearMessages() {
