@@ -1,13 +1,13 @@
 package com.example.clauderemote
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -18,11 +18,11 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.TextView
 import okhttp3.OkHttpClient
@@ -94,6 +94,10 @@ class MainActivity : Activity() {
     // 设置页（内容在 openSettings 时重建）
     private lateinit var settingsHost: FrameLayout
 
+    // 内容根容器与全局弹层（模式菜单 / 新建会话对话框都按当前主题自绘）
+    private lateinit var rootHost: FrameLayout
+    private var overlay: View? = null
+
     // 对话页
     private lateinit var chatView: LinearLayout
     private lateinit var dot: View
@@ -119,7 +123,7 @@ class MainActivity : Activity() {
     private val toolResults = HashMap<String, TextView>()
     private val toolRows = HashMap<String, LinearLayout>()
     private val permCards = HashMap<String, LinearLayout>()
-    private val permActions = HashMap<String, View>()
+    private val permActions = HashMap<String, FlowLayout>()
     private val modes = listOf("default", "auto", "acceptEdits", "plan")
     private val modeLabels = listOf("默认审批", "自动判断", "接受编辑", "计划模式")
     private val modeMenuLabels = listOf("默认审批（每次询问）", "自动判断", "接受编辑", "计划模式")
@@ -227,6 +231,7 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (overlay != null) { hideOverlay(); return }
         if (screen == "chat") { goToList(); return }
         if (screen == "settings") { closeSettings(); return }
         @Suppress("DEPRECATION")
@@ -302,9 +307,31 @@ class MainActivity : Activity() {
 
     private fun closeable(tv: TextView): TextView = tv.apply { setTextIsSelectable(false); isClickable = false; isFocusable = false }
 
+    /** 去掉平台自带的滚动条与边缘辉光：它们按固定的深色 Material 主题画，和运行时浅色主题对不上。 */
+    private fun tidyScroll(sv: ScrollView): ScrollView = sv.apply {
+        isVerticalScrollBarEnabled = false
+        overScrollMode = View.OVER_SCROLL_NEVER
+    }
+
+    /** 输入框的选区高亮 / 光标跟随当前主题强调色（自绘光标需要 API 29+）。 */
+    private fun tintInput(e: EditText) {
+        e.highlightColor = (color(R.color.accent) and 0x00FFFFFF) or 0x55000000
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            e.setTextCursorDrawable(rounded(color(R.color.accent), 1).apply { setSize(dp(2), dp(20)) })
+        }
+    }
+
+    /** 关掉当前弹层（模式菜单 / 新建会话对话框）。 */
+    private fun hideOverlay() {
+        overlay?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        overlay = null
+    }
+
     // ---------------------------------------------------------------- UI 构建
     private fun buildUi(): View {
         val root = FrameLayout(this)
+        rootHost = root
+        overlay = null
         root.setBackgroundColor(color(R.color.bg))
         loginView = buildLogin()
         listView = buildList()
@@ -321,6 +348,7 @@ class MainActivity : Activity() {
     }
 
     private fun showScreen(s: String) {
+        hideOverlay()
         screen = s
         loginView.visibility = if (s == "login") View.VISIBLE else View.GONE
         listView.visibility = if (s == "list") View.VISIBLE else View.GONE
@@ -341,6 +369,7 @@ class MainActivity : Activity() {
             setOnFocusChangeListener { _, has ->
                 background = rounded(color(R.color.surface2), 12, dp(1), if (has) color(R.color.border_focus) else Color.TRANSPARENT)
             }
+            tintInput(this)
         }
 
     private fun buildLogin(): LinearLayout {
@@ -398,7 +427,7 @@ class MainActivity : Activity() {
         headerWrap.addView(header, fplp(listW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 8, start = 8, end = 8))
         col.addView(headerWrap, LinearLayout.LayoutParams(-1, dp(60)))
 
-        val scroll = ScrollView(this).apply { isFillViewport = true }
+        val scroll = tidyScroll(ScrollView(this).apply { isFillViewport = true })
         val frame = FrameLayout(this)
         sessionsBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -449,7 +478,7 @@ class MainActivity : Activity() {
         col.addView(headerWrap, LinearLayout.LayoutParams(-1, dp(58)))
 
         // 消息区
-        msgScroll = ScrollView(this).apply { isFillViewport = true }
+        msgScroll = tidyScroll(ScrollView(this).apply { isFillViewport = true })
         val frame = FrameLayout(this)
         msgBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -504,6 +533,7 @@ class MainActivity : Activity() {
             setOnFocusChangeListener { _, has ->
                 cbox.background = rounded(color(R.color.panel), 24, dp(1), if (has) color(R.color.border_focus) else color(R.color.border))
             }
+            tintInput(this)
         }
         cbox.addView(input, LinearLayout.LayoutParams(-1, -2))
 
@@ -554,20 +584,52 @@ class MainActivity : Activity() {
         return col
     }
 
+    /** 审批模式弹层：按当前主题自绘的浮层卡片（不用系统 PopupMenu——它按固定深色 Material 主题画，浅色下会弹成黑底）。 */
     private fun showModeMenu() {
-        val pm = PopupMenu(this, modeBtn)
+        hideOverlay()
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            isClickable = true
+            setOnClickListener { hideOverlay() }
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = rounded(color(R.color.panel), 14, dp(1), color(R.color.border_accent))
+            isClickable = true
+            setOnClickListener { }
+        }
         modes.forEachIndexed { i, m ->
-            pm.menu.add(0, i, i, (if (m == serverMode) "✓ " else "   ") + modeMenuLabels[i])
-        }
-        pm.setOnMenuItemClickListener { item ->
-            val i = item.itemId
-            if (i in modes.indices) {
-                send(JSONObject().put("type", "set_permission_mode").put("mode", modes[i]))
-                updateModeLabel(modes[i])
+            val selected = m == serverMode
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), 0, dp(10), 0)
+                background = rippleBg(if (selected) color(R.color.surface2) else Color.TRANSPARENT, 10)
+                isClickable = true; isFocusable = true
+                setOnClickListener {
+                    hideOverlay()
+                    send(JSONObject().put("type", "set_permission_mode").put("mode", m))
+                    updateModeLabel(m)
+                }
             }
-            true
+            row.addView(closeable(text(modeMenuLabels[i], 14f, if (selected) color(R.color.text) else color(R.color.muted), medium = selected)), LinearLayout.LayoutParams(0, -2, 1f))
+            if (selected) row.addView(icon(R.drawable.ic_check, 16, color(R.color.accent_bright)), lp(start = 10, width = 16, height = 16))
+            card.addView(row, LinearLayout.LayoutParams(-1, dp(42)))
         }
-        pm.show()
+        val menuW = dp(220)
+        card.measure(
+            View.MeasureSpec.makeMeasureSpec(menuW, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+        )
+        val locBtn = IntArray(2); modeBtn.getLocationInWindow(locBtn)
+        val locRoot = IntArray(2); rootHost.getLocationInWindow(locRoot)
+        val margin = dp(8)
+        val left = (locBtn[0] - locRoot[0]).coerceIn(margin, maxOf(margin, screenW - menuW - margin))
+        val top = maxOf(margin, locBtn[1] - locRoot[1] - card.measuredHeight - dp(6))
+        scrim.addView(card, FrameLayout.LayoutParams(menuW, -2, Gravity.TOP or Gravity.START).apply { leftMargin = left; topMargin = top })
+        rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        overlay = scrim
     }
 
     // ---------------------------------------------------------------- 连接
@@ -932,7 +994,7 @@ class MainActivity : Activity() {
         val kind = ev.optString("kind", "tool")
         val card = newPermCard()
         permCards[id] = card
-        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val actions = FlowLayout(this)
         permActions[id] = actions
 
         when (kind) {
@@ -949,7 +1011,7 @@ class MainActivity : Activity() {
                     setPadding(dp(10), dp(8), dp(10), dp(8))
                     setLineSpacing(dpf(3f), 1f)
                 }
-                val sc = ScrollView(this).apply { addView(planView, ViewGroup.LayoutParams(-1, -2)) }
+                val sc = tidyScroll(ScrollView(this).apply { addView(planView, ViewGroup.LayoutParams(-1, -2)) })
                 val box = FrameLayout(this).apply {
                     background = rounded(color(R.color.bg), 6, dp(1), color(R.color.border))
                     addView(sc, FrameLayout.LayoutParams(-1, -2))
@@ -1000,7 +1062,7 @@ class MainActivity : Activity() {
     }
 
     /** Paseo 风格问答卡：多问题用标签页切换，选项是单选/复选行，"其他"是文本输入框。 */
-    private inner class QuestionForm(private val requestId: String, private val questions: JSONArray, private val actions: LinearLayout, private val canRelease: Boolean = false) {
+    private inner class QuestionForm(private val requestId: String, private val questions: JSONArray, private val actions: FlowLayout, private val canRelease: Boolean = false) {
         private val qList = ArrayList<JSONObject>()
         private val sel = ArrayList<HashSet<String>>()
         private val other = ArrayList<String>()
@@ -1120,7 +1182,11 @@ class MainActivity : Activity() {
                 setTextColor(color(R.color.text))
                 textSize = 14f
                 setPadding(dp(12), dp(9), dp(12), dp(9))
-                background = rounded(color(R.color.surface2), 6, dp(1), Color.TRANSPARENT)
+                background = rounded(color(R.color.surface2), 10, dp(1), Color.TRANSPARENT)
+                setOnFocusChangeListener { _, has ->
+                    background = rounded(color(R.color.surface2), 10, dp(1), if (has) color(R.color.border_focus) else Color.TRANSPARENT)
+                }
+                tintInput(this)
                 setText(other[active])
                 setSelection(text.length)
                 addTextChangedListener(object : android.text.TextWatcher {
@@ -1324,26 +1390,71 @@ class MainActivity : Activity() {
         return row
     }
 
+    /** 新建会话对话框：按当前主题自绘的居中卡片（不用系统 AlertDialog，避免浅色主题下弹成黑底）。 */
     private fun showNewSessionDialog() {
+        hideOverlay()
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(if (palette.light) 0x66000000 else 0x99000000.toInt())
+            isClickable = true
+            setOnClickListener { hideOverlay() }
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(14))
+            background = rounded(color(R.color.panel), 16, dp(1), color(R.color.border_accent))
+            isClickable = true
+            setOnClickListener { }
+        }
+        card.addView(text("新建会话", 17f, color(R.color.text), medium = true), lp(width = -1))
+        card.addView(closeable(text("在指定工作目录启动一个由手机控制的新会话", 12f, color(R.color.muted))), lp(top = 4, width = -1))
         val edit = EditText(this).apply {
             hint = "工作目录，例如 E:\\project"
             setHintTextColor(color(R.color.extra_muted))
             setTextColor(color(R.color.text))
-            background = rounded(color(R.color.surface2), 12, dp(1), color(R.color.border))
+            textSize = 15f
+            isSingleLine = true
             setText(defaultCwd)
             setSelection(text.length)
-            isSingleLine = true
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-        val wrap = FrameLayout(this).apply { setPadding(dp(18), dp(8), dp(18), 0); addView(edit, FrameLayout.LayoutParams(-1, -2)) }
-        AlertDialog.Builder(this)
-            .setTitle("新建会话")
-            .setView(wrap)
-            .setPositiveButton("开始") { _, _ ->
-                send(JSONObject().put("type", "new_session").put("cwd", edit.text.toString().trim()))
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            background = rounded(color(R.color.surface2), 12, dp(1), Color.TRANSPARENT)
+            setOnFocusChangeListener { _, has ->
+                background = rounded(color(R.color.surface2), 12, dp(1), if (has) color(R.color.border_focus) else Color.TRANSPARENT)
             }
-            .setNegativeButton("取消", null)
-            .show()
+            tintInput(this)
+        }
+        card.addView(edit, lp(top = 14, width = -1))
+
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END or Gravity.CENTER_VERTICAL }
+        val cancel = text("取消", 14f, color(R.color.text), medium = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(16), 0, dp(16), 0)
+            background = rippleBg(color(R.color.surface2), 12)
+            isClickable = true; isFocusable = true
+            setOnClickListener { hideOverlay() }
+        }
+        val ok = text("开始", 14f, onAccent(), medium = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(18), 0, dp(18), 0)
+            background = rippleBg(color(R.color.accent), 12)
+            isClickable = true; isFocusable = true
+            setOnClickListener {
+                val cwd = edit.text.toString().trim()
+                hideOverlay()
+                send(JSONObject().put("type", "new_session").put("cwd", cwd))
+            }
+        }
+        actions.addView(cancel, lp(height = 38, width = -2))
+        actions.addView(ok, lp(start = 8, height = 38, width = -2))
+        card.addView(actions, lp(top = 16, width = -1))
+
+        val cardW = minOf(screenW - dp(48), dp(420))
+        scrim.addView(card, FrameLayout.LayoutParams(cardW, -2, Gravity.CENTER))
+        rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        overlay = scrim
+        edit.requestFocus()
+        edit.post {
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)?.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT)
+        }
     }
 
     // ---------------------------------------------------------------- 设置页
@@ -1467,7 +1578,7 @@ class MainActivity : Activity() {
         headerWrap.addView(header, fplp(listW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 6, start = 4))
         col.addView(headerWrap, LinearLayout.LayoutParams(-1, dp(58)))
 
-        val scroll = ScrollView(this).apply { isFillViewport = true }
+        val scroll = tidyScroll(ScrollView(this).apply { isFillViewport = true })
         val frame = FrameLayout(this)
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1534,7 +1645,7 @@ class MainActivity : Activity() {
             val urlNow = if (authed) currentUrl else getSharedPreferences("conn", MODE_PRIVATE).getString("url", "") ?: ""
             val hostLine = if (urlNow.isNotEmpty()) urlNow else "未连接"
             cur.addView(closeable(text(hostLine + if (authed && serverPlatform.isNotEmpty()) "  ·  " + platformLabel(serverPlatform) else "", 12f, color(R.color.muted), selectable = true)), lp(top = 3))
-            cur.addView(closeable(text("服务端可以是 Windows 或 Debian/Linux：在任一主机上运行 node server.js --port 8787 --token <令牌>，手机填 ws://<主机IP>:8787/ws", 12f, color(R.color.extra_muted))), lp(top = 6))
+            cur.addView(closeable(text("服务端可以是 Windows 或 Debian/Linux：桌面端装一次插件（node plugin/install.mjs）后随桌面端自动运行；也可手动 node server.js --port 8787 --token <令牌>，手机填 ws://<主机IP>:8787/ws", 12f, color(R.color.extra_muted))), lp(top = 6))
             card.addView(cur, lp(width = -1))
 
             val hosts = Prefs.loadHosts(this)
