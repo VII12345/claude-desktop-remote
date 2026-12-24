@@ -1,0 +1,18 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/scripts/ensure-server.mjs", "SessionStart"],
+            "timeout": 20,
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}

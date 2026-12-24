@@ -300,8 +300,8 @@ function applyAttached(ev) {
   $('#int').style.display = canInterrupt ? '' : 'none';
   const showBar = readonly || live;
   $('#robar').classList.toggle('hidden', !showBar);
-  $('#robartext').textContent = readonly ? '只读镜像 · 桌面端正在使用此会话' : '真同步 · 消息会发到桌面端原会话；审批请在桌面端处理';
-  $('#fork').textContent = readonly ? '在手机续接（副本）' : '续接副本（可审批）';
+  $('#robartext').textContent = readonly ? '只读镜像 · 桌面端正在使用此会话' : '真同步 · 消息 / 审批 / 中断作用于桌面端原会话';
+  $('#fork').textContent = readonly ? '在手机续接（副本）' : '续接副本';
   $('#in').disabled = !writable; $('#send').disabled = !writable;
   $('#in').placeholder = readonly ? '只读镜像：点上方「在手机续接」后在手机输入' : '输入消息…（真同步到桌面端原会话）';
   if (ev.pending) for (const p of ev.pending) render(p);
@@ -400,6 +400,12 @@ function renderPerm(ev) {
     x.onclick = () => { sendObj({ type: 'permission_response', request_id: ev.request_id, allow: false }); finish(ic('x') + '已拒绝'); };
     card.querySelector('.pactions').appendChild(x);
   }
+  // 真同步：把这次审批交还桌面端（释放 hook，桌面端弹原生审批框）
+  if (ev.can_release) {
+    const rl = el('button', 'btn'); rl.textContent = '桌面端处理';
+    rl.onclick = () => { sendObj({ type: 'permission_release', request_id: ev.request_id }); finish('已转交桌面端处理'); };
+    card.querySelector('.pactions').appendChild(rl);
+  }
   perms.set(ev.request_id, card);
   add(card);
 }
@@ -465,7 +471,8 @@ function render(ev, replay) {
     case 'permission_resolved': {
       const d = perms.get(ev.request_id); if (!d) break;
       const host = d.querySelector('.pactions');
-      if (host) { const done = el('div', 'done', ev.expired ? '已过期（进程退出）' : (ev.allow ? '已在其他端允许' : '已在其他端拒绝')); host.replaceWith(done); }
+      const txt = ev.interrupted ? '已中断' : ev.released ? '已转交桌面端处理' : ev.expired ? '已过期（进程退出）' : (ev.allow ? '已在其他端允许' : '已在其他端拒绝');
+      if (host) { const done = el('div', 'done', txt); host.replaceWith(done); }
       break;
     }
     case 'turn_end': {

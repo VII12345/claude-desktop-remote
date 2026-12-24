@@ -1,0 +1,12 @@
+{
+  "name": "remote-bridge",
+  "owner": { "name": "remote-bridge" },
+  "description": "Claude 远程控制：随 Claude 桌面端会话自动启动桥接服务",
+  "plugins": [
+    {
+      "name": "remote-bridge",
+      "source": "./remote-bridge",
+      "description": "随桌面端会话自动启动桥接服务，让手机 App 同步查看并审批/中断桌面端原会话"
+    }
+  ]
+}

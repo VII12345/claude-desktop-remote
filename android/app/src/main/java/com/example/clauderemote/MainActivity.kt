@@ -736,7 +736,7 @@ class MainActivity : Activity() {
             "tool_use" -> { clearStreaming(); addToolUse(ev.optString("id"), ev.optString("name"), ev.optString("summary")) }
             "tool_result" -> { addToolResult(ev.optString("tool_use_id"), ev.optBoolean("is_error"), ev.optString("preview"), ev.optBoolean("truncated")) }
             "permission_request" -> renderPermission(ev)
-            "permission_resolved" -> resolvePermission(ev.optString("request_id"), ev.optBoolean("allow"), ev.optBoolean("expired"))
+            "permission_resolved" -> resolvePermission(ev.optString("request_id"), ev.optBoolean("allow"), ev.optBoolean("expired"), ev.optBoolean("released"), ev.optBoolean("interrupted"))
             "turn_end" -> { clearStreaming(); onTurnEnd(ev) }
             "notice" -> addSystem(ev.optString("text"))
         }
@@ -938,7 +938,7 @@ class MainActivity : Activity() {
         when (kind) {
             "question" -> {
                 val questions = ev.optJSONArray("questions") ?: JSONArray()
-                QuestionForm(id, questions, actions).attach(card)
+                QuestionForm(id, questions, actions, ev.optBoolean("can_release", false)).attach(card)
             }
             "plan" -> {
                 card.addView(text("计划等待批准", 14f, color(R.color.text), medium = true), lp(width = -1))
@@ -961,6 +961,11 @@ class MainActivity : Activity() {
                 actions.addView(permBtn("拒绝", R.drawable.ic_x, false) {
                     send(JSONObject().put("type", "permission_response").put("request_id", id).put("allow", false))
                 }, lp(start = 8, height = 38))
+                if (ev.optBoolean("can_release", false)) {
+                    actions.addView(permBtn("桌面端处理", R.drawable.ic_chevron_right, false) {
+                        send(JSONObject().put("type", "permission_release").put("request_id", id))
+                    }, lp(start = 8, height = 38))
+                }
                 card.addView(actions, lp(top = 10))
             }
             else -> {
@@ -982,6 +987,11 @@ class MainActivity : Activity() {
                 actions.addView(permBtn("拒绝", R.drawable.ic_x, false) {
                     send(JSONObject().put("type", "permission_response").put("request_id", id).put("allow", false))
                 }, lp(start = 8, height = 38))
+                if (ev.optBoolean("can_release", false)) {
+                    actions.addView(permBtn("桌面端处理", R.drawable.ic_chevron_right, false) {
+                        send(JSONObject().put("type", "permission_release").put("request_id", id))
+                    }, lp(start = 8, height = 38))
+                }
                 card.addView(actions, lp(top = 10))
             }
         }
@@ -990,7 +1000,7 @@ class MainActivity : Activity() {
     }
 
     /** Paseo 风格问答卡：多问题用标签页切换，选项是单选/复选行，"其他"是文本输入框。 */
-    private inner class QuestionForm(private val requestId: String, private val questions: JSONArray, private val actions: LinearLayout) {
+    private inner class QuestionForm(private val requestId: String, private val questions: JSONArray, private val actions: LinearLayout, private val canRelease: Boolean = false) {
         private val qList = ArrayList<JSONObject>()
         private val sel = ArrayList<HashSet<String>>()
         private val other = ArrayList<String>()
@@ -1019,6 +1029,11 @@ class MainActivity : Activity() {
                 if (!done) { done = true; send(JSONObject().put("type", "permission_response").put("request_id", requestId).put("allow", false)) }
             }, lp(height = 38))
             actions.addView(submitBtn, lp(start = 8, height = 38))
+            if (canRelease) {
+                actions.addView(permBtn("桌面端处理", R.drawable.ic_chevron_right, false) {
+                    if (!done) { done = true; send(JSONObject().put("type", "permission_release").put("request_id", requestId)) }
+                }, lp(start = 8, height = 38))
+            }
             card.addView(actions, lp(top = 10))
             draw()
         }
@@ -1167,11 +1182,17 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun resolvePermission(id: String, allow: Boolean, expired: Boolean) {
+    private fun resolvePermission(id: String, allow: Boolean, expired: Boolean, released: Boolean = false, interrupted: Boolean = false) {
         val card = permCards[id] ?: return
         val actions = permActions[id] ?: return
         val label = text(
-            when { expired -> "已过期（进程退出）"; allow -> "✓ 已允许"; else -> "✗ 已拒绝" },
+            when {
+                interrupted -> "已中断"
+                released -> "已转交桌面端处理"
+                expired -> "已过期（进程退出）"
+                allow -> "✓ 已允许"
+                else -> "✗ 已拒绝"
+            },
             13f, color(R.color.muted), medium = true
         )
         val idx = card.indexOfChild(actions)
@@ -1557,8 +1578,8 @@ class MainActivity : Activity() {
         // ---- 关于 ----
         body.addView(settingsCard("关于") { card ->
             val ab = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(12), dp(12), dp(12)) }
-            ab.addView(closeable(text("Claude 远程 v0.3.0", 15f, color(R.color.text), medium = true)))
-            ab.addView(closeable(text("手机端 → 桥接服务（server.js）→ Claude Code / Claude 桌面端。运行中的桌面会话走真同步（管道注入原会话）；续接副本由手机完全控制，可审批。", 12f, color(R.color.muted))), lp(top = 4))
+            ab.addView(closeable(text("Claude 远程 v0.4.0", 15f, color(R.color.text), medium = true)))
+            ab.addView(closeable(text("手机端 → 桥接服务（server.js）→ Claude Code / Claude 桌面端。真同步：消息、审批、中断直接作用于桌面端原会话；续接副本由手机完全控制。", 12f, color(R.color.muted))), lp(top = 4))
             card.addView(ab, lp(width = -1))
         }, lp(bottom = 8, width = -1))
 
@@ -1622,8 +1643,8 @@ class MainActivity : Activity() {
             roBarText.text = "只读镜像 · 桌面端正在使用此会话"
             roBarBtn.text = "在手机续接（副本）"
         } else if (live) {
-            roBarText.text = "真同步 · 消息发到桌面端原会话，审批在桌面端处理"
-            roBarBtn.text = "续接副本（可审批）"
+            roBarText.text = "真同步 · 消息 / 审批 / 中断作用于桌面端原会话"
+            roBarBtn.text = "续接副本"
         }
         updateBusyUi(lastStatus)
     }

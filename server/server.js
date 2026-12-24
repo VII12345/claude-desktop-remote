@@ -276,6 +276,11 @@ function convertDesktopLine(j) {
   if (!j || typeof j !== 'object' || j.isSidechain) return out;
   switch (j.type) {
     case 'user': {
+      // 桌面端转录里，用户发起的行会带 permissionMode（如 auto/default/plan），据此跟踪原会话的权限模式
+      if (typeof j.permissionMode === 'string' && j.permissionMode && j.permissionMode !== sessionInfo.permission_mode) {
+        sessionInfo.permission_mode = j.permissionMode;
+        out.push({ type: 'session', session_id: sessionInfo.session_id, cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name, permission_mode: sessionInfo.permission_mode });
+      }
       if (j.isMeta || j.isCompactSummary || j.isVisibleInTranscriptOnly) break; // 压缩摘要/仅转录可见的提示不当作用户消息
       const c = j.message && j.message.content;
       const origin = (j.origin && j.origin.kind) || '';
@@ -289,6 +294,19 @@ function convertDesktopLine(j) {
         for (const b of c) {
           if (!b || typeof b !== 'object') continue;
           if (b.type === 'tool_result') {
+            // 手机端请求切换权限模式：桌面端会话里的 Claude 调用 set_session_permission_mode 工具，结果行告诉我们是否成功
+            if (mirror && mirror.modeSwitches && mirror.modeSwitches.has(b.tool_use_id)) {
+              const mm = mirror.modeSwitches.get(b.tool_use_id);
+              mirror.modeSwitches.delete(b.tool_use_id);
+              if (!b.is_error) {
+                sessionInfo.permission_mode = mm;
+                out.push({ type: 'session', session_id: sessionInfo.session_id, cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name, permission_mode: mm });
+                out.push({ type: 'notice', text: `权限模式已切换为: ${mm}` });
+              } else {
+                const em = flattenToolResult(b.content).replace(/\s+/g, ' ').slice(0, 200);
+                out.push({ type: 'notice', text: `桌面端未切换权限模式${em ? '：' + em : ''}` });
+              }
+            }
             const text = flattenToolResult(b.content);
             out.push({ type: 'tool_result', tool_use_id: b.tool_use_id, is_error: !!b.is_error, preview: text.slice(0, 500), truncated: text.length > 500 });
           } else if (b.type === 'text' && humanOrigin) {
@@ -307,7 +325,13 @@ function convertDesktopLine(j) {
           if (!b || typeof b !== 'object') continue;
           if (b.type === 'thinking' && b.thinking) out.push({ type: 'delta', kind: 'thinking', text: String(b.thinking) });
           else if (b.type === 'text' && b.text) out.push({ type: 'delta', kind: 'text', text: String(b.text) });
-          else if (b.type === 'tool_use') out.push({ type: 'tool_use', id: b.id, name: b.name, summary: summarizeInput(b.name, b.input) });
+          else if (b.type === 'tool_use') {
+            if (mirror && mirror.modeSwitches && b.name === 'mcp__ccd_session_mgmt__set_session_permission_mode' && b.input && typeof b.input === 'object') {
+              const mm = b.input.mode || b.input.permission_mode;
+              if (typeof mm === 'string' && mm) mirror.modeSwitches.set(b.id, mm);
+            }
+            out.push({ type: 'tool_use', id: b.id, name: b.name, summary: summarizeInput(b.name, b.input) });
+          }
         }
       }
       if (m.stop_reason === 'end_turn') out.push({ type: 'turn_end', is_error: false, cost_usd: null, duration_ms: null });
@@ -409,6 +433,7 @@ function pollRegistry() {
 
 function stopMirror(reason) {
   if (!mirror) return;
+  releaseHookPendings('会话已结束');
   clearInterval(mirror.timer); clearInterval(mirror.regTimer);
   mirror = null;
   attachMode = 'none';
@@ -450,8 +475,11 @@ function findSessionKey(pid, socketPath) {
   return null;
 }
 
-/** 通过 cc-msg 管道注入一条 user 消息。返回 Promise<{ok, error?}>。 */
-function pipeInject(m, text) {
+/**
+ * 通过 cc-msg 管道注入一条 user 消息。返回 Promise<{ok, error?}>。
+ * opts.priority === 'now' 时 CLI 会立即中断正在生成的回合（消息随后作为 peer 消息送达并开启新回合）。
+ */
+function pipeInject(m, text, opts = {}) {
   return new Promise((resolve) => {
     let settled = false;
     const done = (r) => { if (!settled) { settled = true; resolve(r); } };
@@ -462,7 +490,9 @@ function pipeInject(m, text) {
     sock.on('connect', () => {
       try {
         sock.write(JSON.stringify({ type: 'auth', token: m.token }) + '\n');
-        sock.write(JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n');
+        const frame = { type: 'user', message: { role: 'user', content: text } };
+        if (opts.priority) frame.priority = opts.priority;
+        sock.write(JSON.stringify(frame) + '\n');
         sock.end();
       } catch (e) { clearTimeout(timer); done({ ok: false, error: e.message }); return; }
       setTimeout(() => { clearTimeout(timer); done({ ok: true }); }, 350);
@@ -477,6 +507,128 @@ function pipeInject(m, text) {
   });
 }
 
+// ---------- 真同步：桌面端审批转发（Claude Code 的 PermissionRequest hook） ----------
+// 安装器把下面的 HTTP hook 写进用户设置 ~/.claude/settings.json（必须是“设置里的 hook”——
+// 插件/技能自带的 hook 在 auto 模式下不被信任，设置里的 hook 才能回答桌面端弹出的审批）：
+//   {"matcher":"","hooks":[{"type":"http","url":"http://127.0.0.1:<port>/hook/permission","timeout":600}]}
+// 桌面端会话每次要弹审批（工具授权 / AskUserQuestion 提问 / ExitPlanMode 计划确认）时，
+// CLI 会先 POST 到这里；本服务把它转成手机上的审批卡片，等手机回答后把 hook 决策 JSON 作为响应回给 CLI。
+// 不接管的情况（手机没连、不是当前真同步的那个会话、超时）一律回 {}（“不做决策”），CLI 照常弹桌面端原生审批框。
+const HOOK_WAIT_MS = Number(arg('hook-wait', process.env.CLAUDE_REMOTE_HOOK_WAIT || 300000));
+const REMOTE_STOP_TEXT = '（来自手机端的停止指令：用户已按下“停止”。请立即停止当前任务，不要再调用任何工具、不要继续之前的工作，只回复一句“已停止”，然后等待用户的下一条指令。）';
+const HOOK_URL_RE = /^http:\/\/127\.0\.0\.1:\d+\/hook\/permission\/?$/;
+let hookHits = 0; // 收到的 PermissionRequest hook 请求数（/health 里可见，用于确认 hook 是否生效）
+
+/** 用户设置里是否已经装了我们的 PermissionRequest hook（只看配置，不代表当前会话是否已加载）。 */
+function hookInstalled() {
+  try {
+    const s = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.claude', 'settings.json'), 'utf8'));
+    const arr = (s && s.hooks && Array.isArray(s.hooks.PermissionRequest)) ? s.hooks.PermissionRequest : [];
+    for (const m of arr) for (const h of ((m && m.hooks) || [])) if (h && h.type === 'http' && HOOK_URL_RE.test(String(h.url || ''))) return true;
+  } catch { /* 没有 settings.json 或解析失败都按未安装处理 */ }
+  return false;
+}
+
+function sendJson(res, code, obj) {
+  try { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); } catch {}
+}
+
+function readHttpBody(req, limit = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', (c) => { size += c.length; if (size > limit) { reject(new Error('body too large')); try { req.destroy(); } catch {} return; } chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+/** 把手机端的 permission_response 转成 PermissionRequest hook 的决策对象（decision）。 */
+function buildHookDecision(pending, msg, allow) {
+  if (!allow) {
+    const d = { behavior: 'deny', message: (typeof msg.message === 'string' && msg.message) ? msg.message : '用户在远程端拒绝了此操作' };
+    if (msg.interrupt) d.interrupt = true;
+    return d;
+  }
+  const d = { behavior: 'allow' };
+  if (pending.tool_name === 'AskUserQuestion' && msg.answers && typeof msg.answers === 'object') {
+    d.updatedInput = { ...pending.input, answers: msg.answers };
+  } else if (msg.updated_input && typeof msg.updated_input === 'object') {
+    d.updatedInput = msg.updated_input;
+  }
+  const perms = [];
+  if (msg.use_suggestions && pending.suggestions && pending.suggestions.length) perms.push(...pending.suggestions);
+  if (pending.tool_name === 'ExitPlanMode' && !perms.some((x) => x && x.type === 'setMode')) perms.push({ type: 'setMode', mode: 'acceptEdits', destination: 'session' });
+  if (perms.length) d.updatedPermissions = perms;
+  return d;
+}
+
+/** 处理 Claude Code 的 HTTP hook 请求（仅本机回环地址）。 */
+async function handleHookHttp(req, res) {
+  const remote = req.socket.remoteAddress || '';
+  const loop = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (!loop) { sendJson(res, 403, {}); return; }
+  if (req.method !== 'POST') { sendJson(res, 405, {}); return; }
+  // “不做决策” = 200 + {}：CLI 继续走原生审批流程（桌面端弹窗）
+  const noDecision = () => { try { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); } catch {} };
+  let raw; try { raw = await readHttpBody(req); } catch { sendJson(res, 400, {}); return; }
+  let body; try { body = JSON.parse(raw); } catch { noDecision(); return; }
+  if (!body || body.hook_event_name !== 'PermissionRequest') { noDecision(); return; }
+  hookHits++;
+  const hookSid = String(body.session_id || '');
+  // 只接管「手机正在真同步的那个原会话」；子进程 / 其它桌面会话 / 没有手机在线时都不干预
+  const ours = attachMode === 'live' && mirror && mirror.token && hookSid === mirror.sessionId;
+  if (!ours || clients.size === 0) {
+    if (ours) log('hook 审批到达但手机未连接，交还桌面端:', body.tool_name);
+    noDecision(); return;
+  }
+
+  const tool_name = String(body.tool_name || '');
+  const input = (body.tool_input && typeof body.tool_input === 'object') ? body.tool_input : {};
+  const suggestions = Array.isArray(body.permission_suggestions) ? body.permission_suggestions : [];
+  if (typeof body.permission_mode === 'string' && body.permission_mode && body.permission_mode !== sessionInfo.permission_mode) {
+    sessionInfo.permission_mode = body.permission_mode;
+    emitSessionEvent();
+  }
+  const request_id = 'hook-' + crypto.randomUUID();
+  let done = false;
+  let timer = null;
+  const entry = {
+    tool_name, input, description: '', suggestions, source: 'hook',
+    // decision 为 null → 不做决策（把审批交还桌面端原生流程）
+    respond: (decision) => {
+      if (done) return; done = true;
+      if (timer) clearTimeout(timer);
+      pendingPermissions.delete(request_id);
+      const payload = decision ? { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } } : {};
+      sendJson(res, 200, payload);
+    },
+  };
+  timer = setTimeout(() => {
+    if (done) return;
+    log('hook 审批等待手机超时，交还桌面端:', tool_name);
+    entry.respond(null);
+    broadcast({ type: 'permission_resolved', request_id, allow: false, expired: true, released: true });
+  }, HOOK_WAIT_MS);
+  res.on('close', () => { if (!done) { done = true; clearTimeout(timer); pendingPermissions.delete(request_id); broadcast({ type: 'permission_resolved', request_id, allow: false, expired: true, released: true }); } });
+  pendingPermissions.set(request_id, entry);
+  log('hook 审批 → 手机:', tool_name, '| 会话', hookSid.slice(0, 8), '| 桌面模式', body.permission_mode || '');
+  broadcast(buildPermissionPayload(request_id, { tool_name, input, description: '', permission_suggestions: suggestions, source: 'hook' }));
+}
+
+/** 把所有等待手机的 hook 审批以“不做决策”释放（手机关掉/切换会话/会话结束时），桌面端原生审批框随即出现。 */
+function releaseHookPendings(reason) {
+  let n = 0;
+  for (const [id, p] of [...pendingPermissions.entries()]) {
+    if (p.source !== 'hook') continue;
+    pendingPermissions.delete(id);
+    try { p.respond(null); } catch {}
+    broadcast({ type: 'permission_resolved', request_id: id, allow: false, expired: true, released: true, reason });
+    n++;
+  }
+  if (n) log('释放 hook 审批', n, '个（' + reason + '）');
+  return n;
+}
+
 function startMirror(s) {
   const file = findTranscript(s.sessionId, s.cwd);
   if (!file) { log('找到会话但没有转录文件:', s.sessionId, s.cwd); return false; }
@@ -484,7 +636,7 @@ function startMirror(s) {
   const token = socketPath ? findSessionKey(s.pid, socketPath) : null;
   attachMode = socketPath && token ? 'live' : 'mirror';
   sessionInfo = { session_id: s.sessionId, cwd: s.cwd, model: null, name: s.name || '', permission_mode: '' };
-  mirror = { sessionId: s.sessionId, pid: s.pid, file, offset: 0, pending: '', lastStatus: '', timer: null, regTimer: null, socketPath, token };
+  mirror = { sessionId: s.sessionId, pid: s.pid, file, offset: 0, pending: '', lastStatus: '', timer: null, regTimer: null, socketPath, token, lastStopText: '', modeSwitches: new Map(), isDesktop: String(s.entrypoint || '').startsWith('claude-desktop') };
   log((attachMode === 'live' ? '真同步（管道可写）' : '只读镜像（无管道）') + '会话:', s.name || s.sessionId, '| pid', s.pid, '| 转录', file, '| 管道', socketPath ? '有' : '无');
   readNewTranscript(true);               // 历史回放进 transcript（不广播，attach 时统一随 attached/history 下发）
   log('历史回放事件数:', transcript.length);
@@ -598,6 +750,7 @@ function buildPermissionPayload(request_id, req) {
     type: 'permission_request', request_id, tool_name: name,
     description: req.description || '', summary: summarizeInput(name, input),
     detail: detailInput(input), has_suggestions: suggestions.length > 0, kind: 'tool',
+    source: req.source || 'control',
   };
   if (name === 'AskUserQuestion' && Array.isArray(input.questions)) {
     base.kind = 'question';
@@ -609,6 +762,7 @@ function buildPermissionPayload(request_id, req) {
     base.kind = 'plan';
     base.plan = input.plan.slice(0, 8000);
   }
+  if (req.source === 'hook') base.can_release = true; // 真同步：可把审批交还桌面端原生弹窗
   return base;
 }
 
@@ -667,7 +821,7 @@ function onCliMessage(m) {
     case 'control_request': {
       const req = m.request || {};
       if (req.subtype === 'can_use_tool') {
-        pendingPermissions.set(m.request_id, { tool_name: req.tool_name, input: req.input || {}, description: req.description || '', suggestions: Array.isArray(req.permission_suggestions) ? req.permission_suggestions : [] });
+        pendingPermissions.set(m.request_id, { tool_name: req.tool_name, input: req.input || {}, description: req.description || '', suggestions: Array.isArray(req.permission_suggestions) ? req.permission_suggestions : [], source: 'control' });
         broadcast(buildPermissionPayload(m.request_id, req));
       } else {
         log('未处理的 control_request:', req.subtype);
@@ -713,18 +867,23 @@ function onCliMessage(m) {
 // 会话附加 / 切换
 // =====================================================================
 function attachedPayload() {
+  const live = attachMode === 'live';
   return {
     type: 'attached',
     session_id: sessionInfo.session_id,
     mode: attachMode,
-    live: attachMode === 'live',
+    live,
     readonly: attachMode === 'mirror',
-    writable: attachMode === 'live' || attachMode === 'child',
-    can_interrupt: attachMode === 'child',
-    can_set_mode: attachMode === 'child',
+    writable: live || attachMode === 'child',
+    // 真同步：中断走 cc-msg 管道的 priority:"now"；审批/问答/计划走 PermissionRequest hook（需在用户设置里装好 hook）
+    can_interrupt: attachMode === 'child' || (live && !!(mirror && mirror.token)),
+    can_set_mode: attachMode === 'child' || (live && !!(mirror && mirror.isDesktop)),
+    hook_installed: hookInstalled(),
     cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name,
     busy, permission_mode: sessionInfo.permission_mode,
-    pending: [...pendingPermissions.entries()].map(([request_id, p]) => buildPermissionPayload(request_id, { tool_name: p.tool_name, input: p.input, description: p.description, permission_suggestions: p.suggestions })),
+    pending: [...pendingPermissions.entries()].map(([request_id, p]) => buildPermissionPayload(request_id, {
+      tool_name: p.tool_name, input: p.input, description: p.description, permission_suggestions: p.suggestions, source: p.source,
+    })),
   };
 }
 function broadcastAttached() {
@@ -733,6 +892,7 @@ function broadcastAttached() {
 }
 
 function resetConversation() {
+  releaseHookPendings('切换会话');
   transcript = [];
   seq = 0;
   pendingPermissions.clear();
@@ -809,7 +969,7 @@ function startNewSession(cwdArg) {
 // =====================================================================
 const MIRROR_HINT = '当前会话只读（找不到消息管道或令牌）：请在桌面端操作；或点「续接副本」创建副本后由手机控制。';
 const LIVE_HINT_INTERRUPT = '真同步模式下无法从手机中断原会话的生成，请在桌面端点停止；或在手机「续接副本」后由手机控制。';
-const LIVE_HINT_MODE = '真同步模式下审批模式跟随桌面端，请在桌面端切换；「续接副本」后可在手机切换。';
+const LIVE_HINT_MODE = '真同步模式下，权限模式由桌面端原会话进程持有，手机端只能查看不能修改；请在桌面端切换，或点「续接副本」后在手机切换。';
 
 function handleClientMessage(ws, msg) {
   if (!msg || typeof msg !== 'object') return;
@@ -855,6 +1015,20 @@ function handleClientMessage(ws, msg) {
       if (!pending) return;
       pendingPermissions.delete(id);
       const allow = !!msg.allow;
+      if (pending.source === 'hook') {
+        // 真同步：把手机端的决定作为 PermissionRequest hook 的决策返回给桌面端 CLI
+        let decision = buildHookDecision(pending, msg, allow);
+        // 手机端先前在模式菜单里选过新权限模式：顺带在下一次允许决策里下发 setMode（若桌面端会话允许）
+        if (allow && mirror && mirror.desiredMode && !(decision.updatedPermissions || []).some((x) => x && x.type === 'setMode')) {
+          decision.updatedPermissions = [...(decision.updatedPermissions || []), { type: 'setMode', mode: mirror.desiredMode, destination: 'session' }];
+          sessionInfo.permission_mode = mirror.desiredMode;
+          mirror.desiredMode = '';
+          emitSessionEvent();
+        }
+        try { pending.respond(decision); } catch (e) { log('回写 hook 决策失败:', e.message); }
+        broadcast({ type: 'permission_resolved', request_id: id, allow });
+        break;
+      }
       let response;
       if (allow) {
         let updatedInput = (msg.updated_input && typeof msg.updated_input === 'object') ? msg.updated_input : pending.input;
@@ -876,9 +1050,38 @@ function handleClientMessage(ws, msg) {
       }
       break;
     }
+    case 'permission_release': {
+      // “在桌面端处理”：释放 hook 审批（回 {}，不做决策），桌面端会弹原生审批框
+      const pending = pendingPermissions.get(msg.request_id);
+      if (!pending || pending.source !== 'hook') return;
+      pendingPermissions.delete(msg.request_id);
+      try { pending.respond(null); } catch {}
+      broadcast({ type: 'permission_resolved', request_id: msg.request_id, allow: false, released: true });
+      break;
+    }
     case 'interrupt': {
       if (attachMode === 'mirror') { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); break; }
-      if (attachMode === 'live') { sendTo(ws, { type: 'notice', text: LIVE_HINT_INTERRUPT }); break; }
+      if (attachMode === 'live') {
+        if (!mirror || !mirror.token) { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); break; }
+        // 1) 有等待手机确认的 hook 审批：直接以 deny + interrupt 结束这一轮，并释放 hook
+        const hookPending = [...pendingPermissions.entries()].filter(([, p]) => p.source === 'hook');
+        if (hookPending.length) {
+          for (const [id, p] of hookPending) {
+            pendingPermissions.delete(id);
+            try { p.respond({ behavior: 'deny', message: '用户已从手机端中断了当前任务', interrupt: true }); } catch {}
+            broadcast({ type: 'permission_resolved', request_id: id, allow: false, interrupted: true });
+          }
+          broadcast({ type: 'notice', text: '已中断当前任务' });
+          break;
+        }
+        // 2) 否则通过消息管道发 priority:"now" 帧：CLI 会立即中止正在生成的回合
+        mirror.lastStopText = REMOTE_STOP_TEXT;
+        pipeInject(mirror, REMOTE_STOP_TEXT, { priority: 'now' }).then((r) => {
+          if (r.ok) { log('已通过管道发送中断（priority=now）'); broadcast({ type: 'notice', text: '已发送中断请求' }); }
+          else { log('中断发送失败:', r.error); broadcast({ type: 'notice', text: '中断发送失败：' + (r.error || '未知错误') }); }
+        });
+        break;
+      }
       if (attachMode !== 'child' || !child) { sendTo(ws, { type: 'notice', text: '当前没有可中断的会话' }); break; }
       const request_id = 'int-' + crypto.randomUUID();
       pendingControl.set(request_id, { subtype: 'interrupt' });
@@ -888,7 +1091,19 @@ function handleClientMessage(ws, msg) {
     }
     case 'set_permission_mode': {
       if (attachMode === 'mirror') { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); break; }
-      if (attachMode === 'live') { sendTo(ws, { type: 'notice', text: LIVE_HINT_MODE }); break; }
+      if (attachMode === 'live') {
+        // 原会话权限模式由桌面端进程持有，没有外部控制通道；这里让原会话里的 Claude 调它自己的会话管理工具来切换
+        if (!mirror || !mirror.token || !mirror.isDesktop) { sendTo(ws, { type: 'notice', text: LIVE_HINT_MODE }); break; }
+        const mode = String(msg.mode || '');
+        if (!['default', 'auto', 'acceptEdits', 'plan', 'bypassPermissions'].includes(mode)) return;
+        mirror.desiredMode = mode;
+        const text = `（来自手机端的控制请求）用户想把本会话的权限模式切换为 "${mode}"。请立即调用 mcp__ccd_session_mgmt__set_session_permission_mode 工具，把本会话（session_id 用 "self"）的权限模式设为 "${mode}"；如果桌面端弹出确认卡片，请告知用户需在桌面端确认。调用完成后只回复一句“权限模式已切换为 ${mode}”，不要执行其他任何操作。`;
+        pipeInject(mirror, text).then((r) => {
+          if (r.ok) { log('已请求原会话切换权限模式:', mode); broadcast({ type: 'notice', text: `已请求桌面端原会话切换权限模式为: ${mode}` }); }
+          else { log('权限模式切换请求发送失败:', r.error); broadcast({ type: 'notice', text: '切换权限模式失败：' + (r.error || '未知错误') }); }
+        });
+        break;
+      }
       if (attachMode !== 'child' || !child || typeof msg.mode !== 'string') return;
       const request_id = 'mode-' + crypto.randomUUID();
       pendingControl.set(request_id, { subtype: 'set_permission_mode', mode: msg.mode });
@@ -905,9 +1120,13 @@ function handleClientMessage(ws, msg) {
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
+  if (url.pathname === '/hook/permission') {
+    handleHookHttp(req, res).catch((e) => { log('hook 处理出错:', e.message); sendJson(res, 200, {}); });
+    return;
+  }
   if (url.pathname === '/health') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, mode: attachMode, session_id: sessionInfo.session_id, busy, hasChild: !!child, hasPipe: !!(mirror && mirror.token), clients: clients.size, cwd: sessionInfo.cwd || CWD, platform: process.platform }));
+    res.end(JSON.stringify({ ok: true, service: 'claude-remote', mode: attachMode, session_id: sessionInfo.session_id, busy, hasChild: !!child, hasPipe: !!(mirror && mirror.token), hookInstalled: hookInstalled(), hookHits, clients: clients.size, cwd: sessionInfo.cwd || CWD, platform: process.platform }));
     return;
   }
   if (url.pathname === '/' || url.pathname === '/index.html') {
@@ -951,8 +1170,8 @@ wss.on('connection', (ws, req) => {
     }
     try { handleClientMessage(ws, msg); } catch (e) { log('处理客户端消息出错:', e.message); }
   });
-  ws.on('close', () => { clearTimeout(authTimer); clients.delete(ws); });
-  ws.on('error', () => { clearTimeout(authTimer); clients.delete(ws); });
+  ws.on('close', () => { clearTimeout(authTimer); clients.delete(ws); if (clients.size === 0) releaseHookPendings('手机已断开'); });
+  ws.on('error', () => { clearTimeout(authTimer); clients.delete(ws); if (clients.size === 0) releaseHookPendings('手机已断开'); });
 });
 
 function lanAddresses() {

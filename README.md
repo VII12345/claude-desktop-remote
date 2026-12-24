@@ -1,10 +1,11 @@
-# Claude 远程控制（安卓 + PC 桥接服务）
+# Claude 远程控制（安卓 + PC 桥接服务 + 桌面端插件）
 
-用手机（安卓 App 或浏览器）远程查看和操控跑在你电脑上的 Claude Code / Claude 桌面端会话：会话列表、实时流式输出、工具调用、在手机上**批准/拒绝**权限请求、回答 `AskUserQuestion`、批准计划、中断、切换审批模式；对桌面端**正在运行**的会话还能**真同步**——手机发的消息直接注入原会话，两端看到的是同一份对话。
+用手机（安卓 App 或浏览器）远程查看和操控跑在你电脑上的 Claude Code / Claude 桌面端会话：会话列表、实时流式输出、工具调用、在手机上**批准/拒绝**权限请求、回答 `AskUserQuestion`、批准计划、中断、切换审批模式；对桌面端**正在运行**的会话还能**真同步**——手机发的消息直接注入原会话，手机上的审批 / 中断 / 切换模式也直接作用于原会话，两端看到的是同一份对话。桥接服务可以装成 Claude Code 插件（`plugin/`），**跟随桌面端会话自动启动**，不需要手动开服务。
 
 ```
 安卓 App ──WebSocket──▶ 桥接服务 server.js（Windows / Debian / Linux / macOS 均可运行）
                           ├─ 运行中的会话：跟随转录 jsonl 实时镜像 + cc-msg 消息管道注入原会话（真同步）
+                          │    + PermissionRequest hook（设置里的 HTTP hook）把桌面端审批/提问/计划确认转发到手机
                           ├─ 续接副本：claude --resume --fork-session 派生副本，手机全权控制
                           └─ 历史会话/新会话：claude CLI（stream-json 双向管道），手机全权控制
 ```
@@ -17,6 +18,7 @@
 | `server/server.js` | 桥接服务（Node.js + ws，单文件） |
 | `server/public/index.html` | 浏览器客户端（同一服务同时提供，可先用它确认链路） |
 | `server/deploy/claude-remote.service` | Debian/Ubuntu 上的 systemd 服务示例 |
+| `plugin/` | Claude Code 插件（marketplace + `remote-bridge` 插件）与安装脚本 `plugin/install.mjs` |
 | `android/` | 安卓源码（Kotlin + 原生 View + OkHttp，无 AndroidX 依赖） |
 
 ## 会话类型与手机上的能力
@@ -25,7 +27,7 @@
 
 | 会话 | 手机上点开后的行为 | 手机能力 |
 | --- | --- | --- |
-| **正在运行**（Claude 桌面端 / 终端里的交互式会话） | **真同步**：实时跟随转录文件；输入框里发的消息通过该会话的消息管道（cc-msg）注入原会话，原会话的思考和回复也会流回手机。 | 可发送消息；审批、中断、切换审批模式仍需在桌面端做（见下）。底部有「续接副本（可审批）」按钮可一键派生副本。 |
+| **正在运行**（Claude 桌面端 / 终端里的交互式会话） | **真同步**：实时跟随转录文件；输入框里发的消息通过该会话的消息管道（cc-msg）注入原会话；审批 / 提问 / 计划确认通过 PermissionRequest hook 转发到手机；中断走管道的 `priority:"now"` 帧；原会话的思考和回复也会流回手机。 | 发送消息、审批、回答提问、批准计划、中断、切换审批模式（见下）。底部有「续接副本」按钮可一键派生副本。 |
 | 运行中的会话找不到消息管道或令牌 | 退化为**只读镜像**：桌面端里发生的一切手机都能看到，输入框禁用。 | 只读；底部「在手机续接（副本）」派生副本。 |
 | **续接副本**（`--resume <id> --fork-session`） | 从桌面端会话派生的独立副本，桌面端原会话完全不受影响。 | 发送、审批、问答、计划批准、中断、切换模式（全功能）。 |
 | **历史会话**（`~/.claude/projects` 里已关闭的转录） | 直接 `claude --resume <id>` 续接。 | 全功能。 |
@@ -33,13 +35,39 @@
 
 ### 真同步是怎么做到的
 
-- **看**：桌面端把每个会话的每一步都追加到 `~/.claude/projects/<目录>/<sessionId>.jsonl`，桥接服务每 250ms 读新增的行并转换成事件广播；会话的忙/闲、改名从 `~/.claude/sessions/<pid>.json` 注册表轮询。
-- **写**：每个交互式 Claude 会话会在本机监听一个会话间消息管道（Windows 是命名管道 `\\.\pipe\LOCAL\cc-msg-<hex>`，Linux/macOS 是 Unix socket 文件），路径登记在注册表 json 的 `messagingSocketPath`，认证令牌在该 pid 的伴生 `.key` 文件里。桥接服务连接管道，先发一行 `{"type":"auth","token":...}`，再发 `{"type":"user","message":{...}}` 把手机的消息注入正在运行的会话。令牌只在服务端内存里使用，**不会下发到手机**。
-- 原会话收到后把这条消息记成一条 `queued_command` attachment（origin 为 `peer`），桥接服务把它还原成对话里的用户气泡，所以手机和浏览器也能看到自己发的消息。
-- **为什么审批/中断不能在真同步里做**：管道协议只接受用户消息；权限气泡只存在于桌面 App 的内存里，外部无法应答；中断和切换审批模式是 CLI 子进程 stdin 上的控制请求。Claude Code 对跨会话消息还有一层保护（`crossSessionInbound` 设置：accept / hold / refuse，不同权限级别之间可能被 hold）。
+- **看**：桌面端把每个会话的每一步都追加到 `~/.claude/projects/<目录>/<sessionId>.jsonl`，桥接服务每 250ms 读新增的行并转换成事件广播；会话的忙/闲、改名从 `~/.claude/sessions/<pid>.json` 注册表轮询；权限模式从转录里用户行的 `permissionMode` 字段跟踪。
+- **写（消息）**：每个交互式 Claude 会话会在本机监听一个会话间消息管道（Windows 是命名管道 `\\.\pipe\LOCAL\cc-msg-<hex>`，Linux/macOS 是 Unix socket 文件），路径登记在注册表 json 的 `messagingSocketPath`，认证令牌在该 pid 的伴生 `.key` 文件里。桥接服务连接管道，先发一行 `{"type":"auth","token":...}`，再发 `{"type":"user","message":{...}}` 把手机的消息注入正在运行的会话。令牌只在服务端内存里使用，**不会下发到手机**。原会话把这条消息记成一条 `queued_command` attachment（origin 为 `peer`），桥接服务把它还原成对话里的用户气泡。
+- **审批 / 提问 / 计划**：Claude Code 的 `PermissionRequest` hook 在每次要弹权限确认（工具授权、`AskUserQuestion`、`ExitPlanMode`）时先执行。安装脚本往用户设置 `~/.claude/settings.json` 的 `hooks.PermissionRequest` 里追加一条 HTTP hook：`http://127.0.0.1:8787/hook/permission`。桌面端会话要弹审批时，CLI 先把 hook 输入 POST 到这里 → 桥接服务转成手机上的审批卡片 → 手机回答后，桥接服务把 hook 决策 JSON（`hookSpecificOutput.decision`：`allow` + `updatedInput`/`updatedPermissions`，或 `deny`）作为 HTTP 响应回给 CLI。
+  - 必须是**设置里的 hook**：Claude Code 在 auto 模式下不信任插件 / 技能 / 子代理自带的 hook 批准，但「设置里的 hook 可以回答大部分提示」。
+  - 不接管的情况一律返回 `{}`（不做决策）：手机没连、hook 的 `session_id` 不是当前真同步的那个会话（比如桥接服务自己拉起的子进程、别的桌面会话）、等待手机超时（默认 5 分钟）——CLI 会照常弹出桌面端原生审批框。手机也可以点卡片上的「桌面端处理」主动把这次审批交还桌面端。
+  - 手机端点击「允许 / 始终允许 / 拒绝 / 提交回答 / 批准并执行」分别对应 hook 决策的 `allow`（`updatedInput` 带上 AskUserQuestion 的 `answers`；「始终允许」带上 `permission_suggestions` 作为 `updatedPermissions`；批准 `ExitPlanMode` 时附加 `setMode: acceptEdits`）与 `deny`。
+- **中断**：管道接受带顶层 `priority:"now"` 的 user 帧——CLI 会立即中止正在生成的回合（结果为 `error_during_execution`），随后把这条消息作为 peer 消息送达并开启一个短回合。桥接服务发的文本是明确的停止指令（“请立即停止当前任务…只回复一句‘已停止’”），所以原会话会立刻停下并只回一句“已停止”。若此时正有一张等待手机的 hook 审批卡片，则改为回 `deny` + `interrupt:true`，直接结束这一轮。
+- **切换审批模式**：运行中的原会话的权限模式只存在于桌面端进程里，没有外部控制通道。桥接服务的做法是：手机选模式后，通过管道给原会话注入一条控制请求，让原会话里的 Claude 调用它自己的会话管理工具 `mcp__ccd_session_mgmt__set_session_permission_mode`（`session_id: "self"`）——和桌面端 UI 切换模式走的是同一个工具；如果桌面端要求确认（放宽权限的模式），会弹桌面端确认卡片。切换结果从转录里的 tool_use / tool_result 确认后更新手机上的模式标签；如果在下一次审批允许决策之前还没切成功，桥接服务会把 `setMode` 附在 hook 的 `updatedPermissions` 里顺带下发。
 - 如果管道不可用（会话不是交互式、令牌读不到、连接失败），发送时会收到提示，可改用「续接副本」。
 
-## 第一步：在 PC / 服务器上启动桥接服务
+## 桌面端插件（随桌面端启动自动运行）
+
+`plugin/` 是一个标准的 Claude Code 插件市场：`plugin/.claude-plugin/marketplace.json` + 插件 `remote-bridge`（`plugin/remote-bridge/`）。插件带一个 `SessionStart` hook：每次 Claude 桌面端 / CLI 开新会话时运行 `scripts/ensure-server.mjs`——读 `~/.claude-remote/config.json`，`/health` 正常就立即退出，没在运行就在后台拉起 `server.js`（脱离父进程，日志写到 `~/.claude-remote/server.log`）。所以**不用手动开服务**，打开桌面端会话即自动启动桥接。
+
+安装（一次即可，Windows / Linux / macOS 通用，需要 Node 18+ 和 `claude` CLI 在 PATH 里）：
+
+```powershell
+node plugin/install.mjs --port 8787 --token 123456
+```
+
+安装脚本做三件事（都是幂等的）：
+
+1. 写配置 `~/.claude-remote/config.json`（`port` / `token` / `cwd` / `serverDir`）；
+2. `claude plugin marketplace add plugin/` + `claude plugin install remote-bridge@remote-bridge -y`（在 `~/.claude/settings.json` 的 `enabledPlugins` 里启用插件）；
+3. 往 `~/.claude/settings.json` 的 `hooks.PermissionRequest` 里追加/更新我们自己的那条 HTTP hook `http://127.0.0.1:<port>/hook/permission`（timeout 600）。**只增删自己的那一条**（按 URL 匹配），已有的其它 hook（比如 Clawd on Desk 的 `127.0.0.1:23333/permission`）原样保留；改之前会把原设置备份为 `settings.json.bak-claude-remote-<时间>`。
+
+卸载：`node plugin/install.mjs --uninstall`（移除 hook 并卸载插件，配置保留）。
+
+- 改完设置后，**正在运行的旧会话**可能还是旧 hook 配置；Claude Code 会动态读取设置里的 hooks，实测在当前桌面会话里新加的 hook 立刻生效；若没生效，新开一个桌面端会话即可。
+- 插件自带的 SessionStart hook 只在**新会话启动**时触发；桌面端已经开着会话但桥接没跑时，再开一个新会话（或手动 `node server/server.js`）即可。
+- Linux 上如果 `node` 不在桌面端进程的 PATH 里，插件 hook 的 `command: "node"` 可能找不到；可改用安装脚本写进设置里的等价命令（绝对路径）或把 node 加进 PATH。
+
+## 第一步（备选）：手动启动桥接服务
 
 需要 Node.js 18+。先装依赖（只需一次）：
 
@@ -64,11 +92,17 @@ node server.js --port 8787 --token 123456
 curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - && sudo apt-get install -y nodejs
 
 # 2) 拷贝项目并安装依赖
-sudo mkdir -p /opt/claude-remote && sudo cp -r server /opt/claude-remote/
+sudo mkdir -p /opt/claude-remote && sudo cp -r server plugin /opt/claude-remote/
 cd /opt/claude-remote/server && sudo npm install
 
 # 3) 用运行 claude 的那个用户启动（必须能读到该用户的 ~/.claude）
 node server.js --port 8787 --token 123456 --cwd /home/<user>/projects
+```
+
+也可以用插件自动启动（同 Windows）：
+
+```bash
+cd /opt/claude-remote && node plugin/install.mjs --port 8787 --token 123456
 ```
 
 - **claude 可执行文件**：服务会先在 `PATH` 和 `~/.local/bin`、`/usr/local/bin`、`/usr/bin`、`~/.npm-global/bin` 里找 `claude`；找不到就用 `--claude /完整/路径/claude` 或环境变量 `CLAUDE_BIN` 指定。
@@ -90,6 +124,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 | `--permission-mode` | `default` | 手机侧子进程的默认权限模式（`default`/`acceptEdits`/`plan`/`auto`…） |
 | `--session` | 不指定 | 启动后自动打开某个会话（把活动会话通过 `/ws` 共享给所有已连接设备） |
 | `--claude` | `claude` | claude 可执行文件路径（不在 PATH 时用） |
+| `--hook-wait` | `300000` | 真同步 hook 审批等待手机回答的最长时间（毫秒）；超时后把审批交还桌面端原生弹窗 |
 
 ## 第二步：安卓端连接
 
@@ -97,10 +132,10 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 2. 手机和 PC 连同一个 Wi-Fi（或 Tailscale），打开 App，填服务启动时打印的**局域网地址** `ws://<PC的IP>:8787/ws` 和令牌，点“连接”。连过一次后地址/令牌会记住，下次打开直接连。
 3. 进入**会话列表**：顶部「正在运行」是桌面端/终端会话（点开即真同步；右侧「续接」直接派生副本），下面是历史会话；右上角 ⚙ 进**设置**，＋ 新建会话。
 4. 对话页底部：
-   - 真同步：输入框可用（提示“真同步到桌面端原会话”），底部提示条可点「续接副本（可审批）」；模式选择和中断按钮隐藏（跟随桌面端）。
+   - 真同步：输入框可用（提示“真同步到桌面端原会话”），底部提示条「真同步 · 消息 / 审批 / 中断作用于桌面端原会话」+「续接副本」按钮；运行中显示中断圆钮；左下角模式菜单可用（切换通过原会话自己的会话管理工具执行，见上）。
    - 副本/历史/新会话：左下角审批模式选择（默认审批 / 自动判断 / 接受编辑 / 计划模式），运行中显示中断圆钮，发送圆钮。
-5. 权限审批卡片（副本/历史/新会话）：
-   - 普通工具：`允许` / `始终允许`（把本次 `permission_suggestions` 一并交给 CLI，后续同类操作不再询问）/ `拒绝`
+5. 权限审批卡片（真同步走 hook，副本/历史/新会话走 stdin 控制协议，卡片样式相同）：
+   - 普通工具：`允许` / `始终允许`（把本次 `permission_suggestions` 一并交给 CLI，后续同类操作不再询问）/ `拒绝`；真同步时多一个 `桌面端处理`（把这次审批交还桌面端原生弹窗）
    - `AskUserQuestion`：多问题用标签页切换，逐题点选选项或填写“其他回答”，再「提交回答」
    - `ExitPlanMode`：展示计划全文，`批准并开始执行` 后自动切到 `acceptEdits`
 6. 断线后 App 自动重连（0.5s 起、最长 2s 间隔），并自动回到原来的会话。
@@ -125,20 +160,28 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 ## 已验证的行为（MuMu 模拟器 / Android 12 实测）
 
 - 会话列表：正在运行的桌面端会话 + 最近 80 条历史会话，带状态点、“续接”胶囊与相对时间。
-- **真同步**：点开正在运行的桌面端会话 → `attached.mode = "live"`、`writable = true`；手机上发消息 → 管道注入原会话（原会话以跨会话 peer 消息收到）→ 原会话的思考/工具/回复实时镜像回手机；自己发的消息也作为用户气泡出现在对话里（来自 `queued_command` attachment 的还原）；服务重启后 App 自动重连并回到该会话。
-- 点「续接副本（可审批）」→ 派生副本（新 sessionId），手机发消息、写文件审批「始终允许」→ 文件落盘、回合结束。
+- **真同步**：点开正在运行的桌面端会话 → `attached.mode = "live"`、`writable = true`、`can_interrupt = true`、`can_set_mode = true`；手机上发消息 → 管道注入原会话（原会话以跨会话 peer 消息收到）→ 原会话的思考/工具/回复实时镜像回手机；自己发的消息也作为用户气泡出现在对话里（来自 `queued_command` attachment 的还原）；服务重启后 App 自动重连并回到该会话。
+- **真同步 · 审批（hook）**：实验室里用真实 `claude` CLI 进程（带 cc-msg 管道、登记进 `~/.claude/sessions`）跑一个要写文件的回合；桥接服务 attach 后，CLI 的 `PermissionRequest` hook 把请求 POST 到 `/hook/permission` → 模拟器上的 App 弹出真实的审批卡片（Write + 文件路径 + 内容）→ 点「允许」→ hook 返回 `allow` 决策 → 文件写出、回合正常结束。手机不在线 / 非当前会话 / 超时一律返回 `{}`，不干预桌面端。
+- **真同步 · 中断**：同一实验室会话里正在生成 2500 字文章时，经桥接发 `interrupt` → 管道收到 `priority:"now"` 帧 → 当前回合立即结束，原会话只回一句“已停止”，之后状态回到空闲。正在等待手机的 hook 审批时中断则回 `deny + interrupt`，直接结束该轮。
+- 点「续接副本」→ 派生副本（新 sessionId），手机发消息、写文件审批「始终允许」→ 文件落盘、回合结束。
 - 历史会话续接（`--resume`）：发消息得到回复；审批卡片 → 允许后文件写出；拒绝后文件不创建、Claude 如实回复未执行。
 - 新建会话：`new_session` → 发送 → 流式输出 → 回合结束。
 - 审批重发：服务端断线/重连后 `attached.pending` 会带上未决请求，新设备也能接着审批。
 - 多个客户端（手机 + 浏览器/测试脚本）同时连上，都收到 `attached` / `history` 与后续广播。
 - 设置：5 套主题切换（深色 / 浅色系统栏图标适配）、思考显示 完整/折叠/隐藏、用时费用与工具摘要开关、主机列表切换与删除。
 - 只读镜像（找不到管道时）：回放历史 + 实时状态，发送被拦截并提示。
+- **插件安装**：`node plugin/install.mjs` → 插件 `remote-bridge@remote-bridge` 已启用、`~/.claude/settings.json` 里新增我们的 PermissionRequest hook 且保留 Clawd 的 23333 条目、配置写入 `~/.claude-remote/config.json`。
 
 ## 已知限制
 
 - 活动会话是**全局单例**：同一时刻所有设备看同一个会话（谁最后 attach 就跟谁），没有按用户隔离；令牌是单用户共享令牌，无 TLS（仅适合本机/局域网/私有网络试用）。
-- 真同步只能发消息：**审批、中断、切换权限模式、回答 AskUserQuestion、批准计划**仍需在桌面端操作（或用「续接副本」）；Claude Code 的 `crossSessionInbound` 为 hold/refuse 时消息可能被扣住或拒绝，此时原会话不会收到。
-- 只读镜像 / 真同步都不解析桌面端正在等待的权限气泡（它只在桌面 App 内存里，转录文件里没有）；需要手机审批请用「续接副本」。
+- **真同步的能力边界**：
+  - 审批依赖用户设置里的 `PermissionRequest` hook（`plugin/install.mjs` 安装）。没装 hook、或桌面端会话启动时没加载到它，原会话的审批就只在桌面端弹出（手机端看不到）；此时用「续接副本」。
+  - `crossSessionInbound` 为 hold/refuse 时，经管道注入的消息可能被扣住或拒绝，此时原会话不会收到。
+  - 中断是先立即中止当前回合、再让原会话接收一条“停止指令”消息（因此对话里会多一句“已停止”，不会继续原任务）；`priority:"now"` 不是纯粹的“无消息中断”。
+  - 切换审批模式是借原会话里的 Claude 调 `set_session_permission_mode` 完成的，属于“请求”：需要原会话空闲或当前回合尽快处理；切到放宽权限的模式（如自动判断）时桌面端可能要求确认；能否真正切过去取决于桌面端会话自己的限制（有 `set_mcp_permission_mode_override` 的会话可能拒绝）。自动模式下，hook 决策里附带的 `setMode` 可能被忽略，以转录里 tool_result 的最终结果为准。
+  - 桌面端原会话如果正在运行一个很长的工具调用（如长命令），中断只能中止模型生成，不能强杀正在执行的工具。
+- 只读镜像（找不到管道）不解析桌面端正在等待的权限气泡；需要手机审批请用真同步（需 hook）或「续接副本」。
 - 子代理（Task）内部的工具调用不单独展示（转录里 `isSidechain` 的行被过滤）；每个会话历史只保留最近 500 条事件回放；转录里的压缩摘要（`isCompactSummary`）不再被当成用户气泡显示。
 - 新会话/续接会话默认以 `default` 权限模式启动，桌面端原来的 `auto` 等模式不会继承（可在手机切换）。
 - 通过 `--resume` 续接一个已关闭的桌面端会话后，桌面端 App 列表里仍会保留旧条目；两者不会自动合并。
@@ -162,6 +205,6 @@ $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 
 1. **并发会话**：目前同一时刻只有一个活动会话；改成每个会话一个 session 对象、按客户端订阅，手机侧才能真正“多标签”。
 2. **传输安全**：wss + 设备配对码 + 多令牌，或直接把桥接服务挂在 Tailscale 上。
-3. **真同步里的更多控制**：探测管道是否还接受权限/中断类消息；或给会话装 hooks，让手机能在不派生副本的情况下审批。
+3. **真同步里的更多控制**：原生权限模式切换（等待 Claude Code 提供对运行中会话的外部控制通道）；用 `Elicitation` hook 覆盖 MCP 提问；`Stop`/`Notification` hook 把桌面端原生通知推到手机。
 4. **子代理进度**：展示 `isSidechain` 事件 / `parent_tool_use_id` 嵌套步骤，以及上下文用量、模型切换。
 5. **浏览器客户端跟随设置**：把主题/思考显示也做成网页端可调（现在只在安卓 App 有设置界面）。
