@@ -1,20 +1,23 @@
 #!/usr/bin/env node
-// Claude 远程桥接服务
-// 把 PC 上的 Claude 会话通过 WebSocket 暴露给手机 App / 浏览器：
-//   - 会话列表：桌面端正在运行的会话（只读镜像）+ 历史会话（可直接续接控制）+ 本服务拉起的新会话
-//   - 运行中的桌面会话：只读实时镜像；“在手机续接”会用 --resume --fork-session 派生副本，之后由手机全权控制
+// Claude 远程桥接服务（Windows / Linux 均可运行）
+// 把本机的 Claude 会话通过 WebSocket 暴露给手机 App / 浏览器：
+//   - 会话列表：运行中的会话（桌面端/终端）+ 历史会话（可直接续接控制）+ 本服务拉起的新会话
+//   - 运行中的会话：真同步模式——跟随转录文件看输出，并通过会话的消息管道（cc-msg）把手机消息注入原会话
+//     （管道不可用时退化为只读镜像；“续接副本”用 --resume --fork-session 派生副本）
 //   - 已关闭的历史会话：直接 --resume 续接，支持发送消息、权限审批、问答、计划批准、中断、切换审批模式
-// 用法: node server.js [--port 8787] [--token 123456] [--cwd <新会话默认目录>] [--model <模型>] [--permission-mode default] [--session <会话ID>]
+// 用法: node server.js [--port 8787] [--token 123456] [--cwd <新会话默认目录>] [--model <模型>] [--permission-mode default] [--session <会话ID>] [--claude <claude可执行文件>]
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import net from 'node:net';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const IS_WIN = process.platform === 'win32';
 
 // ---------- 参数 ----------
 const argv = process.argv.slice(2);
@@ -30,6 +33,20 @@ const MODEL = arg('model', '');
 const NEW_SESSION_MODEL = MODEL || 'claude-fable-5[1m]'; // 与桌面端新建会话时使用的模型一致
 const PERMISSION_MODE = arg('permission-mode', 'default');
 const SESSION_ARG = arg('session', ''); // 启动后自动附着的会话 ID（可选）
+const CLAUDE_BIN = resolveClaudeBin(arg('claude', process.env.CLAUDE_BIN || 'claude')); // claude 可执行文件（Linux 上不在 PATH 时用 --claude 指定）
+
+/** 解析 claude 可执行文件：显式给了路径就直接用；否则依次在 PATH 和常见安装位置（~/.local/bin、/usr/local/bin 等）里找。 */
+function resolveClaudeBin(bin) {
+  if (path.isAbsolute(bin) || bin.includes('/') || bin.includes('\\')) return bin;
+  if (IS_WIN) return bin; // Windows 下 spawn 走 shell，'claude' 由 shell 从 PATH 解析（claude.cmd）
+  const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  dirs.push(path.join(os.homedir(), '.local', 'bin'), '/usr/local/bin', '/usr/bin', path.join(os.homedir(), '.npm-global', 'bin'));
+  for (const d of dirs) {
+    const p = path.join(d, bin);
+    try { fs.accessSync(p, fs.constants.X_OK); return p; } catch {}
+  }
+  return bin; // 交给 spawn 去报错
+}
 
 // ---------- 子进程环境：以 ~/.claude/settings.json 的 env 块为准（API 环境的关键） ----------
 function buildChildEnv() {
@@ -45,7 +62,7 @@ function buildChildEnv() {
 const clients = new Set();          // 已认证的 ws 客户端
 let transcript = [];                // 发给客户端的精简事件序列（用于回放）
 let seq = 0;
-let attachMode = 'none';            // 'none' | 'mirror'（只读镜像桌面会话）| 'child'（本服务自己的 CLI 子进程，可写）
+let attachMode = 'none';            // 'none' | 'mirror'（只读镜像）| 'live'（真同步：镜像 + 消息管道注入原会话）| 'child'（本服务自己的 CLI 子进程，可写）
 let sessionInfo = { session_id: null, cwd: CWD, model: null, name: '', permission_mode: '' };
 let busy = false;
 const pendingPermissions = new Map(); // request_id -> { tool_name, input, description, suggestions }
@@ -205,12 +222,12 @@ function buildSessions() {
   for (const s of listLiveSessions()) {
     out.set(s.sessionId, {
       session_id: s.sessionId, name: s.name || '', cwd: s.cwd,
-      owner: s.entrypoint === 'claude-desktop-3p' ? 'desktop' : 'terminal',
+      owner: String(s.entrypoint || '').startsWith('claude-desktop') ? 'desktop' : 'terminal',
       live: true, status: s.status === 'busy' ? 'busy' : 'idle',
       updated_at: s.updatedAt || s.startedAt || 0,
     });
   }
-  if (attachMode === 'child' && sessionInfo.session_id) {
+  if (attachMode !== 'none' && sessionInfo.session_id) {
     out.set(sessionInfo.session_id, {
       session_id: sessionInfo.session_id, name: sessionInfo.name || '', cwd: sessionInfo.cwd,
       owner: 'remote', live: true, status: busy ? 'busy' : 'idle', updated_at: Date.now(),
@@ -250,7 +267,7 @@ function flattenToolResult(content) {
 }
 
 function emitSessionEvent() {
-  broadcast({ type: 'session', session_id: sessionInfo.session_id, cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name, permission_mode: sessionInfo.permission_mode, readonly: attachMode === 'mirror' });
+  broadcast({ type: 'session', session_id: sessionInfo.session_id, cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name, permission_mode: sessionInfo.permission_mode, readonly: attachMode === 'mirror', live: attachMode === 'live' });
 }
 
 /** 把桌面端转录的一行转换成手机端事件（可能 0 个或多个）。 */
@@ -259,7 +276,7 @@ function convertDesktopLine(j) {
   if (!j || typeof j !== 'object' || j.isSidechain) return out;
   switch (j.type) {
     case 'user': {
-      if (j.isMeta) break;
+      if (j.isMeta || j.isCompactSummary || j.isVisibleInTranscriptOnly) break; // 压缩摘要/仅转录可见的提示不当作用户消息
       const c = j.message && j.message.content;
       const origin = (j.origin && j.origin.kind) || '';
       const humanOrigin = origin === 'human' || origin === '';
@@ -297,6 +314,19 @@ function convertDesktopLine(j) {
       if (m.model && m.model !== '<synthetic>' && m.model !== sessionInfo.model) {
         sessionInfo.model = m.model;
         out.push({ type: 'session', session_id: sessionInfo.session_id, cwd: sessionInfo.cwd, model: m.model, name: sessionInfo.name, permission_mode: sessionInfo.permission_mode });
+      }
+      break;
+    }
+    case 'attachment': {
+      // 通过 cc-msg 管道注入到运行中会话的消息（真同步）不会产生 user 行，而是记成一条
+      // attachment: { type:'queued_command', prompt, origin:{ kind:'peer' } }。这里把它还原成用户气泡；
+      // 人类在桌面端的输入（kind:'human'）另有正常的 user 行，任务通知（kind:'task-notification'）不显示。
+      const a = j.attachment;
+      if (a && a.type === 'queued_command' && typeof a.prompt === 'string' && a.prompt.trim()) {
+        const kind = (a.origin && a.origin.kind) || '';
+        if (kind === 'peer' || kind === 'remote' || kind === 'cross-session') {
+          out.push({ type: 'user', text: a.prompt.trim(), peer: true });
+        }
       }
       break;
     }
@@ -388,13 +418,74 @@ function stopMirror(reason) {
   broadcast(sessionsPayload(), { store: false });
 }
 
+// ---------- 真同步：会话消息管道（cc-msg） ----------
+// Claude Code 的交互式会话会在本地监听一个消息管道（Windows 是 \\.\pipe\LOCAL\cc-msg-<hex> 命名管道，
+// Linux/macOS 是 Unix socket 文件），路径登记在 ~/.claude/sessions/<pid>.json 的 messagingSocketPath。
+// 连接后第一行必须是 {"type":"auth","token":...}，之后可发 {"type":"user","message":{...}} 把消息注入正在运行的会话。
+// 令牌在该 pid 的伴生文件 ~/.claude/sessions/<pid>.<hex>.key 里，由本服务在运行时读取、只留在内存、不下发给客户端。
+function findSessionKey(pid, socketPath) {
+  const dir = path.join(os.homedir(), '.claude', 'sessions');
+  let files = [];
+  try { files = fs.readdirSync(dir).filter((f) => f.startsWith(String(pid) + '.') && f.endsWith('.key')); } catch { return null; }
+  if (!files.length) return null;
+  const base = String(socketPath || '').split(/[\\/]/).pop() || '';
+  const ordered = files.sort((a, b) => (b.includes(base) ? 1 : 0) - (a.includes(base) ? 1 : 0));
+  for (const f of ordered) {
+    let raw;
+    try { raw = fs.readFileSync(path.join(dir, f), 'utf8').trim(); } catch { continue; }
+    if (!raw) continue;
+    let token = '';
+    try {
+      const j = JSON.parse(raw);
+      if (typeof j === 'string') token = j;
+      else if (j && typeof j === 'object') {
+        for (const k of ['token', 'messagingToken', 'secret', 'key']) if (typeof j[k] === 'string' && j[k]) { token = j[k]; break; }
+        if (!token) for (const v of Object.values(j)) if (typeof v === 'string' && v.length >= 16) { token = v; break; }
+      }
+    } catch {
+      token = raw.split(/\s+/)[0] || '';
+    }
+    if (token) return token;
+  }
+  return null;
+}
+
+/** 通过 cc-msg 管道注入一条 user 消息。返回 Promise<{ok, error?}>。 */
+function pipeInject(m, text) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (r) => { if (!settled) { settled = true; resolve(r); } };
+    let sock;
+    try { sock = net.connect(m.socketPath); } catch (e) { done({ ok: false, error: e.message }); return; }
+    let resp = '';
+    const timer = setTimeout(() => { try { sock.destroy(); } catch {} done({ ok: false, error: '连接管道超时' }); }, 4000);
+    sock.on('connect', () => {
+      try {
+        sock.write(JSON.stringify({ type: 'auth', token: m.token }) + '\n');
+        sock.write(JSON.stringify({ type: 'user', message: { role: 'user', content: text } }) + '\n');
+        sock.end();
+      } catch (e) { clearTimeout(timer); done({ ok: false, error: e.message }); return; }
+      setTimeout(() => { clearTimeout(timer); done({ ok: true }); }, 350);
+    });
+    sock.on('data', (d) => { resp += d.toString(); });
+    sock.on('error', (e) => { clearTimeout(timer); done({ ok: false, error: e.message }); });
+    sock.on('close', () => {
+      clearTimeout(timer);
+      const errLine = resp.split('\n').find((l) => /"error"|"type":"error"|unauthorized|invalid/i.test(l));
+      if (errLine) done({ ok: false, error: errLine.slice(0, 200) }); else done({ ok: true });
+    });
+  });
+}
+
 function startMirror(s) {
   const file = findTranscript(s.sessionId, s.cwd);
-  if (!file) { log('找到桌面端会话但没有转录文件:', s.sessionId, s.cwd); return false; }
-  attachMode = 'mirror';
+  if (!file) { log('找到会话但没有转录文件:', s.sessionId, s.cwd); return false; }
+  const socketPath = s.messagingSocketPath || '';
+  const token = socketPath ? findSessionKey(s.pid, socketPath) : null;
+  attachMode = socketPath && token ? 'live' : 'mirror';
   sessionInfo = { session_id: s.sessionId, cwd: s.cwd, model: null, name: s.name || '', permission_mode: '' };
-  mirror = { sessionId: s.sessionId, pid: s.pid, file, offset: 0, pending: '', lastStatus: '', timer: null, regTimer: null };
-  log('镜像桌面端会话:', s.name || s.sessionId, '| pid', s.pid, '| 转录', file);
+  mirror = { sessionId: s.sessionId, pid: s.pid, file, offset: 0, pending: '', lastStatus: '', timer: null, regTimer: null, socketPath, token };
+  log((attachMode === 'live' ? '真同步（管道可写）' : '只读镜像（无管道）') + '会话:', s.name || s.sessionId, '| pid', s.pid, '| 转录', file, '| 管道', socketPath ? '有' : '无');
   readNewTranscript(true);               // 历史回放进 transcript（不广播，attach 时统一随 attached/history 下发）
   log('历史回放事件数:', transcript.length);
   mirror.timer = setInterval(readNewTranscript, 250);
@@ -447,8 +538,8 @@ function spawnChild(opts = {}) {
   childReady = false;
   const args = claudeArgs(opts);
   log('启动 claude 子进程: cwd =', cwd, '| args =', args.join(' '));
-  // shell:true 是为了在 Windows 上找到 npm 的 claude.cmd；参数均为受控内容，无注入风险
-  const c = spawn('claude', args, { cwd, env: buildChildEnv(), shell: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  // Windows 下用 shell:true 是为了找到 npm 的 claude.cmd；Linux/macOS 直接执行可执行文件
+  const c = spawn(CLAUDE_BIN, args, { cwd, env: buildChildEnv(), shell: IS_WIN, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   child = c;
   broadcast({ type: 'status', state: 'starting' }, { store: false });
 
@@ -626,7 +717,11 @@ function attachedPayload() {
     type: 'attached',
     session_id: sessionInfo.session_id,
     mode: attachMode,
+    live: attachMode === 'live',
     readonly: attachMode === 'mirror',
+    writable: attachMode === 'live' || attachMode === 'child',
+    can_interrupt: attachMode === 'child',
+    can_set_mode: attachMode === 'child',
     cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name,
     busy, permission_mode: sessionInfo.permission_mode,
     pending: [...pendingPermissions.entries()].map(([request_id, p]) => buildPermissionPayload(request_id, { tool_name: p.tool_name, input: p.input, description: p.description, permission_suggestions: p.suggestions })),
@@ -712,7 +807,9 @@ function startNewSession(cwdArg) {
 // =====================================================================
 // 客户端 → 服务端
 // =====================================================================
-const MIRROR_HINT = '镜像模式只读：请在桌面端 App 里操作；或点「在手机续接」创建副本后由手机控制。';
+const MIRROR_HINT = '当前会话只读（找不到消息管道或令牌）：请在桌面端操作；或点「续接副本」创建副本后由手机控制。';
+const LIVE_HINT_INTERRUPT = '真同步模式下无法从手机中断原会话的生成，请在桌面端点停止；或在手机「续接副本」后由手机控制。';
+const LIVE_HINT_MODE = '真同步模式下审批模式跟随桌面端，请在桌面端切换；「续接副本」后可在手机切换。';
 
 function handleClientMessage(ws, msg) {
   if (!msg || typeof msg !== 'object') return;
@@ -730,6 +827,19 @@ function handleClientMessage(ws, msg) {
       const text = typeof msg.text === 'string' ? msg.text.trim() : '';
       if (!text) return;
       if (attachMode === 'mirror') { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); return; }
+      if (attachMode === 'live') {
+        if (!mirror || !mirror.token) { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); return; }
+        pipeInject(mirror, text).then((r) => {
+          if (r.ok) {
+            log('已通过管道向原会话注入消息:', text.slice(0, 40));
+            // 不回显 notice：原会话会把这条消息记成 queued_command attachment，镜像轮询会把它转成 user 事件广播给所有客户端
+          } else {
+            log('管道注入失败:', r.error);
+            broadcast({ type: 'notice', text: '发送到原会话失败：' + (r.error || '未知错误') + '。可点「续接副本」后由手机控制。' });
+          }
+        });
+        return;
+      }
       if (attachMode !== 'child') { sendTo(ws, { type: 'notice', text: '请先在会话列表里选择一个会话' }); return; }
       if (!child) spawnChild({ resume: sessionInfo.session_id || undefined, cwd: sessionInfo.cwd, model: sessionInfo.model || undefined, permissionMode: sessionInfo.permission_mode || PERMISSION_MODE });
       busy = true;
@@ -768,6 +878,7 @@ function handleClientMessage(ws, msg) {
     }
     case 'interrupt': {
       if (attachMode === 'mirror') { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); break; }
+      if (attachMode === 'live') { sendTo(ws, { type: 'notice', text: LIVE_HINT_INTERRUPT }); break; }
       if (attachMode !== 'child' || !child) { sendTo(ws, { type: 'notice', text: '当前没有可中断的会话' }); break; }
       const request_id = 'int-' + crypto.randomUUID();
       pendingControl.set(request_id, { subtype: 'interrupt' });
@@ -777,6 +888,7 @@ function handleClientMessage(ws, msg) {
     }
     case 'set_permission_mode': {
       if (attachMode === 'mirror') { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); break; }
+      if (attachMode === 'live') { sendTo(ws, { type: 'notice', text: LIVE_HINT_MODE }); break; }
       if (attachMode !== 'child' || !child || typeof msg.mode !== 'string') return;
       const request_id = 'mode-' + crypto.randomUUID();
       pendingControl.set(request_id, { subtype: 'set_permission_mode', mode: msg.mode });
@@ -795,7 +907,7 @@ const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname === '/health') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, mode: attachMode, session_id: sessionInfo.session_id, busy, hasChild: !!child, clients: clients.size, cwd: sessionInfo.cwd || CWD }));
+    res.end(JSON.stringify({ ok: true, mode: attachMode, session_id: sessionInfo.session_id, busy, hasChild: !!child, hasPipe: !!(mirror && mirror.token), clients: clients.size, cwd: sessionInfo.cwd || CWD, platform: process.platform }));
     return;
   }
   if (url.pathname === '/' || url.pathname === '/index.html') {
@@ -825,7 +937,7 @@ wss.on('connection', (ws, req) => {
       if (msg.type === 'auth' && String(msg.token) === TOKEN) {
         authed = true; clearTimeout(authTimer); clients.add(ws);
         log('客户端已认证, 当前在线', clients.size);
-        sendTo(ws, { type: 'hello', cwd: CWD, default_cwd: CWD, active: attachMode !== 'none' ? sessionInfo.session_id : null, busy, mode: attachMode });
+        sendTo(ws, { type: 'hello', cwd: CWD, default_cwd: CWD, active: attachMode !== 'none' ? sessionInfo.session_id : null, busy, mode: attachMode, platform: process.platform });
         sendTo(ws, sessionsPayload());
         if (attachMode !== 'none') { // 服务端已有活动会话（重连或另一台设备正在使用）→ 直接进入
           sendTo(ws, attachedPayload());

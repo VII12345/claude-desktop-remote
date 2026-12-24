@@ -199,7 +199,7 @@
     </header>
     <div id="msgs"></div>
     <div id="composer">
-      <div id="robar" class="hidden"><span>只读镜像 · 桌面端正在使用此会话</span><button class="pill primary" id="fork" style="height:32px">在手机续接（副本）</button></div>
+      <div id="robar" class="hidden"><span id="robartext">只读镜像 · 桌面端正在使用此会话</span><button class="pill primary" id="fork" style="height:32px">在手机续接（副本）</button></div>
       <div class="cbox">
         <textarea id="in" rows="1" placeholder="输入消息…"></textarea>
         <div class="crow">
@@ -223,7 +223,7 @@ const qs = new URLSearchParams(location.search);
 if (qs.get('url')) $('#url').value = qs.get('url');
 else if (location.protocol.startsWith('http')) $('#url').value = `ws://${location.host}/ws`;
 
-let ws = null, cur = null, attached = false, readonly = false, activeSid = null, defaultCwd = '';
+let ws = null, cur = null, attached = false, readonly = false, live = false, writable = true, activeSid = null, defaultCwd = '';
 const perms = new Map();
 const ic = (name, cls = 'i') => `<svg class="${cls}"><use href="#i-${name}"/></svg>`;
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -285,18 +285,25 @@ function renderSessions(ev) {
 }
 
 function applyAttached(ev) {
-  attached = true; readonly = !!ev.readonly; activeSid = ev.session_id || null; endStream();
+  attached = true; readonly = !!ev.readonly; live = !!ev.live;
+  writable = ev.writable != null ? !!ev.writable : !readonly;
+  const canInterrupt = ev.can_interrupt != null ? !!ev.can_interrupt : !readonly;
+  const canSetMode = ev.can_set_mode != null ? !!ev.can_set_mode : !readonly;
+  activeSid = ev.session_id || null; endStream();
   $('#msgs').textContent = ''; perms.clear();
   show('#chatView');
   $('#title').textContent = ev.name || 'Claude 远程';
   $('#meta').textContent = shortCwd(ev.cwd) + (ev.model ? ' · ' + ev.model : '');
   setStatus(ev.busy ? 'busy' : 'ready');
   $('#mode').value = ev.permission_mode || 'default';
-  $('#mode').style.display = readonly ? 'none' : '';
-  $('#int').style.display = readonly ? 'none' : '';
-  $('#robar').classList.toggle('hidden', !readonly);
-  $('#in').disabled = readonly; $('#send').disabled = readonly;
-  $('#in').placeholder = readonly ? '只读镜像：点上方「在手机续接」后在手机输入' : '输入消息…';
+  $('#mode').style.display = canSetMode ? '' : 'none';
+  $('#int').style.display = canInterrupt ? '' : 'none';
+  const showBar = readonly || live;
+  $('#robar').classList.toggle('hidden', !showBar);
+  $('#robartext').textContent = readonly ? '只读镜像 · 桌面端正在使用此会话' : '真同步 · 消息会发到桌面端原会话；审批请在桌面端处理';
+  $('#fork').textContent = readonly ? '在手机续接（副本）' : '续接副本（可审批）';
+  $('#in').disabled = !writable; $('#send').disabled = !writable;
+  $('#in').placeholder = readonly ? '只读镜像：点上方「在手机续接」后在手机输入' : '输入消息…（真同步到桌面端原会话）';
   if (ev.pending) for (const p of ev.pending) render(p);
 }
 

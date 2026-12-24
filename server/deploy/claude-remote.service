@@ -1,0 +1,25 @@
+# Debian / Ubuntu 上的 systemd 服务示例
+# 用法：
+#   sudo cp deploy/claude-remote.service /etc/systemd/system/claude-remote.service
+#   sudo nano /etc/systemd/system/claude-remote.service   # 改 User / WorkingDirectory / token / --cwd
+#   sudo systemctl daemon-reload && sudo systemctl enable --now claude-remote
+#   journalctl -u claude-remote -f
+[Unit]
+Description=Claude Remote bridge (server.js)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 改成实际运行 claude 的用户（必须是登录过 claude、有 ~/.claude 配置的那个用户）
+User=claude
+WorkingDirectory=/opt/claude-remote/server
+# 令牌与默认工作目录按需修改
+ExecStart=/usr/bin/node /opt/claude-remote/server/server.js --port 8787 --token 123456 --cwd /home/claude/projects
+Restart=on-failure
+RestartSec=3
+# 如果 claude 不在 PATH（如装在 ~/.local/bin 或 nvm 下），显式指定：
+# Environment=CLAUDE_BIN=/home/claude/.local/bin/claude
+
+[Install]
+WantedBy=multi-user.target

@@ -1,10 +1,12 @@
 # Claude 远程控制（安卓 + PC 桥接服务）
 
-用手机（安卓 App）远程查看和操控跑在你 PC 上的 Claude Code 会话：会话列表、实时流式输出、工具调用、在手机上**批准/拒绝**权限请求、回答 `AskUserQuestion`、批准计划、中断、切换审批模式。
+用手机（安卓 App 或浏览器）远程查看和操控跑在你电脑上的 Claude Code / Claude 桌面端会话：会话列表、实时流式输出、工具调用、在手机上**批准/拒绝**权限请求、回答 `AskUserQuestion`、批准计划、中断、切换审批模式；对桌面端**正在运行**的会话还能**真同步**——手机发的消息直接注入原会话，两端看到的是同一份对话。
 
 ```
-安卓 App ──WebSocket──▶ PC 桥接服务 server.js ──┬─ 只读跟随：桌面端转录 jsonl + 会话注册表
-                                                └─ stdin/stdout NDJSON：claude CLI (stream-json)
+安卓 App ──WebSocket──▶ 桥接服务 server.js（Windows / Debian / Linux / macOS 均可运行）
+                          ├─ 运行中的会话：跟随转录 jsonl 实时镜像 + cc-msg 消息管道注入原会话（真同步）
+                          ├─ 续接副本：claude --resume --fork-session 派生副本，手机全权控制
+                          └─ 历史会话/新会话：claude CLI（stream-json 双向管道），手机全权控制
 ```
 
 ## 目录
@@ -12,25 +14,32 @@
 | 路径 | 说明 |
 | --- | --- |
 | `dist/ClaudeRemote-demo.apk` | 可安装的安卓 APK（debug 签名） |
-| `server/server.js` | PC 端桥接服务（Node.js + ws，单文件） |
-| `server/public/index.html` | 浏览器测试页（同一个服务同时提供，可先用它确认链路） |
+| `server/server.js` | 桥接服务（Node.js + ws，单文件） |
+| `server/public/index.html` | 浏览器客户端（同一服务同时提供，可先用它确认链路） |
+| `server/deploy/claude-remote.service` | Debian/Ubuntu 上的 systemd 服务示例 |
 | `android/` | 安卓源码（Kotlin + 原生 View + OkHttp，无 AndroidX 依赖） |
 
-## 三类会话
+## 会话类型与手机上的能力
 
-打开 App 后先看到**会话列表**，分两组：
+打开 App 后先看到**会话列表**，分两组：「正在运行」和「历史会话」。
 
-| 会话 | 手机上点开后的行为 |
-| --- | --- |
-| **桌面端正在运行**（Claude 桌面端里的会话） | 默认进入**只读镜像**：实时跟随转录文件，桌面端里发生的一切手机都能看到。输入/审批仍在桌面端做。点「在手机续接（副本）」会用 `claude --resume <id> --fork-session` 派生一个副本，之后由手机全权控制（发送、审批等），桌面端原会话不受影响。 |
-| **历史会话**（`~/.claude/projects` 里已关闭的转录） | 直接 `claude --resume <id>` 续接，手机全权控制。 |
-| **手机新建 / 手机控制中** | 桥接服务自己拉起的 `claude` CLI 子进程，手机全权控制。 |
+| 会话 | 手机上点开后的行为 | 手机能力 |
+| --- | --- | --- |
+| **正在运行**（Claude 桌面端 / 终端里的交互式会话） | **真同步**：实时跟随转录文件；输入框里发的消息通过该会话的消息管道（cc-msg）注入原会话，原会话的思考和回复也会流回手机。 | 可发送消息；审批、中断、切换审批模式仍需在桌面端做（见下）。底部有「续接副本（可审批）」按钮可一键派生副本。 |
+| 运行中的会话找不到消息管道或令牌 | 退化为**只读镜像**：桌面端里发生的一切手机都能看到，输入框禁用。 | 只读；底部「在手机续接（副本）」派生副本。 |
+| **续接副本**（`--resume <id> --fork-session`） | 从桌面端会话派生的独立副本，桌面端原会话完全不受影响。 | 发送、审批、问答、计划批准、中断、切换模式（全功能）。 |
+| **历史会话**（`~/.claude/projects` 里已关闭的转录） | 直接 `claude --resume <id>` 续接。 | 全功能。 |
+| **手机新建 / 手机控制中** | 桥接服务自己拉起的 `claude` CLI 子进程。 | 全功能。 |
 
-> 为什么不是直接往桌面端正在运行的会话里写：桌面端 App 独占 `claude.exe` 子进程的 stdin/stdout（stream-json 双向管道），外部进程无法插入；CLI 也拒绝并发续接同一会话。Claude Code 内部有会话间消息管道（`cc-msg-*` 命名管道），但令牌由桌面 App 独占，不适合作为稳定的第三方接口。所以采用“镜像 + 派生副本”的方式，既不破坏桌面端，又让手机端拿到完整的发送/审批能力。
+### 真同步是怎么做到的
 
-> 关于 API 环境：服务会读取 `~/.claude/settings.json` 里的 `env` 块（`ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` 等）来启动 `claude` 子进程，所以你这套 API 环境配置可直接用，密钥只留在 PC 上。
+- **看**：桌面端把每个会话的每一步都追加到 `~/.claude/projects/<目录>/<sessionId>.jsonl`，桥接服务每 250ms 读新增的行并转换成事件广播；会话的忙/闲、改名从 `~/.claude/sessions/<pid>.json` 注册表轮询。
+- **写**：每个交互式 Claude 会话会在本机监听一个会话间消息管道（Windows 是命名管道 `\\.\pipe\LOCAL\cc-msg-<hex>`，Linux/macOS 是 Unix socket 文件），路径登记在注册表 json 的 `messagingSocketPath`，认证令牌在该 pid 的伴生 `.key` 文件里。桥接服务连接管道，先发一行 `{"type":"auth","token":...}`，再发 `{"type":"user","message":{...}}` 把手机的消息注入正在运行的会话。令牌只在服务端内存里使用，**不会下发到手机**。
+- 原会话收到后把这条消息记成一条 `queued_command` attachment（origin 为 `peer`），桥接服务把它还原成对话里的用户气泡，所以手机和浏览器也能看到自己发的消息。
+- **为什么审批/中断不能在真同步里做**：管道协议只接受用户消息；权限气泡只存在于桌面 App 的内存里，外部无法应答；中断和切换审批模式是 CLI 子进程 stdin 上的控制请求。Claude Code 对跨会话消息还有一层保护（`crossSessionInbound` 设置：accept / hold / refuse，不同权限级别之间可能被 hold）。
+- 如果管道不可用（会话不是交互式、令牌读不到、连接失败），发送时会收到提示，可改用「续接副本」。
 
-## 第一步：在 PC 上启动桥接服务
+## 第一步：在 PC / 服务器上启动桥接服务
 
 需要 Node.js 18+。先装依赖（只需一次）：
 
@@ -46,6 +55,30 @@ node server.js --port 8787 --token 123456
 
 启动后会打印本机/局域网地址、令牌和新会话默认目录。PC 上先用浏览器打开 `http://127.0.0.1:8787/` 填令牌点连接确认，再试手机。
 
+### 在 Debian / Ubuntu / 其他 Linux 上运行
+
+同一份 `server.js` 可直接在 Linux 上运行，没有 Windows 专有依赖：
+
+```bash
+# 1) 安装 Node 20（NodeSource 或 nvm 均可）
+curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - && sudo apt-get install -y nodejs
+
+# 2) 拷贝项目并安装依赖
+sudo mkdir -p /opt/claude-remote && sudo cp -r server /opt/claude-remote/
+cd /opt/claude-remote/server && sudo npm install
+
+# 3) 用运行 claude 的那个用户启动（必须能读到该用户的 ~/.claude）
+node server.js --port 8787 --token 123456 --cwd /home/<user>/projects
+```
+
+- **claude 可执行文件**：服务会先在 `PATH` 和 `~/.local/bin`、`/usr/local/bin`、`/usr/bin`、`~/.npm-global/bin` 里找 `claude`；找不到就用 `--claude /完整/路径/claude` 或环境变量 `CLAUDE_BIN` 指定。
+- **API 环境**：和 Windows 一样，服务读取运行用户的 `~/.claude/settings.json` 的 `env` 块（`ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` 等）传给子进程；令牌只在服务器上。
+- **会话**：Linux 上 Claude Code 的注册表、转录目录、消息管道（Unix socket）结构与 Windows 相同，`~/.claude/sessions/<pid>.json` 的 `messagingSocketPath` 是 socket 文件路径，Node 的 `net.connect(path)` 对命名管道和 Unix socket 通用，所以真同步直接可用。
+- **防火墙**：`sudo ufw allow 8787/tcp`（或只允许 Tailscale/WireGuard 网段）。
+- **常驻**：`server/deploy/claude-remote.service` 是 systemd 单元示例——改好 `User`、`WorkingDirectory`、`--token`、`--cwd` 后 `sudo cp` 到 `/etc/systemd/system/`，`systemctl enable --now claude-remote`，`journalctl -u claude-remote -f` 看日志。
+
+App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连过一次的主机会被记住，之后在 **设置 → 主机** 里点一下即可在本机（Windows）和 Debian 之间切换。
+
 ### 命令行参数
 
 | 参数 | 默认 | 说明 |
@@ -56,18 +89,32 @@ node server.js --port 8787 --token 123456
 | `--model` | 桌面端默认模型 | 手机新建/续接会话时传给 `claude --model`；不传则续接沿用原会话的模型 |
 | `--permission-mode` | `default` | 手机侧子进程的默认权限模式（`default`/`acceptEdits`/`plan`/`auto`…） |
 | `--session` | 不指定 | 启动后自动打开某个会话（把活动会话通过 `/ws` 共享给所有已连接设备） |
+| `--claude` | `claude` | claude 可执行文件路径（不在 PATH 时用） |
 
 ## 第二步：安卓端连接
 
 1. 把 `dist/ClaudeRemote-demo.apk` 装到手机（Android 8.0+）。
-2. 手机和 PC 连同一个 Wi-Fi，打开 App，填服务启动时打印的**局域网地址** `ws://<PC的IP>:8787/ws` 和令牌，点“连接”。
-3. 进入**会话列表**：顶部“正在运行”是桌面端会话（可点开只读镜像，或点右侧「续接」直接派生副本），下面是历史会话；右上角「＋ 新会话」输入目录即可新建。
-4. 进入可写会话后：底部输入发送；顶栏右侧 **审批**（循环切换 默认 → 接受编辑 → 计划 → 自动判断）、**中断**（打断当前回合）、**← 会话**（返回列表）。
-5. 权限审批卡片：
+2. 手机和 PC 连同一个 Wi-Fi（或 Tailscale），打开 App，填服务启动时打印的**局域网地址** `ws://<PC的IP>:8787/ws` 和令牌，点“连接”。连过一次后地址/令牌会记住，下次打开直接连。
+3. 进入**会话列表**：顶部「正在运行」是桌面端/终端会话（点开即真同步；右侧「续接」直接派生副本），下面是历史会话；右上角 ⚙ 进**设置**，＋ 新建会话。
+4. 对话页底部：
+   - 真同步：输入框可用（提示“真同步到桌面端原会话”），底部提示条可点「续接副本（可审批）」；模式选择和中断按钮隐藏（跟随桌面端）。
+   - 副本/历史/新会话：左下角审批模式选择（默认审批 / 自动判断 / 接受编辑 / 计划模式），运行中显示中断圆钮，发送圆钮。
+5. 权限审批卡片（副本/历史/新会话）：
    - 普通工具：`允许` / `始终允许`（把本次 `permission_suggestions` 一并交给 CLI，后续同类操作不再询问）/ `拒绝`
-   - `AskUserQuestion`：逐题点选选项或填写“其他回答”，再「提交回答」
+   - `AskUserQuestion`：多问题用标签页切换，逐题点选选项或填写“其他回答”，再「提交回答」
    - `ExitPlanMode`：展示计划全文，`批准并开始执行` 后自动切到 `acceptEdits`
-6. 只读镜像状态下底部有提示条和「在手机续接（副本）」按钮，输入框禁用。
+6. 断线后 App 自动重连（0.5s 起、最长 2s 间隔），并自动回到原来的会话。
+
+### 设置界面（右上角 ⚙）
+
+参考 Paseo 的 Appearance / Chat 设置和 Claude 桌面端的外观习惯：
+
+| 分组 | 设置项 |
+| --- | --- |
+| **外观 · 主题** | 5 套主题磁贴（实时预览 + 即时切换，保存在本机）：**Paseo 深绿**（默认）、**锌灰**、**午夜蓝**、**Claude 暖橙**、**浅色**。颜色令牌取自 Paseo 内置主题，状态栏/导航栏、输入框、气泡、卡片、按钮全部跟着变。 |
+| **对话显示** | **显示思考过程**：`完整`（始终显示全文）/ `折叠`（默认，逐字流式显示，正文开始后收起）/ `隐藏`；**显示每轮用时与费用** 开关；**显示工具结果摘要** 开关。 |
+| **主机** | 当前连接地址与服务端平台（Windows / Linux / macOS）、已保存主机列表（连过的自动记住，点按切换，🗑 删除），用于在 Windows 本机和 Debian 主机之间切换。 |
+| **关于** | 版本与真同步/副本的行为说明。 |
 
 ### 连不上时
 
@@ -77,21 +124,25 @@ node server.js --port 8787 --token 123456
 
 ## 已验证的行为（MuMu 模拟器 / Android 12 实测）
 
-- 会话列表：桌面端运行中的 3 个会话 + 最近 80 条历史会话，带“桌面端 · 运行/空闲”“手机控制”“历史”标签与时间。
-- 点开桌面端空闲会话 → 只读镜像回放 41 条历史 + 实时状态；发送被拦截并提示。
-- 点「在手机续接（副本）」→ 派生副本（新 sessionId），手机发消息、写文件审批「始终允许」→ 文件落盘、回合结束。
+- 会话列表：正在运行的桌面端会话 + 最近 80 条历史会话，带状态点、“续接”胶囊与相对时间。
+- **真同步**：点开正在运行的桌面端会话 → `attached.mode = "live"`、`writable = true`；手机上发消息 → 管道注入原会话（原会话以跨会话 peer 消息收到）→ 原会话的思考/工具/回复实时镜像回手机；自己发的消息也作为用户气泡出现在对话里（来自 `queued_command` attachment 的还原）；服务重启后 App 自动重连并回到该会话。
+- 点「续接副本（可审批）」→ 派生副本（新 sessionId），手机发消息、写文件审批「始终允许」→ 文件落盘、回合结束。
 - 历史会话续接（`--resume`）：发消息得到回复；审批卡片 → 允许后文件写出；拒绝后文件不创建、Claude 如实回复未执行。
 - 新建会话：`new_session` → 发送 → 流式输出 → 回合结束。
 - 审批重发：服务端断线/重连后 `attached.pending` 会带上未决请求，新设备也能接着审批。
 - 多个客户端（手机 + 浏览器/测试脚本）同时连上，都收到 `attached` / `history` 与后续广播。
+- 设置：5 套主题切换（深色 / 浅色系统栏图标适配）、思考显示 完整/折叠/隐藏、用时费用与工具摘要开关、主机列表切换与删除。
+- 只读镜像（找不到管道时）：回放历史 + 实时状态，发送被拦截并提示。
 
 ## 已知限制
 
 - 活动会话是**全局单例**：同一时刻所有设备看同一个会话（谁最后 attach 就跟谁），没有按用户隔离；令牌是单用户共享令牌，无 TLS（仅适合本机/局域网/私有网络试用）。
-- 只读镜像不解析桌面端正在等待的权限气泡（它只在桌面 App 内存里，转录文件里没有）；需要手机审批请用「续接副本」。
-- 子代理（Task）内部的工具调用不单独展示（转录里 `isSidechain` 的行被过滤）；每个会话历史只保留最近 500 条事件回放。
-- 新会话/续接会话默认以 `default` 权限模式启动，桌面端原来的 `auto` 等模式不会继承（可在手机顶栏切换）。
+- 真同步只能发消息：**审批、中断、切换权限模式、回答 AskUserQuestion、批准计划**仍需在桌面端操作（或用「续接副本」）；Claude Code 的 `crossSessionInbound` 为 hold/refuse 时消息可能被扣住或拒绝，此时原会话不会收到。
+- 只读镜像 / 真同步都不解析桌面端正在等待的权限气泡（它只在桌面 App 内存里，转录文件里没有）；需要手机审批请用「续接副本」。
+- 子代理（Task）内部的工具调用不单独展示（转录里 `isSidechain` 的行被过滤）；每个会话历史只保留最近 500 条事件回放；转录里的压缩摘要（`isCompactSummary`）不再被当成用户气泡显示。
+- 新会话/续接会话默认以 `default` 权限模式启动，桌面端原来的 `auto` 等模式不会继承（可在手机切换）。
 - 通过 `--resume` 续接一个已关闭的桌面端会话后，桌面端 App 列表里仍会保留旧条目；两者不会自动合并。
+- 主题/思考显示等设置只作用于安卓 App；浏览器客户端固定深色主题。
 - APK 是 debug 签名，仅用于试用。
 
 ## 从源码重新构建
@@ -105,11 +156,12 @@ $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 ..\tools\gradle-8.11.1\bin\gradle assembleDebug
 ```
 
-产物在 `android/app/build/outputs/apk/debug/app-debug.apk`。浏览器测试页直接改 `server/public/index.html`，刷新即可。
+产物在 `android/app/build/outputs/apk/debug/app-debug.apk`。浏览器客户端直接改 `server/public/index.html`，刷新即可。
 
 ## 下一步值得做的
 
 1. **并发会话**：目前同一时刻只有一个活动会话；改成每个会话一个 session 对象、按客户端订阅，手机侧才能真正“多标签”。
 2. **传输安全**：wss + 设备配对码 + 多令牌，或直接把桥接服务挂在 Tailscale 上。
-3. **镜像内联审批**：给桌面端会话接 `PreToolUse` hook 或复用其 `cc-msg` 管道，让只读镜像也能在手机上直接审批，无需派生副本。
+3. **真同步里的更多控制**：探测管道是否还接受权限/中断类消息；或给会话装 hooks，让手机能在不派生副本的情况下审批。
 4. **子代理进度**：展示 `isSidechain` 事件 / `parent_tool_use_id` 嵌套步骤，以及上下文用量、模型切换。
+5. **浏览器客户端跟随设置**：把主题/思考显示也做成网页端可调（现在只在安卓 App 有设置界面）。

@@ -11,6 +11,7 @@
     <color name="extra_muted">#717574</color>
     <color name="accent">#20744A</color>
     <color name="accent_bright">#7CCBA0</color>
+    <color name="on_accent">#FFFFFF</color>
     <color name="destructive">#C64F43</color>
     <color name="ok">#6CB17B</color>
     <color name="warn">#C09664</color>
