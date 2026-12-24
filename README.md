@@ -42,7 +42,7 @@
   - 不接管的情况一律返回 `{}`（不做决策）：手机没连、hook 的 `session_id` 不是当前真同步的那个会话（比如桥接服务自己拉起的子进程、别的桌面会话）、等待手机超时（默认 5 分钟）——CLI 会照常弹出桌面端原生审批框。手机也可以点卡片上的「桌面端处理」主动把这次审批交还桌面端。
   - 手机端点击「允许 / 始终允许 / 拒绝 / 提交回答 / 批准并执行」分别对应 hook 决策的 `allow`（`updatedInput` 带上 AskUserQuestion 的 `answers`；「始终允许」带上 `permission_suggestions` 作为 `updatedPermissions`；批准 `ExitPlanMode` 时附加 `setMode: acceptEdits`）与 `deny`。
 - **中断**：管道接受带顶层 `priority:"now"` 的 user 帧——CLI 会立即中止正在生成的回合（结果为 `error_during_execution`），随后把这条消息作为 peer 消息送达并开启一个短回合。桥接服务发的文本是明确的停止指令（“请立即停止当前任务…只回复一句‘已停止’”），所以原会话会立刻停下并只回一句“已停止”。若此时正有一张等待手机的 hook 审批卡片，则改为回 `deny` + `interrupt:true`，直接结束这一轮。
-- **切换审批模式**：运行中的原会话的权限模式只存在于桌面端进程里，没有外部控制通道。桥接服务的做法是：手机选模式后，通过管道给原会话注入一条控制请求，让原会话里的 Claude 调用它自己的会话管理工具 `mcp__ccd_session_mgmt__set_session_permission_mode`（`session_id: "self"`）——和桌面端 UI 切换模式走的是同一个工具；如果桌面端要求确认（放宽权限的模式），会弹桌面端确认卡片。切换结果从转录里的 tool_use / tool_result 确认后更新手机上的模式标签；如果在下一次审批允许决策之前还没切成功，桥接服务会把 `setMode` 附在 hook 的 `updatedPermissions` 里顺带下发。
+- **切换审批模式**：运行中的原会话的权限模式只存在于桌面端进程里，管道（cc-msg）只能注入用户消息、没有改模式的控制帧。所以真同步下手机选的新模式先记为「待生效」：在下一次手机端批准（hook allow）时，桥接服务把 `updatedPermissions: [{type:"setMode", mode, destination:"session"}]` 附在 hook 决策里下发给 CLI；CLI 接受后转录里下一轮用户行会带上新的 `permissionMode`，手机标签随之更新。手机端会明确提示「待生效」，不会把标签提前显示成已切换；若桌面端拒绝（尤其是 `bypassPermissions`），到桌面端切换或点「续接副本」在手机子进程里直接切。**副本 / 历史续接 / 新会话**（本服务拉起的 CLI 子进程）走 stdio 控制协议 `set_permission_mode`，六种模式（默认审批 `default` / 自动判断 `auto` / 接受编辑 `acceptEdits` / 计划模式 `plan` / 不询问 `dontAsk` / 绕过权限 `bypassPermissions`）都能即时切换；子进程启动时带 `--allow-dangerously-skip-permissions`，否则 CLI 会拒绝切到 `bypassPermissions`。
 - 如果管道不可用（会话不是交互式、令牌读不到、连接失败），发送时会收到提示，可改用「续接副本」。
 
 ## 桌面端插件（随桌面端启动自动运行）
@@ -59,7 +59,7 @@ node plugin/install.mjs --port 8787 --token 123456
 
 1. 写配置 `~/.claude-remote/config.json`（`port` / `token` / `cwd` / `serverDir`）；
 2. `claude plugin marketplace add plugin/` + `claude plugin install remote-bridge@remote-bridge -y`（在 `~/.claude/settings.json` 的 `enabledPlugins` 里启用插件）；
-3. 往 `~/.claude/settings.json` 的 `hooks.PermissionRequest` 里追加/更新我们自己的那条 HTTP hook `http://127.0.0.1:<port>/hook/permission`（timeout 600）。**只增删自己的那一条**（按 URL 匹配），已有的其它 hook（比如 Clawd on Desk 的 `127.0.0.1:23333/permission`）原样保留；改之前会把原设置备份为 `settings.json.bak-claude-remote-<时间>`。
+3. 往 `~/.claude/settings.json` 的 `hooks.PermissionRequest` 里追加/更新我们自己的那条 HTTP hook `http://127.0.0.1:<port>/hook/permission`（timeout 600）。**只增删自己的那一条**（按 URL 匹配），已有的其它 hook（比如 Clawd on Desk 的 `127.0.0.1:23333/permission`）原样保留；改之前会把原设置备份为 `settings.json.bak-claude-remote-<时间>`。Windows 上如果检测到正在运行的 WSL 发行版，会对其中每个用户的 `~/.claude/settings.json` 做同样的幂等合并（`--no-wsl` 跳过）；WSL 设置文件里的 `env` 等其它字段不动，备份收紧为 600。
 
 卸载：`node plugin/install.mjs --uninstall`（移除 hook 并卸载插件，配置保留）。
 
@@ -113,6 +113,16 @@ cd /opt/claude-remote && node plugin/install.mjs --port 8787 --token 123456
 
 App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连过一次的主机会被记住，之后在 **设置 → 主机** 里点一下即可在本机（Windows）和 Debian 之间切换。
 
+### WSL（Debian 等）里的 Claude 会话
+
+桥接服务跑在 Windows 上时，会自动把**正在运行的 WSL 发行版**里的会话也列出来（不需要在 WSL 里另起服务）：
+
+- **发现**：通过 \wsl.localhost\<发行版>\home\<用户>\.claude 读取 WSL 里的 `sessions/` 注册表与 `projects/` 转录；进程存活看 \wsl.localhost\<发行版>\proc\<pid> 是否存在。列表里 WSL 的会话会带一个绿色的 `WSL · Debian` 小标签（App、网页、会话标题下都会显示）。
+- **真同步**：转录直接从 UNC 路径增量读取；发消息 / 中断时，Windows 的 Node 连不上 Linux 的 Unix socket，服务会把一小段中继脚本写到 WSL 的 `/tmp/claude-remote-wsl-relay.mjs`，用 `wsl.exe -d <发行版> -u <用户> -- node /tmp/...` 连上原会话的 cc-msg 管道发帧。令牌只经本机 stdin 传给中继，不出现在命令行里。
+- **续接 / 副本 / 新建**：选 WSL 的历史会话（或在「新建会话」里填 Linux 路径如 `/home/<user>/project`）时，服务用 `wsl.exe -d <发行版> -u <用户> --cd <Linux目录> -- node /tmp/claude-remote-wsl-launch.mjs <WSL 里的 claude> ...` 启动子进程：启动器读取 WSL 自己的 `~/.claude/settings.json` 的 `env` 块（API 网关 / 令牌 / 模型映射）合并进环境，所以和 WSL 里桌面端用的是同一套 API 配置；优先使用桌面端自带的 `~/.claude/remote/ccd-cli/` 最新版二进制。
+- **审批 hook**：安装脚本会把 PermissionRequest hook 同时写进 Windows 和 WSL 各用户（`--no-wsl` 可跳过）的 `~/.claude/settings.json`——只增删自己的那一条，其它字段（`env`、`sandbox`、`permissions`、别人的 hook）原样保留；每个文件先备份，WSL 里的备份会收紧为 600 权限。WSL 里正在运行的会话需要重启一次才会加载新 hook（新开的会话直接生效）。
+- **前提**：WSL 发行版处于运行状态（有进程在跑）；`wsl.exe` 可用；WSL 里有 `node`（Debian 自带或 `apt install nodejs`）。`/health` 里的 `wslHookInstalled` / `wslRoots` 可确认 hook 与根目录发现情况。
+
 ### 命令行参数
 
 | 参数 | 默认 | 说明 |
@@ -121,7 +131,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 | `--cwd` | 当前目录 | 手机新建会话时的默认工作目录 |
 | `--token` | 随机 6 位 | 手机端连接令牌 |
 | `--model` | 桌面端默认模型 | 手机新建/续接会话时传给 `claude --model`；不传则续接沿用原会话的模型 |
-| `--permission-mode` | `default` | 手机侧子进程的默认权限模式（`default`/`acceptEdits`/`plan`/`auto`…） |
+| `--permission-mode` | `default` | 手机侧子进程的默认权限模式（`default`/`auto`/`acceptEdits`/`plan`/`dontAsk`/`bypassPermissions`） |
 | `--session` | 不指定 | 启动后自动打开某个会话（把活动会话通过 `/ws` 共享给所有已连接设备） |
 | `--claude` | `claude` | claude 可执行文件路径（不在 PATH 时用） |
 | `--hook-wait` | `300000` | 真同步 hook 审批等待手机回答的最长时间（毫秒）；超时后把审批交还桌面端原生弹窗 |
@@ -133,7 +143,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 3. 进入**会话列表**：顶部「正在运行」是桌面端/终端会话（点开即真同步；右侧「续接」直接派生副本），下面是历史会话；右上角 ⚙ 进**设置**，＋ 新建会话。
 4. 对话页底部：
    - 真同步：输入框可用（提示“真同步到桌面端原会话”），底部提示条「真同步 · 消息 / 审批 / 中断作用于桌面端原会话」+「续接副本」按钮；运行中显示中断圆钮；左下角模式菜单可用（切换通过原会话自己的会话管理工具执行，见上）。
-   - 副本/历史/新会话：左下角审批模式选择（默认审批 / 自动判断 / 接受编辑 / 计划模式），运行中显示中断圆钮，发送圆钮。
+   - 副本/历史/新会话：左下角审批模式选择（默认审批 / 自动判断 / 接受编辑 / 计划模式 / 不询问 / 绕过权限），运行中显示中断圆钮，发送圆钮。
 5. 权限审批卡片（真同步走 hook，副本/历史/新会话走 stdin 控制协议，卡片样式相同）：
    - 普通工具：`允许` / `始终允许`（把本次 `permission_suggestions` 一并交给 CLI，后续同类操作不再询问）/ `拒绝`；真同步时多一个 `桌面端处理`（把这次审批交还桌面端原生弹窗）
    - `AskUserQuestion`：多问题用标签页切换，逐题点选选项或填写“其他回答”，再「提交回答」
@@ -179,8 +189,9 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
   - 审批依赖用户设置里的 `PermissionRequest` hook（`plugin/install.mjs` 安装）。没装 hook、或桌面端会话启动时没加载到它，原会话的审批就只在桌面端弹出（手机端看不到）；此时用「续接副本」。
   - `crossSessionInbound` 为 hold/refuse 时，经管道注入的消息可能被扣住或拒绝，此时原会话不会收到。
   - 中断是先立即中止当前回合、再让原会话接收一条“停止指令”消息（因此对话里会多一句“已停止”，不会继续原任务）；`priority:"now"` 不是纯粹的“无消息中断”。
-  - 切换审批模式是借原会话里的 Claude 调 `set_session_permission_mode` 完成的，属于“请求”：需要原会话空闲或当前回合尽快处理；切到放宽权限的模式（如自动判断）时桌面端可能要求确认；能否真正切过去取决于桌面端会话自己的限制（有 `set_mcp_permission_mode_override` 的会话可能拒绝）。自动模式下，hook 决策里附带的 `setMode` 可能被忽略，以转录里 tool_result 的最终结果为准。
+  - 真同步下切换审批模式是「待生效」：新模式在**下一次手机端批准的审批**里随 hook 决策的 `updatedPermissions(setMode)` 下发给原会话；如果一直不出现审批，模式不会变。`bypassPermissions` 这类放宽权限的切换可能被桌面端拒绝，需要到桌面端确认或改用「续接副本」。副本/历史/新会话的子进程模式切换是即时的。
   - 桌面端原会话如果正在运行一个很长的工具调用（如长命令），中断只能中止模型生成，不能强杀正在执行的工具。
+  - WSL 里的会话：需要 WSL 处于运行状态且 `wsl.exe` / `node` 可用；WSL 会话要重启一次才会加载新装的 PermissionRequest hook（否则审批只在桌面端弹出，手机端仍可看和发消息）；WSL 里如果只有某些用户装了 hook，以会话所属用户为准。
 - 只读镜像（找不到管道）不解析桌面端正在等待的权限气泡；需要手机审批请用真同步（需 hook）或「续接副本」。
 - 子代理（Task）内部的工具调用不单独展示（转录里 `isSidechain` 的行被过滤）；每个会话历史只保留最近 500 条事件回放；转录里的压缩摘要（`isCompactSummary`）不再被当成用户气泡显示。
 - 新会话/续接会话默认以 `default` 权限模式启动，桌面端原来的 `auto` 等模式不会继承（可在手机切换）。

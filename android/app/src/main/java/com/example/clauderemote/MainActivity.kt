@@ -124,9 +124,10 @@ class MainActivity : Activity() {
     private val toolRows = HashMap<String, LinearLayout>()
     private val permCards = HashMap<String, LinearLayout>()
     private val permActions = HashMap<String, FlowLayout>()
-    private val modes = listOf("default", "auto", "acceptEdits", "plan")
-    private val modeLabels = listOf("默认审批", "自动判断", "接受编辑", "计划模式")
-    private val modeMenuLabels = listOf("默认审批（每次询问）", "自动判断", "接受编辑", "计划模式")
+    // 与桌面端权限模式列表一致（顺序按桌面端菜单）：default / auto / acceptEdits / plan / dontAsk / bypassPermissions
+    private val modes = listOf("default", "auto", "acceptEdits", "plan", "dontAsk", "bypassPermissions")
+    private val modeLabels = listOf("默认审批", "自动判断", "接受编辑", "计划模式", "不询问", "绕过权限")
+    private val modeMenuLabels = listOf("默认审批（每次询问）", "自动判断（Auto）", "接受编辑", "计划模式", "不询问（Don't ask）", "绕过权限（Bypass permissions）")
     private var modeIndex = 0
     private var serverMode = "default"
 
@@ -601,6 +602,7 @@ class MainActivity : Activity() {
         }
         modes.forEachIndexed { i, m ->
             val selected = m == serverMode
+            val danger = m == "bypassPermissions"
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -613,11 +615,11 @@ class MainActivity : Activity() {
                     updateModeLabel(m)
                 }
             }
-            row.addView(closeable(text(modeMenuLabels[i], 14f, if (selected) color(R.color.text) else color(R.color.muted), medium = selected)), LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(closeable(text(modeMenuLabels[i], 14f, if (selected) color(R.color.text) else if (danger) color(R.color.err) else color(R.color.muted), medium = selected)), LinearLayout.LayoutParams(0, -2, 1f))
             if (selected) row.addView(icon(R.drawable.ic_check, 16, color(R.color.accent_bright)), lp(start = 10, width = 16, height = 16))
             card.addView(row, LinearLayout.LayoutParams(-1, dp(42)))
         }
-        val menuW = dp(220)
+        val menuW = dp(280)
         card.measure(
             View.MeasureSpec.makeMeasureSpec(menuW, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
@@ -752,7 +754,7 @@ class MainActivity : Activity() {
                 if (serverMode.isEmpty()) serverMode = "default"
                 modeIndex = modes.indexOf(serverMode).coerceAtLeast(0)
                 updateModeLabel(serverMode)
-                applySessionMeta(ev.optString("name", ""), ev.optString("cwd", ""), ev.optString("model", ""))
+                applySessionMeta(ev.optString("name", ""), ev.optString("cwd", ""), ev.optString("model", ""), ev.optString("env", ""))
                 applyComposerState(
                     readonly = ev.optBoolean("readonly", false),
                     live = ev.optBoolean("live", false),
@@ -781,7 +783,7 @@ class MainActivity : Activity() {
             }
             "session" -> {
                 if (ev.optString("session_id").isNotEmpty()) activeSid = ev.optString("session_id")
-                applySessionMeta(ev.optString("name", ""), ev.optString("cwd", ""), ev.optString("model", ""))
+                applySessionMeta(ev.optString("name", ""), ev.optString("cwd", ""), ev.optString("model", ""), ev.optString("env", ""))
                 val pm = ev.optString("permission_mode", "default")
                 serverMode = pm.ifEmpty { "default" }
                 modeIndex = modes.indexOf(serverMode).coerceAtLeast(0)
@@ -804,10 +806,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun applySessionMeta(name: String, cwd: String, model: String) {
+    private fun applySessionMeta(name: String, cwd: String, model: String, env: String = "") {
         titleText.text = if (name.isNotEmpty()) name else "Claude 会话"
         val m = if (model.isNotEmpty() && model != "null") " · $model" else ""
-        meta.text = shortCwd(cwd) + m
+        val e = if (env.isNotEmpty()) "$env · " else ""
+        meta.text = e + shortCwd(cwd) + m
     }
 
     /** 历史回放：delta 是累积文本而非增量，其他类型与实时相同。 */
@@ -1361,9 +1364,18 @@ class MainActivity : Activity() {
 
         val main = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val name = it.optString("name", "")
-        main.addView(closeable(text(if (name.isNotEmpty()) name else "会话 " + sid.take(8), 15f, color(R.color.text))).apply {
+        val env = it.optString("env", "")
+        val nameRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        nameRow.addView(closeable(text(if (name.isNotEmpty()) name else "会话 " + sid.take(8), 15f, color(R.color.text))).apply {
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END
-        }, lp(width = -1))
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        if (env.isNotEmpty()) {
+            nameRow.addView(text(env, 11f, color(R.color.accent_bright), medium = true).apply {
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                background = rounded(color(R.color.surface2), 6, dp(1), color(R.color.border_accent))
+            }, lp(start = 6, width = -2))
+        }
+        main.addView(nameRow, lp(width = -1))
         val subParts = ArrayList<String>()
         subParts.add(shortCwd(it.optString("cwd", "")))
         if (!live && it.optLong("updated_at", 0) > 0) subParts.add(ago(it.optLong("updated_at", 0)))

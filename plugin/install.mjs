@@ -89,17 +89,46 @@ function uninstallPlugin() {
 }
 
 // ---------- 3. PermissionRequest hook（只增删自己那一条） ----------
-function backupSettings() {
+// 支持多个目标设置文件：Windows 本机 ~/.claude/settings.json，以及运行中的 WSL 发行版里各用户
+// （\\wsl.localhost\<发行版>\home\<用户>\.claude\settings.json）——桌面端在 WSL 里跑的会话同样需要审批转发。
+// 每个文件先备份再写；只增删自己的那一条 hook，其它字段（env / sandbox / permissions / 别人的 hook）原样保留，
+// 绝不打印文件内容（WSL 的 settings.json 里可能有 API 令牌）。
+function wslSettingsTargets() {
+  if (process.platform !== 'win32' || argv.includes('--no-wsl')) return [];
+  const targets = [];
   try {
-    if (!fs.existsSync(SETTINGS)) return '';
-    const bak = SETTINGS + '.bak-claude-remote-' + new Date().toISOString().replace(/[:.]/g, '-');
-    fs.copyFileSync(SETTINGS, bak);
+    const r = spawnSync('wsl.exe', ['-l', '--running', '-q'], { timeout: 4000, windowsHide: true });
+    const out = r && r.stdout ? r.stdout.toString('utf16le').replace(/\u0000/g, '') : '';
+    for (const distro of out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+      if (/^docker-desktop/i.test(distro)) continue;
+      const base = '//wsl.localhost/' + distro;
+      let users = [];
+      try { users = fs.readdirSync(base + '/home'); } catch { continue; }
+      const homes = users.map((u) => ({ user: u, home: '/home/' + u })).concat([{ user: 'root', home: '/root' }]);
+      for (const h of homes) {
+        try { if (!fs.statSync(base + h.home + '/.claude').isDirectory()) continue; } catch { continue; }
+        targets.push({ label: `WSL ${distro} (${h.user})`, file: base + h.home + '/.claude/settings.json', distro, user: h.user, linuxFile: h.home + '/.claude/settings.json' });
+      }
+    }
+  } catch { /* 没有 WSL 或 wsl.exe 不可用 */ }
+  return targets;
+}
+
+function backupSettings(file, target) {
+  try {
+    if (!fs.existsSync(file)) return '';
+    const bak = file + '.bak-claude-remote-' + new Date().toISOString().replace(/[:.]/g, '-');
+    fs.copyFileSync(file, bak);
+    // WSL 里的设置文件含令牌（权限 600）：备份也要收紧权限，Windows 侧 chmod 对 DrvFs 无效，用 wsl.exe 改
+    if (target && target.distro) {
+      const linuxBak = target.linuxFile + '.bak-claude-remote-' + bak.split('.bak-claude-remote-')[1];
+      spawnSync('wsl.exe', ['-d', target.distro, '-u', target.user, '--', 'chmod', '600', linuxBak], { timeout: 4000, windowsHide: true });
+    }
     return bak;
   } catch { return ''; }
 }
 
-function installHook(port) {
-  const settings = readJson(SETTINGS) || {};
+function mergeHook(settings, port) {
   if (!settings.hooks || typeof settings.hooks !== 'object') settings.hooks = {};
   const arr = Array.isArray(settings.hooks.PermissionRequest) ? settings.hooks.PermissionRequest : [];
   const url = `http://127.0.0.1:${port}/hook/permission`;
@@ -115,35 +144,50 @@ function installHook(port) {
   }
   if (!found) cleaned.push({ matcher: '', hooks: [{ type: 'http', url, timeout: 600 }] });
   settings.hooks.PermissionRequest = cleaned;
-  const bak = backupSettings();
-  writeJson(SETTINGS, settings);
-  log('已写入 PermissionRequest hook →', url, bak ? `（原设置备份: ${path.basename(bak)}）` : '');
+  return url;
+}
+
+function hasOurs(file) {
+  const settings = readJson(file);
+  const arr = (settings && settings.hooks && Array.isArray(settings.hooks.PermissionRequest)) ? settings.hooks.PermissionRequest : [];
+  return arr.some((e) => e && Array.isArray(e.hooks) && e.hooks.some((h) => h && h.type === 'http' && HOOK_URL_RE.test(String(h.url || ''))));
+}
+
+function installHook(port) {
+  const targets = [{ label: '本机', file: SETTINGS }, ...wslSettingsTargets()];
+  for (const t of targets) {
+    const settings = readJson(t.file) || {};
+    const url = mergeHook(settings, port);
+    const bak = backupSettings(t.file, t);
+    writeJson(t.file, settings);
+    log(`已写入 PermissionRequest hook [${t.label}] →`, url, bak ? `（原设置备份: ${path.basename(bak)}）` : '');
+  }
 }
 
 function removeHook() {
-  const settings = readJson(SETTINGS);
-  if (!settings || !settings.hooks || !Array.isArray(settings.hooks.PermissionRequest)) return;
-  const before = settings.hooks.PermissionRequest.length;
-  const arr = [];
-  for (const entry of settings.hooks.PermissionRequest) {
-    if (!entry || typeof entry !== 'object' || !Array.isArray(entry.hooks)) { arr.push(entry); continue; }
-    const kept = entry.hooks.filter((h) => !(h && h.type === 'http' && HOOK_URL_RE.test(String(h.url || ''))));
-    if (kept.length === entry.hooks.length) arr.push(entry);
-    else if (kept.length) arr.push({ ...entry, hooks: kept });
+  for (const t of [{ label: '本机', file: SETTINGS }, ...wslSettingsTargets()]) {
+    const settings = readJson(t.file);
+    if (!settings || !settings.hooks || !Array.isArray(settings.hooks.PermissionRequest)) continue;
+    const before = settings.hooks.PermissionRequest.length;
+    const arr = [];
+    for (const entry of settings.hooks.PermissionRequest) {
+      if (!entry || typeof entry !== 'object' || !Array.isArray(entry.hooks)) { arr.push(entry); continue; }
+      const kept = entry.hooks.filter((h) => !(h && h.type === 'http' && HOOK_URL_RE.test(String(h.url || ''))));
+      if (kept.length === entry.hooks.length) arr.push(entry);
+      else if (kept.length) arr.push({ ...entry, hooks: kept });
+    }
+    settings.hooks.PermissionRequest = arr;
+    if (arr.length === 0) delete settings.hooks.PermissionRequest;
+    if (arr.length !== before) { const bak = backupSettings(t.file, t); writeJson(t.file, settings); log(`已移除 PermissionRequest hook [${t.label}]`, bak ? `（备份: ${path.basename(bak)}）` : ''); }
   }
-  settings.hooks.PermissionRequest = arr;
-  if (arr.length === 0) delete settings.hooks.PermissionRequest;
-  if (arr.length !== before) { const bak = backupSettings(); writeJson(SETTINGS, settings); log('已移除 PermissionRequest hook', bak ? `（备份: ${path.basename(bak)}）` : ''); }
 }
 
 function status(cfg) {
-  const settings = readJson(SETTINGS) || {};
-  const arr = (settings.hooks && settings.hooks.PermissionRequest) || [];
-  const ours = arr.some((e) => e && Array.isArray(e.hooks) && e.hooks.some((h) => h && h.type === 'http' && HOOK_URL_RE.test(String(h.url || ''))));
   const inst = pluginInstalled();
   log('配置:', CONF_FILE, '| 端口', cfg.port);
   log('插件', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`, ':', inst ? '已启用' : '未启用');
-  log('PermissionRequest hook:', ours ? '已安装' : '未安装');
+  log('PermissionRequest hook [本机]:', hasOurs(SETTINGS) ? '已安装' : '未安装');
+  for (const t of wslSettingsTargets()) log(`PermissionRequest hook [${t.label}]:`, hasOurs(t.file) ? '已安装' : '未安装');
   log('下一步：重启 Claude 桌面端（或新开一个会话）后生效；手机端连接 ws://<本机IP>:' + cfg.port + '/ws');
 }
 

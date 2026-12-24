@@ -209,6 +209,8 @@
             <option value="auto">审批 · 自动判断</option>
             <option value="acceptEdits">审批 · 接受编辑</option>
             <option value="plan">审批 · 计划模式</option>
+            <option value="dontAsk">审批 · 不询问</option>
+            <option value="bypassPermissions">审批 · 绕过权限</option>
           </select>
           <span class="sp"></span>
           <button class="disc" id="int" title="中断"><svg class="i"><use href="#i-stop"/></svg></button>
@@ -267,7 +269,7 @@ function renderSessions(ev) {
     if (live) { const b = el('span', 'badge' + (busy ? ' busy' : '')); glyph.appendChild(b); }
     row.appendChild(glyph);
     const main = el('div', 'main');
-    main.appendChild(el('div', 'name', it.name || ('会话 ' + String(it.session_id).slice(0, 8))));
+    main.appendChild(el('div', 'name', (it.env ? '[' + it.env + '] ' : '') + (it.name || ('会话 ' + String(it.session_id).slice(0, 8)))));
     const subParts = [shortCwd(it.cwd)];
     if (!live && it.updated_at) subParts.push(ago(it.updated_at));
     if (live) subParts.push(isRemote ? (busy ? '手机控制中 · 运行' : '手机控制中') : (busy ? '运行中' : '空闲'));
@@ -294,7 +296,7 @@ function applyAttached(ev) {
   $('#msgs').textContent = ''; perms.clear();
   show('#chatView');
   $('#title').textContent = ev.name || 'Claude 远程';
-  $('#meta').textContent = shortCwd(ev.cwd) + (ev.model ? ' · ' + ev.model : '');
+  $('#meta').textContent = (ev.env ? ev.env + ' · ' : '') + shortCwd(ev.cwd) + (ev.model ? ' · ' + ev.model : '');
   setStatus(ev.busy ? 'busy' : 'ready');
   $('#mode').value = ev.permission_mode || 'default';
   $('#mode').style.display = canSetMode ? '' : 'none';
@@ -437,7 +439,7 @@ function render(ev, replay) {
     case 'session':
       if (ev.session_id) activeSid = ev.session_id;
       $('#title').textContent = ev.name || 'Claude 远程';
-      $('#meta').textContent = shortCwd(ev.cwd) + (ev.model ? ' · ' + ev.model : '');
+      $('#meta').textContent = (ev.env ? ev.env + ' · ' : '') + shortCwd(ev.cwd) + (ev.model ? ' · ' + ev.model : '');
       if (ev.permission_mode) $('#mode').value = ev.permission_mode;
       break;
     case 'status':
