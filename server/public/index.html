@@ -100,7 +100,29 @@
   .urow .att { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--muted); background:var(--surface2); border:1px solid var(--border); border-radius:8px; padding:3px 8px; }
   .urow .att svg { width:13px; height:13px; }
   .urow .bubble { background:linear-gradient(135deg, var(--surface3), #323a49); color:var(--fg); border-radius:16px; border-top-right-radius:4px; padding:10px 14px; max-width:86%; white-space:pre-wrap; word-break:break-word; font-size:15px; line-height:1.45; }
-  .arow { margin:8px 0; color:var(--fg); white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; font-size:15px; line-height:1.55; user-select:text; animation:rise .2s ease-out; }
+  .arow { margin:8px 0; color:var(--fg); white-space:normal; overflow-wrap:anywhere; word-break:break-word; font-size:15px; line-height:1.55; user-select:text; animation:rise .2s ease-out; }
+  /* markdown 渲染（.arow 助手正文 / .sc-msg .a 旁聊回答） */
+  .arow p, .sc-msg .a p { margin:0 0 8px; }
+  .arow p:last-child, .sc-msg .a p:last-child { margin-bottom:0; }
+  .arow h1,.arow h2,.arow h3,.arow h4,.arow h5,.arow h6, .sc-msg .a h1,.sc-msg .a h2,.sc-msg .a h3,.sc-msg .a h4 { margin:12px 0 6px; line-height:1.35; font-weight:700; }
+  .arow h1, .sc-msg .a h1 { font-size:1.45em; }
+  .arow h2, .sc-msg .a h2 { font-size:1.3em; }
+  .arow h3, .sc-msg .a h3 { font-size:1.16em; }
+  .arow h4, .sc-msg .a h4 { font-size:1.06em; }
+  .arow h5, .arow h6 { font-size:1em; }
+  .arow code, .sc-msg .a code { font-family:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace; font-size:.9em; background:var(--surface2); color:var(--fg); padding:1px 5px; border-radius:5px; }
+  .arow pre, .sc-msg .a pre { background:var(--surface2); border:1px solid var(--border); border-radius:10px; padding:10px 12px; overflow-x:auto; margin:8px 0; }
+  .arow pre code, .sc-msg .a pre code { background:none; padding:0; font-size:12.5px; line-height:1.5; white-space:pre; }
+  .arow ul, .arow ol, .sc-msg .a ul, .sc-msg .a ol { margin:4px 0 8px; padding-left:22px; }
+  .arow li, .sc-msg .a li { margin:2px 0; }
+  .arow blockquote, .sc-msg .a blockquote { margin:8px 0; padding:2px 0 2px 12px; border-left:3px solid var(--surface3); color:var(--muted); }
+  .arow hr, .sc-msg .a hr { border:none; border-top:1px solid var(--border); margin:12px 0; }
+  .arow a, .sc-msg .a a { color:var(--accent-bright); text-decoration:underline; text-underline-offset:2px; }
+  .arow .mdlink, .sc-msg .a .mdlink { color:var(--accent-bright); border-bottom:1px dashed var(--accent); cursor:help; }
+  .arow table, .sc-msg .a table { border-collapse:collapse; margin:8px 0; font-size:13px; display:block; overflow-x:auto; max-width:100%; }
+  .arow th,.arow td, .sc-msg .a th,.sc-msg .a td { border:1px solid var(--border); padding:4px 8px; text-align:left; }
+  .arow th, .sc-msg .a th { background:var(--surface2); font-weight:600; }
+
   .think { margin:6px 0; padding:2px 0 2px 12px; border-left:2px solid var(--surface3); color:var(--muted); font-size:13px; white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; }
   .tool { margin:2px 0; border-radius:10px; transition:background .12s; }
   .tool .thead { display:flex; gap:8px; align-items:center; color:var(--muted); font-size:13px; padding:7px 8px; cursor:pointer; border-radius:10px; user-select:none; }
@@ -115,6 +137,21 @@
   .tool .tlabel { color:var(--extra); font-size:11px; font-weight:600; margin:6px 0 4px; }
   .tool .tinput, .tool .tres { color:var(--muted); font:12px/1.55 ui-monospace,Consolas,monospace; white-space:pre-wrap; overflow-wrap:anywhere; background:var(--surface0); border:1px solid var(--border); border-radius:8px; padding:8px 10px; max-height:280px; overflow:auto; user-select:text; }
   .tool.err .tres { color:var(--err); }
+  /* 连续工具调用组：默认只留一行（图标 + 总次数 + 各工具次数 + 出错数 + 箭头），点开整组展开 */
+  .tgroup { margin:2px 0; }
+  .tgroup .ghead { display:none; gap:8px; align-items:center; color:var(--muted); font-size:13px; padding:7px 8px; cursor:pointer; border-radius:10px; user-select:none; animation:fadeIn .16s ease-out; }
+  .tgroup.merged .ghead { display:flex; }
+  .tgroup .ghead:hover { background:var(--hover); }
+  .tgroup .ghead .glead { width:20px; height:20px; border-radius:50%; background:var(--surface2); display:grid; place-items:center; flex:none; }
+  .tgroup .ghead .glead svg { width:11px; height:11px; color:var(--muted); }
+  .tgroup .gcount { color:var(--fg); font-weight:600; flex:none; }
+  .tgroup .gparts { color:var(--muted); min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+  .tgroup .gerr { color:var(--err); flex:none; }
+  .tgroup .gchev { width:13px; height:13px; color:var(--extra); transition:transform .16s; flex:none; }
+  .tgroup.open .ghead .gchev { transform:rotate(180deg); }
+  .tgroup .gbody { display:block; }
+  .tgroup.merged .gbody { display:none; padding-left:26px; }
+  .tgroup.merged.open .gbody { display:block; animation:fadeIn .16s ease-out; }
   .turnmeta { display:flex; align-items:center; gap:12px; color:var(--muted); font-size:12px; margin:10px 0 4px; }
   .sys { align-self:center; color:var(--muted); font-size:12px; margin:8px 0; text-align:center; animation:fadeIn .2s; }
   .sys.err { color:var(--err); }
@@ -228,7 +265,7 @@
   .commit span { font:11px ui-monospace,Consolas,monospace; color:var(--extra); }
   .sc-msg { margin:10px 0; animation:rise .2s ease-out; }
   .sc-msg .q { background:linear-gradient(135deg, var(--surface3), #323a49); border-radius:14px 14px 4px 14px; padding:9px 12px; font-size:14px; white-space:pre-wrap; word-break:break-word; }
-  .sc-msg .a { margin-top:6px; padding:2px 4px; font-size:14px; white-space:pre-wrap; word-break:break-word; line-height:1.55; user-select:text; }
+  .sc-msg .a { margin-top:6px; padding:2px 4px; font-size:14px; white-space:normal; overflow-wrap:anywhere; word-break:break-word; line-height:1.55; user-select:text; }
   .sc-msg .a.err { color:var(--err); }
   .sc-input { display:flex; align-items:center; gap:6px; background:var(--surface2); border:1px solid var(--border); border-radius:22px; padding:4px 4px 4px 12px; margin-top:12px; }
   .sc-input input { flex:1; background:transparent; border:none; outline:none; color:var(--fg); font:inherit; font-size:14px; padding:8px 0; }
@@ -390,14 +427,136 @@ const ic = (name, cls = 'i') => `<svg class="${cls}"><use href="#i-${name}"/></s
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const EFF = { low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra', max: 'Max' };
 
+/* -------------------- Markdown → HTML（轻量、先转义再套格式） -------------------- */
+function mdEmph(s) {
+  s = s.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+  s = s.replace(/(^|[^\w*])\*(?!\s)([^*\n]+?)\*(?![\w*])/g, '$1<em>$2</em>');
+  return s;
+}
+function mdInline(raw) {
+  let s = esc(raw);
+  const codes = [];
+  s = s.replace(/`([^`]+)`/g, (m, c) => { codes.push(c); return '\u0000' + (codes.length - 1) + '\u0000'; });
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, url) => {
+    const u = url.replace(/&amp;/g, '&');
+    if (/^(https?:|mailto:)/i.test(u)) return `<a href="${url}" target="_blank" rel="noopener noreferrer">${mdEmph(label)}</a>`;
+    return `<span class="mdlink" title="${url}">${mdEmph(label)}</span>`;
+  });
+  s = s.replace(/(^|[\s(])((?:https?:\/\/)[^\s<)"']+)/g, (m, pre, url) => `${pre}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
+  s = mdEmph(s);
+  s = s.replace(/\u0000(\d+)\u0000/g, (m, i) => `<code>${codes[+i]}</code>`);
+  return s;
+}
+function mdCells(line) {
+  let t = line.trim();
+  if (t.startsWith('|')) t = t.slice(1);
+  if (t.endsWith('|')) t = t.slice(0, -1);
+  const cells = []; let cur = '', inCode = false;
+  for (const ch of t) {
+    if (ch === '`') inCode = !inCode;
+    if (ch === '|' && !inCode) { cells.push(cur.trim()); cur = ''; } else cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+function mdToHtml(src) {
+  const lines = String(src == null ? '' : src).replace(/\r\n?/g, '\n').split('\n');
+  const out = [];
+  let para = [];
+  let list = null;   // { tag, items: [] }
+  const flushPara = () => { if (para.length) { out.push('<p>' + para.map(mdInline).join('<br>') + '</p>'); para = []; } };
+  const flushList = () => { if (list) { out.push(`<${list.tag}>` + list.items.map(it => `<li>${it}</li>`).join('') + `</${list.tag}>`); list = null; } };
+  const isBlockStart = (l, idx) => {
+    const t = l.trim();
+    return /^(`{3,}|~{3,})/.test(t) || /^#{1,6}\s+/.test(t) || /^([-*_])(\s*\1){2,}\s*$/.test(t) ||
+      /^>\s?/.test(t) || /^[-*+]\s+/.test(t) || /^\d{1,9}[.)]\s+/.test(t) ||
+      (t.includes('|') && idx + 1 < lines.length && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$/.test(lines[idx + 1]));
+  };
+  let i = 0;
+  while (i < lines.length) {
+    const raw = lines[i], t = raw.trim();
+    const fm = t.match(/^(`{3,}|~{3,})\s*([^`\s]*)\s*$/);
+    if (fm) {
+      flushPara(); flushList();
+      const ch = fm[1][0], flen = fm[1].length, buf = [];
+      i++;
+      while (i < lines.length) {
+        const l2 = lines[i].trim();
+        if (l2.length >= flen && [...l2].every(c => c === ch)) { i++; break; }
+        buf.push(lines[i]); i++;
+      }
+      out.push('<pre><code>' + esc(buf.join('\n')) + '</code></pre>');
+      continue;
+    }
+    if (!t) { flushPara(); flushList(); i++; continue; }
+    const hm = t.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/);
+    if (hm) { flushPara(); flushList(); const lv = Math.min(hm[1].length, 4); out.push(`<h${lv}>${mdInline(hm[2])}</h${lv}>`); i++; continue; }
+    if (/^([-*_])(\s*\1){2,}\s*$/.test(t)) { flushPara(); flushList(); out.push('<hr>'); i++; continue; }
+    if (/^>\s?/.test(t)) {
+      flushPara(); flushList();
+      const buf = [];
+      while (i < lines.length && /^\s*>\s?/.test(lines[i])) { buf.push(mdInline(lines[i].replace(/^\s*>\s?/, ''))); i++; }
+      out.push('<blockquote>' + buf.join('<br>') + '</blockquote>');
+      continue;
+    }
+    if (t.includes('|') && i + 1 < lines.length && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$/.test(lines[i + 1])) {
+      flushPara(); flushList();
+      const head = mdCells(lines[i]); i += 2;
+      let html = '<table><thead><tr>' + head.map(c => `<th>${mdInline(c)}</th>`).join('') + '</tr></thead><tbody>';
+      while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
+        const cells = mdCells(lines[i]);
+        html += '<tr>' + cells.map(c => `<td>${mdInline(c)}</td>`).join('') + '</tr>';
+        i++;
+      }
+      out.push(html + '</tbody></table>');
+      continue;
+    }
+    const um = raw.match(/^(\s*)[-*+]\s+(.*)$/);
+    const om = raw.match(/^(\s*)(\d{1,9})[.)]\s+(.*)$/);
+    if (um || om) {
+      flushPara();
+      const ordered = !!om;
+      const tag = ordered ? 'ol' : 'ul';
+      if (list && list.tag !== tag) flushList();
+      if (!list) list = { tag, items: [] };
+      const indent = (om ? om[1] : um[1]).replace(/\t/g, '  ').length;
+      const level = Math.min(Math.floor(indent / 2), 3);
+      let content = om ? om[3] : um[2];
+      let bullet = '';
+      if (ordered) bullet = om[2] + '. ';
+      else {
+        const tm = content.match(/^\[([ xX])\]\s+(.*)$/);
+        if (tm) { bullet = tm[1].toLowerCase() === 'x' ? '☑ ' : '☐ '; content = tm[2]; }
+        else bullet = level === 0 ? '' : '';
+      }
+      const prefix = level > 0 ? `<span style="display:inline-block;width:${level * 14}px"></span>` : '';
+      list.items.push(prefix + (ordered ? '' : '') + mdInline(content));
+      i++;
+      continue;
+    }
+    if (list) flushList();
+    para.push(t);
+    i++;
+  }
+  flushPara(); flushList();
+  return out.join('');
+}
+function mdSet(el, raw) { el.innerHTML = mdToHtml(raw); }
+
+
 function sendObj(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
 function show(view) { for (const id of ['#login', '#listView', '#chatView']) $(id).classList.toggle('hidden', id !== view); }
 function setStatus(state) { $('#dot').className = 'dot ' + (state === 'busy' || state === 'starting' ? 'busy' : state === 'ready' ? 'on' : ''); }
 function scroll() { const m = $('#msgs'); m.scrollTop = m.scrollHeight; }
 function add(el) { $('#msgs').appendChild(el); scroll(); return el; }
 function el(tag, cls, text) { const d = document.createElement(tag); if (cls) d.className = cls; if (text != null) d.textContent = text; return d; }
-function sys(text, cls) { return add(el('div', 'sys' + (cls ? ' ' + cls : ''), text)); }
-function endStream() { cur = null; }
+function sys(text, cls) { if (typeof closeToolGroup === 'function') closeToolGroup(); return add(el('div', 'sys' + (cls ? ' ' + cls : ''), text)); }
+function endStream() {
+  if (cur && cur.kind === 'text' && cur.raw != null) { if (cur.timer) { clearTimeout(cur.timer); cur.timer = 0; } mdSet(cur.el, cur.raw); }
+  cur = null;
+}
 function shortCwd(c) { const p = String(c || '').split(/[\\/]/).filter(Boolean); return p.length >= 2 ? '…/' + p.slice(-2).join('/') : String(c || ''); }
 function baseName(p) { const p2 = String(p || '').split(/[\\/]/).filter(Boolean); return p2.length ? p2[p2.length - 1] : String(p || ''); }
 function ago(ms) {
@@ -682,7 +841,9 @@ function renderPanel() {
         const m = el('div', 'sc-msg');
         m.appendChild(el('div', 'q', h2.question));
         const a = h2.answer || (h2.error ? '（失败：' + h2.error + '）' : '…');
-        const ae = el('div', 'a' + (!h2.answer && h2.error ? ' err' : ''), a); m.appendChild(ae);
+        const ae = el('div', 'a' + (!h2.answer && h2.error ? ' err' : ''));
+        if (h2.answer) ae.innerHTML = mdToHtml(h2.answer); else ae.textContent = a;
+        m.appendChild(ae);
         box.appendChild(m);
       }
       box.scrollIntoView && box.lastChild && box.lastChild.scrollIntoView({ block: 'nearest' });
@@ -772,7 +933,7 @@ window.addEventListener('paste', e => {
 /* -------------------- 权限卡片 -------------------- */
 function renderPerm(ev) {
   if (perms.has(ev.request_id)) return;
-  endStream();
+  endStream(); closeToolGroup();
   const card = el('div', 'perm');
   const finish = (html) => {
     const btns = card.querySelector('.pactions'); const qbtn = card.querySelector('.qbtns');
@@ -880,6 +1041,16 @@ function toolIcon(name) {
   return 'file';
 }
 const toolEls = new Map(); let lastToolKey = '';
+let toolGroup = null;   // 连续工具调用组（见 addTool）
+function prettyTool(name) { return name && name.startsWith('mcp__') ? name.slice(5).replace(/__/g, '/') : (name || ''); }
+function closeToolGroup() { toolGroup = null; }
+function refreshGroupHead(g) {
+  const parts = [...g.parts.entries()].map(([k, v]) => `${prettyTool(k)} ×${v}`).join(' · ');
+  g.countEl.textContent = `${g.count} 次工具调用`;
+  g.partsEl.textContent = parts;
+  g.errEl.textContent = g.errs > 0 ? `✗ ${g.errs} 处出错` : '';
+  g.errEl.style.display = g.errs > 0 ? '' : 'none';
+}
 function addTool(ev) {
   const d = el('div', 'tool'); const key = ev.id || ('tu' + Math.random().toString(36).slice(2, 9));
   d.dataset.id = key; lastToolKey = key; toolEls.set(key, d);
@@ -887,7 +1058,31 @@ function addTool(ev) {
     <div class="tbody"><div class="tlabel" style="display:none">输入</div><div class="tinput" style="display:none"></div><div class="tlabel" style="display:none">输出</div><div class="tres" style="display:none"></div></div>`;
   d.querySelector('.thead').onclick = () => { d.classList.toggle('open'); };
   setToolInput(d, ev.input || '');
-  return add(d);
+  let g = toolGroup;
+  if (!g) {
+    g = { root: el('div', 'tgroup'), count: 0, parts: new Map(), errs: 0 };
+    g.root.innerHTML = `<div class="ghead"><span class="glead">${ic('terminal')}</span><span class="gcount"></span><span class="gparts"></span><span class="gerr" style="display:none"></span>${ic('chev-d', 'i gchev')}</div><div class="gbody"></div>`;
+    g.countEl = g.root.querySelector('.gcount'); g.partsEl = g.root.querySelector('.gparts'); g.errEl = g.root.querySelector('.gerr');
+    g.body = g.root.querySelector('.gbody');
+    g.root.querySelector('.ghead').onclick = () => { g.root.classList.toggle('open'); };
+    toolGroup = g;
+    $('#msgs').appendChild(g.root);
+  }
+  g.body.appendChild(d);
+  d._tg = g;
+  g.count++;
+  const nm = ev.name || '';
+  g.parts.set(nm, (g.parts.get(nm) || 0) + 1);
+  if (g.count === 1) { g.root.classList.remove('merged', 'open'); }
+  else if (g.count === 2) {
+    // 第二个工具到来 → 整组默认收成一行
+    g.root.classList.add('merged');
+    g.root.classList.remove('open');
+    g.body.querySelectorAll('.tool.open').forEach(x => x.classList.remove('open'));
+  }
+  refreshGroupHead(g);
+  scroll();
+  return d;
 }
 function setToolInput(d, input) { if (!input) return; const t = d.querySelector('.tinput'); t.style.display = ''; t.previousElementSibling.style.display = ''; t.textContent = input; }
 function setToolResult(d, isError, text) { d.classList.toggle('err', !!isError); const r = d.querySelector('.tres'); r.style.display = ''; r.previousElementSibling.style.display = ''; r.textContent = text || ''; }
@@ -897,7 +1092,7 @@ function applyAttached(ev) {
   writable = ev.writable != null ? !!ev.writable : !readonly;
   const canInterrupt = ev.can_interrupt != null ? !!ev.can_interrupt : !readonly;
   const canSetMode = ev.can_set_mode != null ? !!ev.can_set_mode : !readonly;
-  activeSid = ev.session_id || null; endStream(); toolEls.clear(); lastToolKey = '';
+  activeSid = ev.session_id || null; endStream(); toolEls.clear(); lastToolKey = ''; toolGroup = null;
   M = {
     name: ev.name || '', cwd: ev.cwd || '', env: ev.env || '', model: ev.model || '', modelName: ev.model_name || '', effort: ev.effort || '', ultracode: !!ev.ultracode,
     pinned: !!ev.pinned, archived: !!ev.archived, project: ev.project || '', groupId: ev.group_id || '', groupName: ev.group_name || '',
@@ -946,7 +1141,7 @@ function render(ev, replay) {
       S.projects = ev.items || [];
       break;
     case 'attached': applyAttached(ev); break;
-    case 'history': endStream(); toolEls.clear(); for (const item of ev.items || []) render(item, true); scroll(); break;
+    case 'history': endStream(); toolEls.clear(); lastToolKey = ''; toolGroup = null; for (const item of ev.items || []) render(item, true); scroll(); break;
     case 'session':
       if (ev.session_id) activeSid = ev.session_id;
       if (ev.name != null && ev.name !== '') M.name = ev.name;
@@ -963,7 +1158,7 @@ function render(ev, replay) {
       if (ev.state === 'exited') { endStream(); sys('Claude 进程已退出' + (ev.code != null ? ' (code ' + ev.code + ')' : '')); }
       break;
     case 'user': {
-      endStream();
+      endStream(); closeToolGroup();
       const row = el('div', 'urow');
       if ((ev.attachments || []).length) {
         const atts = el('div', 'atts');
@@ -975,18 +1170,27 @@ function render(ev, replay) {
     }
     case 'delta': {
       if (ev.kind === 'thinking') {
-        if (!cur || cur.kind !== 'thinking') { const d = el('div', 'think'); cur = { kind: 'thinking', el: add(d) }; }
+        if (!cur || cur.kind !== 'thinking') { closeToolGroup(); const d = el('div', 'think'); cur = { kind: 'thinking', el: add(d) }; }
         cur.el.textContent = replay ? ('思考 · ' + ev.text) : (cur.el.textContent ? cur.el.textContent + ev.text : '思考 · ' + ev.text);
       } else {
-        if (!cur || cur.kind !== 'text') { cur = { kind: 'text', el: add(el('div', 'arow')) }; }
-        cur.el.textContent = replay ? ev.text : (cur.el.textContent + ev.text);
+        if (!cur || cur.kind !== 'text') { closeToolGroup(); cur = { kind: 'text', el: add(el('div', 'arow')), raw: '' }; }
+        cur.raw = replay ? ev.text : (cur.raw + ev.text);
+        if (replay) { mdSet(cur.el, cur.raw); }
+        else if (!cur.timer) {
+          const c = cur;
+          c.timer = setTimeout(() => { c.timer = 0; mdSet(c.el, c.raw); scroll(); }, 50);
+        }
       }
       scroll(); break;
     }
     case 'tool_use': { endStream(); addTool(ev); break; }
     case 'tool_result': {
       const target = (ev.tool_use_id && toolEls.get(ev.tool_use_id)) || toolEls.get(lastToolKey);
-      if (target) { const text = ev.full || ev.preview || ''; setToolResult(target, ev.is_error, text + (ev.truncated && !ev.full ? ' …' : '')); }
+      if (target) {
+        const text = ev.full || ev.preview || '';
+        setToolResult(target, ev.is_error, text + (ev.truncated && !ev.full ? ' …' : ''));
+        if (ev.is_error && target._tg && !target._errCounted) { target._errCounted = true; target._tg.errs++; refreshGroupHead(target._tg); }
+      }
       scroll(); break;
     }
     case 'permission_request': renderPerm(ev); break;
@@ -998,7 +1202,7 @@ function render(ev, replay) {
       break;
     }
     case 'turn_end': {
-      endStream();
+      endStream(); closeToolGroup();
       const parts = [];
       if (ev.cost_usd != null) parts.push(`$${ev.cost_usd.toFixed(4)}`);
       if (ev.duration_ms != null) parts.push(`${(ev.duration_ms / 1000).toFixed(1)}s`);

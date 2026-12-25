@@ -186,14 +186,16 @@ class MainActivity : Activity() {
 
     // 流式累积
     private var textBubble: TextView? = null
+    private val textRaw = StringBuilder()   // 正文原始 Markdown（渲染成 Spannable 之前的文本）
+    private var textLastRender = 0L
     private var thinkText: TextView? = null
     private var thinkRow: LinearLayout? = null
     private var lastToolId: String = ""
-    private val toolResults = HashMap<String, TextView>()
-    private val toolRows = HashMap<String, LinearLayout>()
     private val toolViews = HashMap<String, ToolRow>()
     private val permCards = HashMap<String, LinearLayout>()
     private val permActions = HashMap<String, FlowLayout>()
+    // 连续工具调用分组：一段没有正文隔开的工具调用收成一个折叠组，默认只留一行（见 ToolGroup）
+    private var toolGroup: ToolGroup? = null
 
     /** 可折叠的工具调用行：头部单行（图标 + 名称 + 摘要 + 箭头），点开显示输入/输出全文。 */
     private inner class ToolRow(val id: String, val root: LinearLayout, val head: LinearLayout, val arrow: ImageView, val body: LinearLayout, val inputView: TextView, val resultView: TextView, val resultLabel: TextView) {
@@ -202,6 +204,8 @@ class MainActivity : Activity() {
         var result = ""
         var isError = false
         var hasResult = false
+        var toolName = ""
+        var group: ToolGroup? = null
         fun applyExpanded(v: Boolean) {
             expanded = v
             body.visibility = if (v) View.VISIBLE else View.GONE
@@ -218,6 +222,121 @@ class MainActivity : Activity() {
                 resultView.setTextColor(if (isError) color(R.color.err) else color(R.color.muted))
             }
         }
+    }
+
+    /**
+     * 连续工具调用组（和桌面端一致）：前后紧挨着、中间没有正文的工具调用合成一组，默认只显示一行摘要
+     * （图标 + 总次数 + 各工具次数 + 出错数 + 箭头）；点这一行展开整组，组内每个工具各占一行，
+     * 再点单个工具行可看它的输入/输出。设置里打开「工具调用默认展开」时，整组与每个工具默认都展开。
+     */
+    private inner class ToolGroup(val headText: TextView) {
+        val root = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(2), 0, dp(2)) }
+        val head = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+            background = rippleBg(Color.TRANSPARENT, 8)
+            isClickable = true; isFocusable = true
+        }
+        val arrow: ImageView = icon(R.drawable.ic_chevron_down, 13, color(R.color.extra_muted))
+        val body = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        val rows = ArrayList<ToolRow>()
+        private val counts = LinkedHashMap<String, Int>()
+        private var errors = 0
+        var expanded = false
+
+        init {
+            val lead = FrameLayout(this@MainActivity).apply {
+                background = oval(color(R.color.surface2))
+                addView(icon(R.drawable.ic_terminal, 11, color(R.color.muted)), FrameLayout.LayoutParams(dp(11), dp(11), Gravity.CENTER))
+            }
+            head.addView(lead, lp(end = 8, width = 20, height = 20))
+            head.addView(headText, LinearLayout.LayoutParams(0, -2, 1f))
+            head.addView(arrow, lp(start = 6, width = 13, height = 13))
+            head.setOnClickListener { applyGroupExpanded(!expanded); scrollBottom() }
+            root.addView(head, lp(width = -1))
+            root.addView(body, lp(start = 23, width = -1))
+        }
+
+        fun add(tr: ToolRow) {
+            tr.group = this
+            rows.add(tr)
+            counts[tr.toolName] = (counts[tr.toolName] ?: 0) + 1
+            body.addView(tr.root, lp(bottom = 2, width = -1))
+            if (rows.size == 1) {
+                // 单个工具调用：不显示组头，直接就是那一行（点开看输入/输出，和桌面端一样）
+                head.visibility = View.GONE
+                body.visibility = View.VISIBLE
+                tr.applyExpanded(toolDefaultExpanded)
+            } else {
+                if (rows.size == 2) {
+                    // 第二个工具到来 → 变成一组，默认收成一行
+                    head.visibility = View.VISIBLE
+                    expanded = toolDefaultExpanded
+                    body.visibility = if (expanded) View.VISIBLE else View.GONE
+                    arrow.rotation = if (expanded) 180f else 0f
+                }
+                if (!expanded) rows[0].applyExpanded(false)
+                tr.applyExpanded(expanded && toolDefaultExpanded)
+            }
+            refreshTitle()
+        }
+
+        fun onError() { errors++; refreshTitle() }
+
+        fun applyGroupExpanded(v: Boolean) {
+            if (rows.size < 2) return
+            expanded = v
+            body.visibility = if (v) View.VISIBLE else View.GONE
+            arrow.animate().rotation(if (v) 180f else 0f).setDuration(160).start()
+            for (t in rows) t.applyExpanded(v && toolDefaultExpanded)
+        }
+
+        private fun refreshTitle() {
+            val parts = counts.entries.joinToString(" · ") { "${prettyToolName(it.key)} ×${it.value}" }
+            val ss = android.text.SpannableStringBuilder()
+            val ts = android.text.SpannableString("${rows.size} 次工具调用")
+            ts.setSpan(android.text.style.ForegroundColorSpan(color(R.color.text)), 0, ts.length, 0)
+            ts.setSpan(android.text.style.StyleSpan(Typeface.BOLD), 0, ts.length, 0)
+            ss.append(ts)
+            if (parts.isNotEmpty()) {
+                ss.append("  ")
+                val ps = android.text.SpannableString(parts)
+                ps.setSpan(android.text.style.ForegroundColorSpan(color(R.color.muted)), 0, ps.length, 0)
+                ss.append(ps)
+            }
+            if (errors > 0) {
+                ss.append("  ")
+                val es = android.text.SpannableString("✗ $errors 处出错")
+                es.setSpan(android.text.style.ForegroundColorSpan(color(R.color.err)), 0, es.length, 0)
+                ss.append(es)
+            }
+            headText.text = ss
+        }
+    }
+
+    /** 工具名展示：去掉 mcp__ 前缀并把双下划线换成 /（mcp__ccd_turn__wrap_up → ccd_turn/wrap_up）。 */
+    private fun prettyToolName(raw: String): String {
+        if (raw.isEmpty()) return raw
+        return if (raw.startsWith("mcp__")) raw.removePrefix("mcp__").replace("__", "/") else raw
+    }
+
+    /** 非工具内容（正文、思考、用户消息、系统提示、权限卡、回合结束）出现 → 当前工具组到此为止。 */
+    private fun endToolGroup() { toolGroup = null }
+
+    /** 建一个工具组并挂到消息区末尾；返回组对象，同时把它设为当前组。 */
+    private fun openToolGroup(): ToolGroup {
+        val headText = TextView(this).apply {
+            textSize = 13f
+            setIncludeFontPadding(false)
+            setTextIsSelectable(false)
+            ellipsize = TextUtils.TruncateAt.END
+            maxLines = 1
+        }
+        val g = ToolGroup(headText)
+        msgBox.addView(g.root, lp(width = -1))
+        fadeIn(g.root, 6f)
+        toolGroup = g
+        return g
     }
     // 与桌面端权限模式列表一致（顺序按桌面端菜单）：default / auto / acceptEdits / plan / dontAsk / bypassPermissions
     private val modes = listOf("default", "auto", "acceptEdits", "plan", "dontAsk", "bypassPermissions")
@@ -1202,22 +1321,25 @@ class MainActivity : Activity() {
         card.addView(effortRow, lp(width = -1))
         card.addView(divider(), lp(top = 8, bottom = 4, width = -1, height = 1))
         // Ultracode 开关
+        var ucBusy = false
+        val sw = switchView(sessionUltracode)
         val ucRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(8), dp(10), dp(8))
             background = rippleBg(Color.TRANSPARENT, 10)
             isClickable = true; isFocusable = true
-            setOnClickListener { hideOverlay(); send(JSONObject().put("type", "set_ultracode").put("enabled", !sessionUltracode)) }
+            setOnClickListener {
+                if (ucBusy) return@setOnClickListener
+                ucBusy = true
+                // 先让开关滑到新状态再收起弹层、发请求
+                animateSwitch(sw, !sessionUltracode) { ucBusy = false; hideOverlay(); send(JSONObject().put("type", "set_ultracode").put("enabled", !sessionUltracode)) }
+            }
         }
         val ucCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         ucCol.addView(closeable(text("Ultracode", 14f, color(R.color.text), medium = true)))
         ucCol.addView(closeable(text("大任务：让 Claude 规划和运行工作流", 11f, color(R.color.muted))))
         ucRow.addView(ucCol, LinearLayout.LayoutParams(0, -2, 1f))
-        val sw = FrameLayout(this).apply {
-            background = oval(if (sessionUltracode) color(R.color.accent) else color(R.color.surface3))
-            addView(View(this@MainActivity).apply { background = oval(if (sessionUltracode) palette.accentForeground else color(R.color.muted)) }, FrameLayout.LayoutParams(dp(20), dp(20), if (sessionUltracode) Gravity.END or Gravity.CENTER_VERTICAL else Gravity.START or Gravity.CENTER_VERTICAL).apply { leftMargin = dp(3); rightMargin = dp(3) })
-        }
-        ucRow.addView(sw, lp(start = 8, width = 46, height = 26))
+        ucRow.addView(sw, lp(start = 8, width = SW_W, height = SW_H))
         card.addView(ucRow, lp(width = -1))
         if (!canChangeModel) card.addView(closeable(text("当前为只读/真同步：模型跟随桌面端；Fork 到手机后可切换", 11f, color(R.color.extra_muted))), lp(start = 10, top = 6, end = 10, bottom = 2))
 
@@ -1743,10 +1865,13 @@ class MainActivity : Activity() {
             }
             sideChatBox!!.addView(qb, lp(top = 8, bottom = 4, width = -1))
             val answer = if (a.isNotEmpty()) a else if (err.isNotEmpty()) "（失败：$err）" else "…"
-            val ab = text(answer, 14f, if (err.isNotEmpty() && a.isEmpty()) color(R.color.err) else color(R.color.text), selectable = true).apply {
+            val ab = text("", 14f, if (err.isNotEmpty() && a.isEmpty()) color(R.color.err) else color(R.color.text), selectable = true).apply {
                 setPadding(dp(4), dp(4), dp(4), dp(4))
                 setLineSpacing(dpf(2f), 1f)
+                movementMethod = LinkMovementMethod.getInstance()
+                highlightColor = Color.TRANSPARENT
             }
+            ab.text = if (err.isNotEmpty() && a.isEmpty()) answer else Markdown.render(answer, mdStyle(), 14f)
             sideChatBox!!.addView(ab, lp(top = 2, bottom = 6, width = -1))
         }
         body.addView(sideChatBox, lp(width = -1))
@@ -2060,6 +2185,7 @@ class MainActivity : Activity() {
                 row.addView(bar, LinearLayout.LayoutParams(dp(2), -1).apply { topMargin = dp(2); bottomMargin = dp(2) })
                 val v = text("", 13f, color(R.color.muted))
                 row.addView(v, lp(start = 10, width = -2).apply { weight = 1f; width = 0 })
+                endToolGroup()
                 msgBox.addView(row, lp(top = 4, width = -1))
                 thinkRow = row
                 thinkText = v
@@ -2073,19 +2199,65 @@ class MainActivity : Activity() {
             val tv = textBubble ?: run {
                 val v = text("", 15f, color(R.color.text), selectable = true).apply {
                     setLineSpacing(dpf(3f), 1f)
+                    movementMethod = LinkMovementMethod.getInstance()
+                    highlightColor = Color.TRANSPARENT
                 }
+                endToolGroup()
                 msgBox.addView(v, lp(top = 10, bottom = 4, width = -1))
                 textBubble = v
+                textRaw.setLength(0)
+                textLastRender = 0L
                 thinkText = null
                 thinkRow = null
                 v
             }
-            tv.text = if (live) tv.text.toString() + t else t
+            if (live) {
+                textRaw.append(t)
+                val now = android.os.SystemClock.uptimeMillis()
+                if (now - textLastRender >= 60L) renderTextBubble(tv)   // 流式时节流重绘，最终在 clearStreaming 里补一次完整渲染
+            } else {
+                // 历史回放：delta 是累积全文；若 call 方按增量喂（同一气泡多次调用），这里兼容两种
+                textRaw.setLength(0); textRaw.append(t)
+                renderTextBubble(tv)
+            }
             scrollBottom()
         }
     }
 
+    private fun mdStyle(): Markdown.Style = Markdown.Style(
+        text = color(R.color.text),
+        muted = color(R.color.muted),
+        accent = if (palette.light) palette.accent else palette.accentBright,
+        codeBg = color(R.color.surface2),
+        density = resources.displayMetrics.density,
+        onLink = { url -> openMdLink(url) },
+    )
+
+    private fun renderTextBubble(tv: TextView) {
+        tv.text = Markdown.render(textRaw.toString(), mdStyle(), 15f)
+        textLastRender = android.os.SystemClock.uptimeMillis()
+    }
+
+    /** Markdown 链接点击：http(s)/mailto 用浏览器打开，其它（本地文件路径）复制到剪贴板。 */
+    private fun openMdLink(url: String) {
+        val u = url.trim()
+        if (u.startsWith("http://", true) || u.startsWith("https://", true) || u.startsWith("mailto:", true)) {
+            try {
+                startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(u)))
+                return
+            } catch (_: Exception) { }
+        }
+        try {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("link", u))
+            android.widget.Toast.makeText(this, "已复制：$u", android.widget.Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) { }
+    }
+
     private fun clearStreaming() {
+        // 流式期间是节流渲染的：收尾前用完整原始文本再渲染一次，保证最终样式齐全
+        textBubble?.let { tv -> if (textRaw.isNotEmpty()) renderTextBubble(tv) }
+        textRaw.setLength(0)
         textBubble = null
         thinkText = null
         thinkRow = null
@@ -2094,6 +2266,7 @@ class MainActivity : Activity() {
 
     private fun addSystem(s: String, err: Boolean = false) {
         if (s.isEmpty()) return
+        endToolGroup()
         val tv = text(s, 12f, if (err) color(R.color.err) else color(R.color.muted)).apply {
             gravity = Gravity.CENTER
             setPadding(dp(8), dp(4), dp(8), dp(4))
@@ -2173,13 +2346,14 @@ class MainActivity : Activity() {
 
         val tr = ToolRow(id, row, head, arrow, body, inputView, resultView, resultLabel)
         tr.input = input
-        if (id.isNotEmpty()) { toolViews[id] = tr; toolResults[id] = resultView; toolRows[id] = row }
+        tr.toolName = name
+        if (id.isNotEmpty()) toolViews[id] = tr
         lastToolId = id
         head.setOnClickListener { tr.applyExpanded(!tr.expanded); scrollBottom() }
         tr.refresh()
-        if (toolDefaultExpanded) tr.applyExpanded(true)
-        msgBox.addView(row, lp(width = -1))
-        fadeIn(row, 6f)
+        // 连续的工具调用收进同一个折叠组（组头一行）；中间出现正文/思考/用户消息时会开新组
+        val g = toolGroup ?: openToolGroup()
+        g.add(tr)
         scrollBottom()
         return row
     }
@@ -2191,8 +2365,9 @@ class MainActivity : Activity() {
             tr.hasResult = true
             tr.result = if (full.isNotEmpty()) full else preview
             tr.refresh()
-            // 默认收起时只保留单行头部；结果是否可见由展开状态决定（出错时头部图标也没变，展开能看到 ✗ 输出）
+            if (isError) tr.group?.onError()
         } else if (showToolResult || isError) {
+            endToolGroup()
             addSystem((if (isError) "✗ " else "✓ ") + preview.replace("\n", " ").take(240) + if (truncated) " …" else "", isError)
         }
         scrollBottom()
@@ -2200,6 +2375,7 @@ class MainActivity : Activity() {
 
     /** 用户消息气泡（可带附件小卡片）。 */
     private fun addUserMessage(s: String, atts: JSONArray?) {
+        endToolGroup()
         val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
         if (atts != null && atts.length() > 0) {
             val row = FlowLayout(this)
@@ -2242,7 +2418,12 @@ class MainActivity : Activity() {
     private fun addBubble(s: String, user: Boolean) {
         if (user) addUserMessage(s, null)
         else {
-            val tv = text(s, 15f, color(R.color.text), selectable = true)
+            val tv = text("", 15f, color(R.color.text), selectable = true).apply {
+                setLineSpacing(dpf(3f), 1f)
+                movementMethod = LinkMovementMethod.getInstance()
+                highlightColor = Color.TRANSPARENT
+            }
+            tv.text = Markdown.render(s, mdStyle(), 15f)
             msgBox.addView(tv, lp(top = 6, width = -1))
             fadeIn(tv, 8f)
             scrollBottom()
@@ -2350,6 +2531,7 @@ class MainActivity : Activity() {
                 card.addView(actions, lp(top = 10))
             }
         }
+        endToolGroup()
         msgBox.addView(card, lp(top = 10, bottom = 6, width = -1))
         scrollBottom()
     }
@@ -2563,6 +2745,7 @@ class MainActivity : Activity() {
     }
 
     private fun onTurnEnd(ev: JSONObject) {
+        endToolGroup()
         if (!showMeta) {
             if (ev.optBoolean("is_error")) {
                 val r = ev.optString("result")
@@ -2859,22 +3042,63 @@ class MainActivity : Activity() {
 
     private fun divider(): View = View(this).apply { setBackgroundColor(color(R.color.border)) }
 
+    /** 胶囊开关的尺寸：细长的椭圆轨道（2:1）+ 圆形滑块，比原来的 46×26 更扁更椭圆。 */
+    private val SW_W = 48
+    private val SW_H = 24
+    private val SW_THUMB = 18
+    private val SW_PAD = 3
+
+    /** 胶囊开关（只画外观，不带点击）：轨道为椭圆，滑块是圆；开=强调色轨道+右滑，关=灰轨+左滑。 */
+    private fun switchView(checked: Boolean): FrameLayout {
+        // translationX 必须设在滑块 View 上；写在 LayoutParams 的 apply 里会被解析到外层 FrameLayout（整个开关右移被裁掉）
+        val thumb = View(this@MainActivity).apply {
+            background = oval(thumbColor(checked))
+            elevation = dpf(1.5f)
+            if (checked) translationX = dpf((SW_W - SW_THUMB - SW_PAD * 2).toFloat())
+        }
+        val sw = FrameLayout(this).apply {
+            background = RippleDrawable(ColorStateList.valueOf(hiLight()), pill(if (checked) color(R.color.accent) else color(R.color.surface3)), null)
+            clipToOutline = false
+            addView(thumb, FrameLayout.LayoutParams(dp(SW_THUMB), dp(SW_THUMB), Gravity.CENTER_VERTICAL).apply { leftMargin = dp(SW_PAD) })
+        }
+        return sw
+    }
+
+    /** 把开关从当前状态平滑滑到新状态（滑块位移 + 轨道/滑块换色），结束后回调。 */
+    private fun animateSwitch(sw: FrameLayout, toOn: Boolean, done: () -> Unit) {
+        val thumb = sw.getChildAt(0)
+        val target = if (toOn) dpf((SW_W - SW_THUMB - SW_PAD * 2).toFloat()) else 0f
+        sw.background = pill(if (toOn) color(R.color.accent) else color(R.color.surface3))
+        thumb.background = oval(thumbColor(toOn))
+        thumb.animate().translationX(target).setDuration(170).setInterpolator(android.view.animation.DecelerateInterpolator(1.8f)).withEndAction { done() }.start()
+    }
+
+    /** 胶囊轨道（stadium）：圆角 = 高度的一半，比纯椭圆更像系统开关。 */
+    private fun pill(fill: Int): GradientDrawable = rounded(fill, SW_H / 2)
+
+    private fun thumbColor(on: Boolean): Int = if (on) onAccent() else if (palette.light) Color.WHITE else color(R.color.muted)
+
     private fun toggleRow(label: String, hint: String, checked: Boolean, onChange: (Boolean) -> Unit): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = rippleBg(Color.TRANSPARENT, 10)
+            isClickable = true; isFocusable = true
         }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         col.addView(closeable(text(label, 15f, color(R.color.text))))
         if (hint.isNotEmpty()) col.addView(closeable(text(hint, 12f, color(R.color.muted))), lp(top = 3))
         row.addView(col, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(12) })
-        val sw = FrameLayout(this).apply {
-            background = oval(if (checked) color(R.color.accent) else color(R.color.surface3))
-            isClickable = true; isFocusable = true
-            addView(View(this@MainActivity).apply { background = oval(if (checked) palette.accentForeground else color(R.color.muted)) }, FrameLayout.LayoutParams(dp(20), dp(20), if (checked) Gravity.END or Gravity.CENTER_VERTICAL else Gravity.START or Gravity.CENTER_VERTICAL).apply { leftMargin = dp(3); rightMargin = dp(3) })
-            setOnClickListener { onChange(!checked) }
+        val sw = switchView(checked)
+        var busy = false
+        val toggle = {
+            if (!busy) {
+                busy = true
+                animateSwitch(sw, !checked) { busy = false; onChange(!checked) }
+            }
         }
-        row.addView(sw, lp(width = 46, height = 26))
+        row.addView(sw, lp(width = SW_W, height = SW_H))
+        row.setOnClickListener { toggle() }
         return row
     }
 
@@ -3000,7 +3224,7 @@ class MainActivity : Activity() {
                 renderSettings()
             }, lp(width = -1))
             card.addView(divider(), lp(top = 2, bottom = 2, width = -1, height = 1))
-            card.addView(toggleRow("工具调用默认展开", "关闭时工具调用行收成一行（和桌面端一致），点一下展开", toolDefaultExpanded) { v ->
+            card.addView(toggleRow("工具调用默认展开", "关闭时：连续的工具调用合并收成一行，点一下展开整组；组内每个工具再点看输入/输出", toolDefaultExpanded) { v ->
                 toolDefaultExpanded = v
                 sp.edit().putBoolean(Prefs.TOOL_EXPANDED, v).apply()
                 renderSettings()
@@ -3156,10 +3380,9 @@ class MainActivity : Activity() {
 
     private fun clearMessages() {
         msgBox.removeAllViews()
-        toolResults.clear()
-        toolRows.clear()
         toolViews.clear()
         lastToolId = ""
+        toolGroup = null
         permCards.clear()
         permActions.clear()
         clearStreaming()

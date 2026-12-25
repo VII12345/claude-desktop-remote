@@ -3,7 +3,7 @@
 用手机（安卓 App 或浏览器）远程查看和操控跑在你电脑上的 Claude Code / Claude 桌面端会话：
 
 - **会话列表与桌面端同步**：左侧抽屉直接按 Claude 桌面端侧栏的分组展示（置顶、各个手动分组、未分组、已归档），会话的标题、置顶、归档、模型、思考强度、Ultracode、WSL 发行版都来自桌面端的数据；支持重命名、置顶、归档、移动到分组、Fork 副本、删除。
-- **实时同步**：实时流式输出、工具调用（默认收成一行，点开看输入/输出，和桌面端一样）、在手机上**批准/拒绝**权限请求、回答 `AskUserQuestion`、批准计划、中断、切换审批模式；对桌面端**正在运行**的会话还能**真同步**——手机发的消息直接注入原会话，手机上的审批 / 中断也直接作用于原会话。
+- **实时同步**：实时流式输出、**Markdown 渲染**（标题 / 粗体 / 行内代码 / 代码块 / 列表 / 引用 / 表格 / 链接，App 与网页都支持）、连续的工具调用自动合并成一行（点一下展开整组，组内每个工具再点看输入/输出）、在手机上**批准/拒绝**权限请求、回答 `AskUserQuestion`、批准计划、中断、切换审批模式；对桌面端**正在运行**的会话还能**真同步**——手机发的消息直接注入原会话，手机上的审批 / 中断也直接作用于原会话。
 - **右侧详情面板**：操作（重命名/置顶/归档/移动分组/Fork/旁聊/删除）、文件浏览器（直接读项目目录与文件）、Git（分支、变更、diff 统计、最近提交）、上下文用量（实时百分比与构成 + 桌面端账本）、**旁聊 Sidechat**（不写入主对话、不带工具，用同一会话的上下文回答）。
 - **底部信息胶囊**：项目 · 位置（本地 / WSL · Debian）· 当前分支 · 模型（点开可切模型 / 思考强度 / Ultracode）· 上下文用量百分比。
 - **新建对话可选项目**：列出最近的项目（带是否运行、WSL 标记、会话数），点一下填进目录。
@@ -21,21 +21,25 @@
 
 ## 截图
 
-| 对话（工具调用收起） | 工具调用展开 | 左侧抽屉（桌面端分组） | 新建对话选项目 |
+| 对话（工具组收成一行 + Markdown） | 工具组展开 / 单个工具展开 | 左侧抽屉（桌面端分组） | 新建对话选项目 |
 | --- | --- | --- | --- |
 | <img src="docs/screenshots/app-chat.png" width="230"> | <img src="docs/screenshots/app-tool-expanded.png" width="230"> | <img src="docs/screenshots/app-drawer.png" width="230"> | <img src="docs/screenshots/app-new-session.png" width="230"> |
+
+| Markdown · 代码块 | Markdown · 表格与引用 | 模型 / 思考强度 / Ultracode | 设置（胶囊开关） |
+| --- | --- | --- | --- |
+| <img src="docs/screenshots/app-markdown-code.png" width="230"> | <img src="docs/screenshots/app-markdown-table.png" width="230"> | <img src="docs/screenshots/app-model-menu.png" width="230"> | <img src="docs/screenshots/app-settings.png" width="230"> |
 
 | 右侧面板 · 操作 | 上下文用量 | Git | 文件 |
 | --- | --- | --- | --- |
 | <img src="docs/screenshots/app-panel-actions.png" width="230"> | <img src="docs/screenshots/app-panel-context.png" width="230"> | <img src="docs/screenshots/app-panel-git.png" width="230"> | <img src="docs/screenshots/app-panel-files.png" width="230"> |
 
-| 旁聊 Sidechat | 模型 / 思考强度 / Ultracode | 附件菜单 | 设置（主题等） |
-| --- | --- | --- | --- |
-| <img src="docs/screenshots/app-sidechat.png" width="230"> | <img src="docs/screenshots/app-model-menu.png" width="230"> | <img src="docs/screenshots/app-attach-menu.png" width="230"> | <img src="docs/screenshots/app-settings.png" width="230"> |
+| 旁聊 Sidechat | 附件菜单 | 设置（浅色主题） |
+| --- | --- | --- |
+| <img src="docs/screenshots/app-sidechat.png" width="230"> | <img src="docs/screenshots/app-attach-menu.png" width="230"> | <img src="docs/screenshots/app-settings-light.png" width="230"> |
 
 浏览器客户端（同一套功能，深色主题）：
 
-| 会话列表（桌面端分组） | 对话（工具收起） |
+| 会话列表（桌面端分组） | 对话（Markdown 渲染 + 工具组） |
 | --- | --- |
 | <img src="docs/screenshots/web-list.jpg" width="330"> | <img src="docs/screenshots/web-chat.jpg" width="330"> |
 
@@ -64,7 +68,8 @@
 
 - 顶部：返回抽屉、标题、`环境 · 目录 · 模型 effort` 副标题、连接状态点、右侧「⋯」打开详情面板。
 - 消息区：用户气泡（带附件标签）、思考过程、助手正文、工具调用行、每轮用时/费用。
-- **工具调用默认收成一行**（图标 + 工具名 + 摘要 + 箭头），点一下展开/收起，展开后显示「输入」与「输出」（错误输出标红）。设置里可改为默认展开，或关闭输出摘要。
+- **连续工具调用合并成一行**：中间没有正文隔开的一串工具调用（比如一次回复里连跑 30 个 Bash/Edit）收成一个折叠组，只占一行——`N 次工具调用  Bash ×34 · Edit ×6 …`（有失败的调用会标红 `✗ N 处出错`）。点一下展开整组、看到组内每个工具一行；再点某个工具看它的「输入」「输出」（错误输出标红）。设置里「工具调用默认展开」打开后，组内工具默认展开输入/输出。只有单个工具时直接显示那一行，不套组。
+- **Markdown 渲染**：助手正文按 Markdown 显示——`#` 标题（分级放大加粗）、`**粗体**`、`*斜体*`、`~~删除线~~`、`` `行内代码` ``（等宽 + 底色）、``` 围栏代码块 ```（整行宽底色带、等宽、圆角）、有序/无序/任务列表（`- [ ]` / `- [x]`）、`>` 引用、`---` 分隔线、`|` 表格（表头加粗）、`[文字](url)` 链接（http(s) 用浏览器打开，本地路径点击复制到剪贴板）、裸 URL 自动识别。流式输出时实时渲染（节流重绘，回合结束再补一次完整渲染）。旁聊回答同样渲染。
 - 底部输入区：输入框（多行自适应）、`＋` 附件菜单、审批模式下拉（`default / auto / acceptEdits / plan / dontAsk / bypassPermissions`）、中断按钮、发送按钮。
 - 输入框下方 **chips**：`项目`（打开文件面板）、`位置`（本地 / WSL · Debian，打开操作面板）、`分支`（打开 Git 面板）、`模型 effort`（弹出模型/思考强度/Ultracode 菜单）、`上下文 N%`（打开上下文面板）。上下文为实时值时显示 `N%`，估算值时带 `≈`。
 - **续接副本**条默认隐藏：只读镜像 / 真同步时不再占用输入框上方，可在 **设置 → 对话显示 → 显示「续接副本」条** 打开；Fork 入口在「⋯」面板与行菜单里。
@@ -253,7 +258,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 | 分组 | 设置项 |
 | --- | --- |
 | **外观 · 主题** | 5 套主题磁贴（实时预览 + 即时切换，保存在本机）：**石墨蓝**（默认）、**锌灰**、**午夜蓝**、**Claude 暖橙**、**浅色**。状态栏/导航栏、输入框、气泡、卡片、按钮全部跟着变。 |
-| **对话显示** | **显示思考过程**：`完整` / `折叠` / `隐藏`；**工具调用默认展开**（默认关闭：工具调用收成一行，点一下展开）；**显示工具结果摘要**；**显示每轮用时与费用**；**显示「续接副本」条**（默认关闭）。 |
+| **对话显示** | **显示思考过程**：`完整` / `折叠` / `隐藏`；**工具调用默认展开**（默认关闭：连续的工具调用合并收成一行，点一下展开整组；组内每个工具再点看输入/输出）；**显示工具结果摘要**；**显示每轮用时与费用**；**显示「续接副本」条**（默认关闭）。开关是胶囊样式（48×24dp，圆形滑块，带滑动动画）。 |
 | **主机** | 当前连接地址与服务端平台（Windows / Linux / macOS）、已保存主机列表（连过的自动记住，点按切换，🗑 删除），用于在 Windows 本机和 Debian 主机之间切换。 |
 | **关于** | 版本与真同步/副本的行为说明。 |
 
@@ -271,7 +276,9 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 - **底部 chips**：项目 / 位置 / 分支 / 模型 effort / 上下文百分比；模型菜单（Fable/Opus/Sonnet/Haiku 前缀区分 + 思考强度分段 + Ultracode 开关）；`set_effort high`、`set_model claude-haiku-5-5` 在子进程里即时生效并收到 notice。
 - **新建对话选项目**：列出最近项目（运行中 / WSL 标记 / 会话数），点选后 `new_session` 启动子进程。
 - **附件**：网页端上传 1×1 红色 PNG → 模型回答“红”；App 端 `＋` 菜单（拍照 / 选择图片 / 选择文件）与附件预览条；用户气泡里的附件标签与完整文字（修掉了带附件时气泡被压窄裁剪的问题）。
-- **工具调用折叠**：默认一行（图标 + 名称 + 摘要 + 箭头），点击展开显示「输入」「输出」，再点收起；网页端同样。
+- **工具调用分组**：连续工具调用合并成一行（`45 次工具调用 ccd_turn/update_plan ×1 · Bash ×34 · Write ×1 · Edit ×6 · Read ×3 ✗ 2 处出错`），点击展开整组为逐行工具；再点单个工具显示「输入」「输出」，再点收起；网页端同样（`.tgroup` / `.ghead`）。
+- **Markdown 渲染**：App 端 `Markdown.kt`（Spannable：`RelativeSizeSpan`/`EmphasisSpan`/`TypefaceSpan("monospace")`/`BackgroundColorSpan`/`LineBackgroundSpan` 画代码块底色带/`ClickableSpan` 链接），网页端 `mdToHtml()`（先 `esc()` 再套标签，链接只放行 http(s)/mailto，本地路径渲染为不可点 span）。实测 App 的标题、粗体、行内代码、代码块、有序/无序/嵌套列表、引用、分隔线、表格、链接都正常；网页端同样。
+- **设置开关**：胶囊形（轨道 48×24dp 圆角、18dp 圆形滑块、开启时强调色 + 滑块滑到右侧），浅色与深色主题都检查过。
 - **主题**：石墨蓝（默认，蓝色，无绿色）/ 锌灰 / 午夜蓝 / Claude 暖橙 / 浅色 全部可用；设置里切主题后整套界面重建并重新 attach 回原会话（实测深色聊天、抽屉、面板、设置页截图）。
 - **真同步**：点开正在运行的桌面端会话 → `attached.mode = "live"`、`writable = true`、`can_interrupt = true`、`can_set_mode = true`；手机上发消息 → 管道注入原会话 → 原会话的思考/工具/回复实时镜像回手机；服务重启后 App 自动重连并回到该会话。
 - **真同步 · 审批（hook）**：用真实 `claude` CLI 进程（带 cc-msg 管道、登记进 `~/.claude/sessions`）跑一个要写文件的回合；桥接服务 attach 后，CLI 的 `PermissionRequest` hook 把请求 POST 到 `/hook/permission` → 模拟器上的 App 弹出真实的审批卡片 → 点「允许」→ hook 返回 `allow` 决策 → 文件写出、回合正常结束。手机不在线 / 非当前会话 / 超时一律返回 `{}`，不干预桌面端。
