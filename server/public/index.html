@@ -163,6 +163,17 @@
   .tgroup.merged .gbody { display:none; padding-left:26px; }
   .tgroup.merged.open .gbody { display:block; animation:fadeIn .16s ease-out; }
   .turnmeta { display:flex; align-items:center; gap:12px; color:var(--muted); font-size:12px; margin:10px 0 4px; }
+  /* 活动状态行（仿桌面端）：三个橙色脉冲点 + 正在做什么 + 已用时 */
+  #actbar { display:flex; align-items:center; gap:8px; padding:4px 8px 6px; font-size:13px; color:var(--muted); }
+  #actbar.hidden { display:none; }
+  .adots { display:inline-flex; gap:2px; align-items:center; }
+  .adots i { width:5px; height:5px; border-radius:50%; background:var(--dot-warn); animation:adot 1.1s ease-in-out infinite; }
+  .adots i:nth-child(2) { animation-delay:.15s; } .adots i:nth-child(3) { animation-delay:.3s; }
+  @keyframes adot { 0%,100% { opacity:.25; } 50% { opacity:1; } }
+  #actLabel { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-weight:600; }
+  #actbar.tool #actLabel { color:var(--fg); }
+  #actElapsed { font-family:ui-monospace,Consolas,monospace; color:var(--muted); }
+  #actbar .aright { width:13px; height:13px; color:var(--extra); flex:none; }
   .sys { align-self:center; color:var(--muted); font-size:12px; margin:8px 0; text-align:center; animation:fadeIn .2s; }
   .sys.err { color:var(--err); }
 
@@ -388,6 +399,7 @@
     </header>
     <div id="msgs"></div>
     <div id="composer">
+      <div id="actbar" class="hidden"><span class="adots"><i></i><i></i><i></i></span><span id="actLabel"></span><span id="actElapsed"></span><svg class="i aright"><use href="#i-chev-r"/></svg></div>
       <div id="attRow" class="hidden"></div>
       <div class="cbox">
         <textarea id="in" rows="1" placeholder="输入消息…"></textarea>
@@ -560,6 +572,20 @@ function mdSet(el, raw) { el.innerHTML = mdToHtml(raw); }
 function sendObj(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
 function show(view) { for (const id of ['#login', '#listView', '#chatView']) $(id).classList.toggle('hidden', id !== view); }
 function setStatus(state) { $('#dot').className = 'dot ' + (state === 'busy' || state === 'starting' ? 'busy' : state === 'ready' ? 'on' : ''); }
+let act = { on: false, base: 0, at: 0, timer: 0 };
+function fmtElapsed(ms) { const s = Math.max(0, Math.floor(ms / 1000)); return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's'; }
+function actPaint() { if (!act.on) return; $('#actElapsed').textContent = fmtElapsed(act.base + (performance.now() - act.at)); }
+function updateActivity(ev) {
+  const bar = $('#actbar'); if (!bar) return;
+  clearInterval(act.timer); act.timer = 0; act.on = false;
+  if (!ev || !ev.active) { bar.classList.add('hidden'); return; }
+  bar.classList.remove('hidden');
+  bar.classList.toggle('tool', ev.kind === 'tool');
+  $('#actLabel').textContent = ev.label || (ev.kind === 'text' ? 'Responding' : 'Thinking');
+  act = { on: true, base: Number(ev.elapsed_ms) || 0, at: performance.now(),
+    timer: setInterval(() => { if (act.on) actPaint(); else { clearInterval(act.timer); act.timer = 0; } }, 1000) };
+  actPaint();
+}
 function scroll() { const m = $('#msgs'); m.scrollTop = m.scrollHeight; }
 function add(el) { $('#msgs').appendChild(el); scroll(); return el; }
 function el(tag, cls, text) { const d = document.createElement(tag); if (cls) d.className = cls; if (text != null) d.textContent = text; return d; }
@@ -843,13 +869,14 @@ function renderPanel() {
     }
     h(`<div class="sub" style="margin-top:12px">${CTX.estimated ? '只读镜像 / 真同步会话拿不到 CLI 的实时统计，这里按转录里最近一次请求的用量估算；Fork 到网页或新建会话后为实时值。' : '数据来自 CLI 的 get_context_usage 控制请求。'}</div>`);
   } else if (panelTab === 'sidechat') {
-    h(`<b style="display:block;font-size:15px;margin:4px 2px">旁聊 Sidechat</b><div class="sub" style="margin:0 0 8px">不影响主对话：不写入对话记录、不带工具；由同一会话的上下文回答（子进程用 CLI side_question，其它模式用临时 CLI 续接一次）。</div>`);
+    h(`<b style="display:block;font-size:15px;margin:4px 2px">旁聊 Sidechat</b><div class="sub" style="margin:0 0 8px">不影响主对话：不写入对话记录、不带工具；由同一会话的上下文回答（常驻旁聊子进程，可连续追问）。</div>`);
     const box = el('div'); box.id = 'scBox'; body.appendChild(box);
     const draw = () => {
       box.textContent = '';
       if (!sideHistory.length) box.appendChild(el('div', 'sub', '还没有旁聊问题。'));
       for (const h2 of sideHistory) {
         const m = el('div', 'sc-msg');
+        m.dataset.rid = h2.request_id || '';
         m.appendChild(el('div', 'q', h2.question));
         const a = h2.answer || (h2.error ? '（失败：' + h2.error + '）' : '…');
         const ae = el('div', 'a' + (!h2.answer && h2.error ? ' err' : ''));
@@ -859,6 +886,15 @@ function renderPanel() {
       }
       box.scrollIntoView && box.lastChild && box.lastChild.scrollIntoView({ block: 'nearest' });
     };
+    // 只更新某条旁聊的答文字（不重建输入框，保持焦点与已输入内容）
+    const updateOne = (rid) => {
+      const h2 = sideHistory.find(x => x.request_id === rid); if (!h2) return;
+      const m = box.querySelector(`.sc-msg[data-rid="${rid}"]`); if (!m) return;
+      const ae = m.querySelector('.a'); if (!ae) return;
+      ae.className = 'a' + (!h2.answer && h2.error ? ' err' : '');
+      if (h2.answer) ae.innerHTML = mdToHtml(h2.answer); else ae.textContent = h2.error ? '（失败：' + h2.error + '）' : '…';
+    };
+    window._sideUpdate = updateOne;
     draw();
     const row = el('div', 'sc-input');
     row.innerHTML = `<input id="scIn" placeholder="问一个旁聊问题…"><button class="disc primary" id="scSend" style="width:34px;height:34px">${ic('up')}</button>`;
@@ -888,7 +924,7 @@ function showModelMenu() {
     <div class="effs">${S.efforts.map(e => `<button data-e="${e}" class="${M.effort === e ? 'on' : ''}"${M.canEffort ? '' : ' disabled style="opacity:.5;cursor:default"'}>${EFF[e] || e}</button>`).join('')}</div>
     <div class="msep"></div>
     <div class="mi${M.canEffort ? '' : ' off'}" id="ucToggle"><div class="grow"><b>Ultracode</b><span>大任务：让 Claude 规划和运行工作流</span></div><span class="switch ${M.ultracode ? 'on' : ''}"${M.canEffort ? '' : ' style="opacity:.5;cursor:default"'}></span></div>
-    ${(!M.canModel || !M.canEffort) ? '<div class="mtitle" style="font-weight:400;white-space:normal">真同步/只读：模型、思考强度与 Ultracode 由桌面端原会话持有，网页只能查看；Fork / 回退到网页分支后可切换</div>' : ''}`);
+    ${(!M.canModel || !M.canEffort) ? '<div class="mtitle" style="font-weight:400;white-space:normal">真同步/只读：原会话由桌面端进程持有，模型、思考强度与 Ultracode 无法从网页直接改（桌面端改，或点「Fork 副本」分出网页对话后可改）</div>' : ''}`);
   if (M.canModel) w.querySelectorAll('[data-m]').forEach(mi => mi.onclick = () => { sendObj({ type: 'set_model', model: mi.dataset.m }); w.remove(); });
   if (M.canEffort) w.querySelectorAll('[data-e]').forEach(b => b.onclick = () => { sendObj({ type: 'set_effort', effort: b.dataset.e }); w.remove(); });
   if (M.canEffort) w.querySelector('#ucToggle').onclick = () => { sendObj({ type: 'set_ultracode', enabled: !M.ultracode }); w.remove(); };
@@ -907,7 +943,7 @@ function showMessageActions(anchor, msgId, text) {
   const canAct = !!msgId;
   const w = menuAt(anchor, `
     <div class="mtitle">这条消息</div>
-    <div class="mi${canAct ? '' : ' off'}" data-op="fork">${ic('git')}<div class="grow"><b>从此处 Fork</b><span>保留这条消息之前的上下文，分出新分支继续</span></div></div>
+    <div class="mi${canAct ? '' : ' off'}" data-op="fork">${ic('git')}<div class="grow"><b>从此处 Fork</b><span>分出一个独立的新对话（保留到这里为止的上下文）；原对话不受影响</span></div></div>
     <div class="mi${canAct ? '' : ' off'}" data-op="rewind">${ic('restore')}<div class="grow"><b>回退到这里</b><span>回到这条消息之前，并把原文填回输入框</span></div></div>
     <div class="mi${canAct ? '' : ' off'}" data-op="edit">${ic('pencil')}<div class="grow"><b>编辑并发送</b><span>修改这条消息后作为新分支重新发送</span></div></div>
     <div class="mi" data-op="copy">${ic('copy')}<div class="grow"><b>复制</b><span>复制这条消息的全文</span></div></div>
@@ -1152,6 +1188,7 @@ function applyAttached(ev) {
   };
   GIT = null; FILES = null; FILEVIEW = null; CTX = null;
   $('#msgs').textContent = ''; perms.clear();
+  updateActivity(null);
   show('#chatView');
   updateHeader();
   setStatus(ev.busy ? 'busy' : 'ready');
@@ -1301,9 +1338,11 @@ function render(ev, replay) {
       sideBusy = false;
       const h = sideHistory.find(x => x.request_id === ev.request_id);
       if (h) { h.answer = ev.answer || ''; h.error = ev.error || ''; }
-      if (panelTab === 'sidechat') renderPanel();
+      // 只改对应答文字，不重建面板（输入框保持焦点/内容）
+      if (panelTab === 'sidechat' && window._sideUpdate) window._sideUpdate(ev.request_id);
       break;
     }
+    case 'activity': updateActivity(ev); break;
     case 'notice': sys(ev.text); break;
     case 'auth_failed': $('#loginErr').textContent = '令牌错误，请重试'; break;
     case 'pong': break;

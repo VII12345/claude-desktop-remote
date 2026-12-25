@@ -72,18 +72,19 @@
 
 - 顶部：返回抽屉、标题、`环境 · 目录 · 模型 effort` 副标题、连接状态点、右侧「⋯」打开详情面板。
 - 消息区：用户气泡（带附件标签）、思考过程、助手正文、工具调用行、每轮用时/费用。
+- **活动状态行（思考中 / 正在跑的工具 + 已用时）**：对话底部、输入框上方显示当前正在做的事——左侧 3 个橙色圆点依次脉冲（错开 140ms 循环明暗动画），中间是状态文字（`Thinking`、`Writing`，或工具的真实描述，如 `Inspecting tail of this session's transcript after desktop rewind`、`Bash · npm test`），右侧是从开始起跳动的已用时（`53s`、`1m 3s`），末尾一个折叠箭头；空闲 / 回合结束 / 切走会话时自动消失。桌面端由转录里的 `call-started` 行给出工具的真实开始时间与描述（无描述时用 `工具名 · 参数摘要`），手机侧定时用本地时钟续算，不随每次消息重算。
 - **连续工具调用合并成一行**：中间没有正文隔开的一串工具调用（比如一次回复里连跑 30 个 Bash/Edit）收成一个折叠组，只占一行——`N 次工具调用  Bash ×34 · Edit ×6 …`（有失败的调用会标红 `✗ N 处出错`）。点一下展开整组、看到组内每个工具一行；再点某个工具看它的「输入」「输出」（错误输出标红）。设置里「工具调用默认展开」打开后，组内工具默认展开输入/输出。只有单个工具时直接显示那一行，不套组。
 - **Markdown 渲染**：助手正文按 Markdown 显示——`#` 标题（分级放大加粗）、`**粗体**`、`*斜体*`、`~~删除线~~`、`` `行内代码` ``（等宽 + 底色）、``` 围栏代码块 ```（整行宽底色带、等宽、圆角）、有序/无序/任务列表（`- [ ]` / `- [x]`）、`>` 引用、`---` 分隔线、`|` 表格（表头加粗）、`[文字](url)` 链接（http(s) 用浏览器打开，本地路径点击复制到剪贴板）、裸 URL 自动识别。流式输出时实时渲染（节流重绘，回合结束再补一次完整渲染）。旁聊回答同样渲染。
 - 底部输入区：输入框（多行自适应）、`＋` 附件菜单、审批模式下拉（`default / auto / acceptEdits / plan / dontAsk / bypassPermissions`）、中断按钮、发送按钮。
 - 输入框下方 **chips**：`项目`（打开文件面板）、`位置`（本地 / WSL · Debian，打开操作面板）、`分支`（打开 Git 面板）、`模型 effort`（弹出模型/思考强度/Ultracode 菜单）、`上下文 N%`（打开上下文面板）。上下文为实时值时显示 `N%`，估算值时带 `≈`。
 - **续接副本**条默认隐藏：只读镜像 / 真同步时不再占用输入框上方，可在 **设置 → 对话显示 → 显示「续接副本」条** 打开；Fork 入口在「⋯」面板与行菜单里。
 - **用户消息长按操作（Fork / 回退 / 编辑 / 复制）**：长按任意用户气泡弹出底部面板（网页端为悬停快捷按钮 + 右键 / 长按菜单）：
-  - **从此处 Fork**：保留这条消息之前的上下文（到上一条完整回复结束为止），用 `claude --resume <会话> --resume-session-at <切点> --fork-session --session-id <新 id>` 派生出一个由手机/网页控制的新分支。
+  - **从此处 Fork**：保留这条消息之前的上下文（到上一条完整回复结束为止），用 `claude --resume <会话> --resume-session-at <切点> --fork-session --session-id <新 id>` 派生出一个**独立的新对话**（Claude 自己的 fork 语义）：新对话由手机/网页控制，以一条单独的 `… (Fork)` 会话出现在列表里；**原对话完全不受影响、不隐藏、不修改**，两个对话各走各的，可随时在列表里切回原对话（原对话若还在运行，切回去会重新附着为真同步/只读镜像）。
   - **回退到这里**：回到这条消息之前（这条消息及之后都不进入新分支），并把原消息原文填回输入框，下一条消息写入新分支。
   - **编辑并发送**：弹出编辑框（预填原文），修改后从这条消息处派生新分支并立即发送修改后的内容。
   - **复制**：复制全文到剪贴板。
-  - 每一轮的切点按 CLI 的 `--resume-session-at` 语义解析：沿 `parentUuid` 向上找最近的 `stop_reason: end_turn` 助手回复；第一条消息之前没有可回退内容（「回退」会提示改用编辑）。被新分支取代的旧手机分支从列表隐藏（记在 `overrides.json` 的 `superseded_by`，转录文件仍在磁盘）；桌面端原会话和转录完全不动。
-  - 真同步 / 只读镜像会话上做这些操作 = 在**手机端**分出一个新的手机分支并接管（原会话不受影响，可随时切回）；在手机自己的分支上操作则是在该分支上继续派生。
+  - 每一轮的切点按 CLI 的 `--resume-session-at` 语义解析：沿 `parentUuid` 向上找最近的 `stop_reason: end_turn` 助手回复；第一条消息之前没有可回退内容（「回退」会提示改用编辑）。**Fork 不会隐藏原对话**；只有**回退 / 编辑**（它们是在原对话的位置上"改写后继续"，同一个会话位置只该有一个后继）才会把被取代的旧**手机**分支从列表隐藏（记在 `overrides.json` 的 `superseded_by`，转录文件仍在磁盘，可恢复显示）；桌面端原会话和转录完全不动。
+  - 真同步 / 只读镜像会话上做这些操作 = 在**手机端**分出一个新的手机分支并接管（原会话不受影响，仍留在列表里可随时切回）；在手机自己的分支上操作则是在该分支上继续派生（Fork 同样保留旧分支）。
 - **桌面端 Rewind 同步**：桌面端点「Rewind to here」后 CLI 会换新的 cli 会话 id 并起新进程（`hostSessionId` 不变，记录里写 `priorCliSessionIds` / `rewindEdges` / `pendingRewindTo`）。桥接服务轮询注册表时发现旧进程/旧 cli id 失效 → 按同一 `hostSessionId` 找到新的运行中会话并自动重新附着、广播新的 `attached` + `history`；若新 CLI 还没起（桌面端要等发下一条消息），先按 `rewindEdges.forkPoint` 把手机历史裁成回退后的样子并提示「等待桌面端继续…」，之后自动跟随。桌面端在运行中的进程里原地 Rewind（转录被截断重写）时也会检测文件变小并重建历史。旧 cli id 仍留在列表里时点开会自动跳到该桌面会话当前正在用的 cli 会话。
 
 ### 附件上传
@@ -104,17 +105,17 @@
 
 ### 旁聊 Sidechat
 
-问一个**不影响主对话**的小问题：不写入对话记录、不带工具、由同一会话的上下文回答。
+问一个**不影响主对话**的小问题：不写入对话记录、不带工具、由同一会话的上下文回答，可连续追问。
 
 - 子进程会话（Fork / 历史 / 新会话）：通过 CLI 控制协议 `side_question` 直接问，主对话可以同时在跑。
-- 只读镜像 / 真同步会话：起一个临时的 `claude -p --no-session-persistence [--resume <id> --fork-session]` 进程回答（不写入任何会话文件）。
-- 多轮旁聊会带上之前的问答作为 history。
+- 只读镜像 / 真同步会话：桥接服务在第一次旁聊时起一个**常驻的旁聊子进程**——`claude -p --input-format stream-json --output-format stream-json --no-session-persistence --resume <id> --fork-session`（复制一份会话上下文作答，不写任何转录文件）。之后每次追问都发给同一个进程（`control_request` 的 `side_question`，附上之前的问答作为 history），所以是接续的同一段旁聊，不再每问一次起一个新进程；旁聊子进程与主对话的桌面端进程完全独立，主对话在跑也不影响。手机全部断开 / 切换会话 / 停止镜像时子进程被回收，下次旁聊重新起。
+- 多轮旁聊会带上之前的问答作为 history；回答在面板里**就地更新**（只改那一条的答文字，不重建输入框），主对话刷新时旁聊输入框不丢焦点、不丢已输入的文字和光标。
 
 ### 模型 / 思考强度 / Ultracode
 
 - 点「模型」chip 打开菜单：模型列表（别名 · 显示名 · 描述，读取桌面端 `settings.json` 的 `ANTHROPIC_DEFAULT_*_MODEL*`；多个别名映射到同一个上游模型时用 `Fable / Opus / Sonnet / Haiku` 前缀区分）、思考强度 `Low / Medium / High / Extra / Max`、Ultracode 开关。
 - 子进程会话（`can_change_model / can_change_effort` 为 true）：走 CLI 控制协议 `set_model` 与 `apply_flag_settings {effortLevel, ultracode}`，即时生效。
-- 只读镜像 / 真同步：模型、思考强度与 Ultracode 由桌面端原会话进程持有（cc-msg 管道只能注入用户消息，没有控制帧），菜单里这些选项**置灰不可点**，底部说明「真同步/只读：模型、思考强度与 Ultracode 由桌面端原会话持有，手机只能查看；Fork / 回退到手机分支后可切换」——不会再出现点了才弹「不能修改」提示的情况。`attached` 事件里 `can_change_model` / `can_change_effort` / `can_toggle_ultracode` 只在 `child` 模式为 true。要切换请在手机端 Fork / 回退/编辑出一个手机分支（`child` 模式后可自由切换），或到桌面端改。
+- 只读镜像 / 真同步：模型、思考强度与 Ultracode 由桌面端原会话进程持有——桥接服务只能看它的转录、经 cc-msg 管道注入用户消息（管道没有改模型 / effort / Ultracode 的控制帧），桌面端也是在自己进程内用控制请求改的，所以这些选项**无法从手机直接改**。菜单里这些选项置灰不可点，底部说明「真同步/只读：原会话由桌面端进程持有，模型、思考强度与 Ultracode 无法从手机直接改（在桌面端改，或点「Fork 副本」分出手机对话后可改）」——不会再出现点了才弹「不能修改」提示的情况。`attached` 事件里 `can_change_model` / `can_change_effort` / `can_toggle_ultracode` 只在 `child` 模式为 true。要在手机上改，请从用户消息 **Fork**（或回退/编辑）出一个由手机控制的子进程分支——那里 `set_model`、`apply_flag_settings {effortLevel, ultracode}` 即时生效（实测：改 effort 后下一次 api-request 的 effort 变为新值，改 model 后助手模型随之改变；子进程 stdin 的 `/effort high`、`/model claude-sonnet-5` 也有效）。
 
 ### 新建对话
 
@@ -123,7 +124,7 @@
 ### 主题与动画
 
 - 5 套主题：**石墨蓝**（默认，蓝色强调色，无绿色）、**锌灰**、**午夜蓝**、**Claude 暖橙**、**浅色**。颜色全部走 `colors.xml` 令牌，状态栏/导航栏、气泡、卡片、抽屉、弹层跟着变。
-- 动画：新消息淡入上浮、抽屉从左侧滑入、右侧面板从右侧滑入、弹层弹入、发送/工具按钮按压缩放、状态点脉冲、工具行箭头旋转。
+- 动画：新消息淡入上浮、活动状态行 3 点脉冲 + 已用时逐秒跳动、抽屉从左侧滑入、右侧面板从右侧滑入、弹层弹入、发送/工具按钮按压缩放、状态点脉冲、工具行箭头旋转。
 
 ## 会话类型与手机上的能力
 
@@ -131,7 +132,8 @@
 | --- | --- | --- |
 | **正在运行**（Claude 桌面端 / 终端里的交互式会话） | **真同步**：实时跟随转录文件；输入框里发的消息通过该会话的消息管道（cc-msg）注入原会话；审批 / 提问 / 计划确认通过 PermissionRequest hook 转发到手机；中断走管道的 `priority:"now"` 帧；原会话的思考和回复也会流回手机。 | 发送消息（含附件）、审批、回答提问、批准计划、中断、切换审批模式（见下）；Fork 副本在「⋯」面板。 |
 | 运行中的会话找不到消息管道或令牌 | 退化为**只读镜像**：桌面端里发生的一切手机都能看到，输入框禁用。 | 只读；Fork 副本在「⋯」面板（设置里可打开「续接副本」条）。 |
-| **Fork 副本**（`--resume <id> --fork-session`） | 从桌面端会话派生的独立副本，桌面端原会话完全不受影响。 | 发送、审批、问答、计划批准、中断、切换模式、切模型/强度/Ultracode、旁聊（全功能）。 |
+- **Fork 副本**（`--resume <id> --fork-session`） | 从桌面端会话派生的独立副本，桌面端原会话完全不受影响。 | 发送、审批、问答、计划批准、中断、切换模式、切模型/强度/Ultracode、旁聊（全功能）。 |
+| **Fork 行**（从用户消息「从此处 Fork」派生） | 从切点处复制上下文的新独立对话（`claude --resume <源> --resume-session-at <切点> --fork-session --session-id <新 id>`），原对话不受影响、仍在列表里。 | 同 Fork 副本：全功能（含切模型/强度/Ultracode）。 |
 | **历史会话**（`~/.claude/projects` 里已关闭的转录） | 直接 `claude --resume <id>` 续接。 | 全功能。 |
 | **手机新建 / 手机控制中** | 桥接服务自己拉起的 `claude` CLI 子进程。 | 全功能。 |
 
@@ -251,7 +253,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 
 客户端 → 服务端：`auth`、`list_sessions`、`list_projects`、`attach_session`、`fork_session`、`new_session {cwd, model, effort, ultracode, permission_mode, name}`、`user_message {text, attachments?}`、`message_action {op: fork|rewind|edit, message_id, text?}`、`permission_response`、`permission_release`、`interrupt`、`set_permission_mode`、`set_model`、`set_effort`、`set_ultracode`、`get_context_usage`、`get_git {cwd?}`、`list_files {path}`、`read_file {path}`、`sidechat_ask {request_id, question, history}`、`rename_session`、`pin_session`、`archive_session`、`move_session {session_id, group_id}`、`delete_session`、`ping`。
 
-服务端 → 客户端：`hello {cwd, default_cwd, active, busy, mode, platform, models, efforts, default_effort, default_model}`、`sessions {items, active, sections, groups}`、`projects {items}`、`attached {…, can_change_model, can_change_effort, can_toggle_ultracode}`、`history {items}`、`session`、`status`、`user {text, msg_id?, attachments?}`、`prefill {text}`、`delta`、`tool_use {id, name, summary, input}`、`tool_result {tool_use_id, is_error, preview, truncated, full}`、`permission_request`、`permission_resolved`、`turn_end {…, context_used, context_window}`、`context_usage`、`git`、`files`、`file`、`sidechat_reply`、`notice`。
+服务端 → 客户端：`hello {cwd, default_cwd, active, busy, mode, platform, models, efforts, default_effort, default_model}`、`sessions {items, active, sections, groups}`、`projects {items}`、`attached {…, can_change_model, can_change_effort, can_toggle_ultracode}`、`history {items}`、`session`、`status`、`user {text, msg_id?, attachments?}`、`prefill {text}`、`delta`、`tool_use {id, name, summary, input}`、`tool_result {tool_use_id, is_error, preview, truncated, full}`、`permission_request`、`permission_resolved`、`turn_end {…, context_used, context_window}`、`context_usage`、`git`、`files`、`file`、`sidechat_reply`、`activity {active, kind: thinking|text|tool, label, since, elapsed_ms}`、`notice`。
 
 ## 第二步：安卓端连接
 
@@ -309,6 +311,11 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
   - 回退 / Fork 到第一条消息：回退会提示没有可回退内容；Fork 从开头开始。
 - **真同步下的模型菜单**：`attached` 为 `live` 时 `can_change_model = false`、`can_change_effort = false`、`can_toggle_ultracode = false`；App 截图确认模型行、思考强度按钮、Ultracode 开关都置灰不可点，底部显示说明文字，不再弹出「不能修改」的提示。
 - **插件安装**：`node plugin/install.mjs` → 插件 `remote-bridge@remote-bridge` 已启用、`~/.claude/settings.json` 里新增我们的 PermissionRequest hook 且保留 Clawd 的 23333 条目、配置写入 `~/.claude-remote/config.json`。
+- **活动状态行**（WS 脚本 + 模拟器截图实测）：真同步会话里截图看到 3 个橙色圆点 + 工具真实描述（`Wait for history render and screenshot again`）+ 跳动的 `8s` / `3s` / `5s` 与末尾箭头；回放历史结束后状态行随工具调用实时切换，回合结束消失。JSON 协议里 `activity {active, kind, label, since, elapsed_ms}` 与 `{active:false}` 经 `ws-verify-lab.mjs` 核对。
+- **旁聊接续 + 输入框焦点**（模拟器实测）：打开右面板「旁聊」，在真同步会话上问 “what does this project do in one sentence” → 得到基于本会话上下文的回答；追问 “and who wrote it” → 回答正确指到本会话（用户 + Claude Code、`feat/desktop-sync` 分支），证明两问是同一段接续对话。回答到达、主对话同时持续更新（工具组计数在变）时 `uiautomator` 显示旁聊 `EditText focused="true"` 且已输入的文字仍在，输入框没有失焦。之前 WS 脚本（`ws-verify-lab.mjs`）也核对过 3 连问上下文正确且不写转录。
+- **完整历史回放**（模拟器截图 + `fork-semantics-lab.mjs`）：当前长会话点开会看到本轮之前的更早用户气泡（`[Request interrupted by user]`、`/model`、`/autocompact`、`继续吧` 等），一直往上滚都是历史轮次，底部活动状态行仍在。
+- **Fork 语义**（`fork-semantics-lab.mjs` 实测）：在真同步会话的某条用户消息处 Fork → 会话列表里同时出现原会话（`owner: desktop, live: true`）与新的 `… (Fork)`（`owner: remote, live: true`，新 session id，子进程 `can_change_model/can_change_effort = true`）；原会话未被隐藏、未改名、转录不变；切回原会话重新附着为真同步；再点 Fork 行按同一 id `--resume` 重新附着（历史 590 条事件）；删除 Fork 行只移除该行；两次测试的 Fork 行都已删除，桥接恢复附着原会话。
+- **模型 / 思考强度 / Ultracode 实测**：真同步下菜单只读（不能从手机改，原因见上）；在手机子进程里 `set_model claude-opus-5` / `apply_flag_settings {effortLevel:'max'}` 后下一次 api-request 的 `model` / `effort` 确实变为新值（`ctl-lab3.mjs`）。
 
 ## 已知限制
 
@@ -327,12 +334,13 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
   - WSL 里的会话：需要 WSL 处于运行状态且 `wsl.exe` / `node` 可用；WSL 会话要重启一次才会加载新装的 PermissionRequest hook（否则审批只在桌面端弹出，手机端仍可看和发消息）；WSL 里如果只有某些用户装了 hook，以会话所属用户为准。
 - 只读镜像（找不到管道）不解析桌面端正在等待的权限气泡；需要手机审批请用真同步（需 hook）或 Fork 副本。
 - **桌面端 Rewind 同步**：桥接服务通过轮询 `~/.claude/sessions/<pid>.json`、桌面端会话记录（`priorCliSessionIds` / `rewindEdges` / `pendingRewindTo`）以及转录文件大小变化来发现桌面端回退并重新附着/裁剪历史。这套逻辑写了并做了单元级的路径检查（`desktopRecordForCli` / `currentCliOf` 在真实桌面端数据上可用），但**没有在真实桌面端点击 Rewind 做端到端实测**（避免打断正在进行的桌面端会话）；若桌面端在回退后立即退出或长时间不发消息，手机端会停在「等待桌面端继续…」直到超时。桌面端原地 Rewind 如果只是追加新分支而不缩小文件，手机端会看到新内容追加在旧内容之后（历史不清空）。
-- 子代理（Task）内部的工具调用不单独展示（转录里 `isSidechain` 的行被过滤）；每个会话历史只保留最近 500 条事件回放；转录里的压缩摘要（`isCompactSummary`）不再被当成用户气泡显示。
+- 子代理（Task）内部的工具调用不单独展示（转录里 `isSidechain` 的行被跳过）；**历史回放不再只取最近 500 条**：按转录的对话树重放——从最后一条有效消息沿 `parentUuid` 走到根（压缩边界 `compact_boundary` 行改走 `logicalParentUuid`），把与链上消息共享 `message.id` 的并行兄弟行（同一轮的多个内容块）一并纳入，再补上这些行 `tool_use.id` 引用到的工具结果；上限 8000 条事件 / 32 MB（超限时从最旧的开始截）。实测当前长会话（约 10,600 行转录）回放出 3,200–3,300 条事件、9 个用户气泡、1,259 个工具调用（仅 1 个未配对的在跑工具结果），手机端能看到最早一轮起的全部用户消息。事件很多时手机端首次渲染要等几秒（先白屏再一次性铺开，不是丢消息）。转录里的压缩摘要（`isCompactSummary`）不再被当成用户气泡显示。
 - 新会话/续接会话默认以 `default` 权限模式启动，桌面端原来的 `auto` 等模式不会继承（可在手机切换）。
 - 通过 `--resume` 续接一个已关闭的桌面端会话后，桌面端 App 列表里仍会保留旧条目；两者不会自动合并。
 - **桌面端数据同步是只读快照**：桌面端打开时才会写这些文件，桥接服务每 3 秒重读一次；在桌面端里改的分组/置顶在手机抽屉里最多延迟几秒出现。移动分组、重命名、置顶、归档、删除只在桥接服务自己的 `overrides.json` 里生效（重命名额外写 `custom-title`），**不会**写回桌面端的 `claude_desktop_config.json` 或会话索引文件。
 - **上下文用量**：子进程会话（Fork / 历史 / 新会话）能拿到 CLI 的实时 `get_context_usage`（首轮对话前不可用，会先显示估算值）；只读镜像 / 真同步会话拿不到实时值，按转录里最近一次请求的用量估算（带 `≈` 标记）。桌面端账本来自 `usage-ledger`，只统计桌面端记录的轮次。
-- **旁聊**：子进程会话用 CLI 的 `side_question` 控制请求；只读/真同步会临时起一个 `claude -p` 子进程，耗时几秒到十几秒，且要等它结束才返回，不能中途打断；旁聊历史只保存在当前页面/App 进程里，不写入会话。
+- **旁聊**：子进程会话用 CLI 的 `side_question` 控制请求；只读/真同步用一个常驻的 fork 副本旁聊子进程（第一个问题冷启动要几秒，之后追问复用同一进程、很快），一次只处理一个问题，要等回答返回才能问下一个，不能中途打断；旁聊历史在桥接服务的内存里（按当前活动会话）和当前页面/App 进程里各存一份，不写入任何会话转录；手机全部断开 / 切换会话 / 停止镜像时旁聊子进程被回收。
+- **活动状态行**：真同步 / 只读镜像下由转录的 `call-started` 行、助手 `tool_use` 块与 desktop 注册表的 `status/busy`、`promptedAt` 推算；子进程会话由 CLI 的流式事件推算。工具没有 `description` 时只显示「工具名 · 摘要」；一次跑多个工具时只显示最近开始的那个；状态行只反映当前正在跑的那一步，历史轮次不保留。
 - **附件**：单文件 ≤8MB，一次 ≤8 个；图片在 App 里压缩到 ≤1568px JPEG；网页端不压缩（直接 base64 原图）。选择文件在模拟器里没有文件管理器可测，只验证了网页端的文件选择路径。
 - 主题/思考显示等设置只作用于安卓 App；浏览器客户端固定深色（石墨蓝）主题，没有设置面板（续接副本条在网页端已默认去掉，Fork 入口在「⋯」面板）。
 - 模型列表来自桌面端 `settings.json` 的 `ANTHROPIC_DEFAULT_*_MODEL*`；若所有别名映射到同一个上游模型，菜单里用 `Fable / Opus / Sonnet / Haiku` 前缀区分，但显示名仍是上游模型名。

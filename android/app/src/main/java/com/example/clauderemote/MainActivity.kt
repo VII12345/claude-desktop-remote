@@ -131,6 +131,30 @@ class MainActivity : Activity() {
     private var sideChatInput: EditText? = null
     private var sideChatBusy = false
     private var sideChatSeq = 0
+    private var sideChatAnswerViews = HashMap<String, TextView>()
+    private var sideChatFocused = false
+    private var sideChatCursor = 0
+    private var sideChatInputRow: LinearLayout? = null
+
+    // 活动状态行（思考中 / 正在执行的工具 + 已用时 + 脉冲动画）
+    private var activityRow: LinearLayout? = null
+    private var activityLabel: TextView? = null
+    private var activityElapsed: TextView? = null
+    private var activityOn = false
+    private var activityBaseMs = 0L
+    private var activityAt = 0L
+    private var activityDots: List<View> = emptyList()
+    private var activityAnims: List<android.animation.ObjectAnimator> = emptyList()
+    private val activityTick = object : Runnable {
+        override fun run() {
+            if (!activityOn) return
+            val ms = activityBaseMs + (android.os.SystemClock.uptimeMillis() - activityAt)
+            activityElapsed?.text = fmtElapsed(ms)
+            main.postDelayed(this, 1000L)
+        }
+    }
+    // 历史批量回放期间暂停逐条自动滚动，回放结束后滚一次
+    private var bulkReplay = false
 
     // 抽屉 / 右侧面板引用
     private var drawerScrim: FrameLayout? = null
@@ -631,6 +655,7 @@ class MainActivity : Activity() {
         hideOverlay()
         closeDrawer(instant = true)
         closeRightPanel(instant = true)
+        if (s != "chat") { activityOn = false; main.removeCallbacks(activityTick); stopActivityAnim() }
         screen = s
         loginView.visibility = if (s == "login") View.VISIBLE else View.GONE
         listView.visibility = if (s == "list") View.VISIBLE else View.GONE
@@ -790,12 +815,37 @@ class MainActivity : Activity() {
         msgScroll.addView(frame, ViewGroup.LayoutParams(-1, -2))
         col.addView(msgScroll, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        // 底部：只读提示（设置里开启时才显示）+ 附件预览 + 胶囊输入框 + 底部 chips
+        // 底部：活动状态行（正在做什么 + 已用时）+ 只读提示（设置里开启时才显示）+ 附件预览 + 胶囊输入框 + 底部 chips
         val footerWrap = FrameLayout(this)
         val footer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), dp(4), dp(8), dp(10))
         }
+
+        // 活动状态行（仿桌面端）：Thinking 1m 17s / <工具描述> 53s，左侧三个橙色脉冲点，右侧箭头
+        activityRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(4), dp(6), dp(6))
+            visibility = View.GONE
+        }
+        val dotsBox = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val dots = ArrayList<View>()
+        for (i in 0 until 3) {
+            val dv = View(this).apply { background = oval(color(R.color.dot_warn)) }
+            dots.add(dv)
+            dotsBox.addView(dv, lp(width = 5, height = 5).apply { if (i > 0) leftMargin = dp(2) })
+        }
+        activityDots = dots
+        activityRow!!.addView(dotsBox, lp(end = 8, width = -2))
+        activityLabel = closeable(text("", 13f, color(R.color.text), medium = true)).apply {
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+        }
+        activityRow!!.addView(activityLabel, LinearLayout.LayoutParams(0, -2, 1f))
+        activityElapsed = closeable(text("", 13f, color(R.color.muted), mono = true)).apply { setPadding(dp(8), 0, dp(2), 0) }
+        activityRow!!.addView(activityElapsed, lp(width = -2))
+        activityRow!!.addView(icon(R.drawable.ic_chevron_right, 13, color(R.color.extra_muted)), lp(start = 2, width = 13, height = 13))
+        footer.addView(activityRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
 
         roBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1346,7 +1396,7 @@ class MainActivity : Activity() {
         ucRow.addView(ucCol, LinearLayout.LayoutParams(0, -2, 1f))
         ucRow.addView(sw, lp(start = 8, width = SW_W, height = SW_H))
         card.addView(ucRow, lp(width = -1))
-        if (!canChangeModel || !canChangeEffort) card.addView(closeable(text("真同步/只读：模型、思考强度与 Ultracode 由桌面端原会话持有，手机只能查看；Fork / 回退到手机分支后可切换", 11f, color(R.color.extra_muted))), lp(start = 10, top = 6, end = 10, bottom = 2, width = -1))
+        if (!canChangeModel || !canChangeEffort) card.addView(closeable(text("真同步/只读：原会话由桌面端进程持有，模型、思考强度与 Ultracode 无法从手机直接改（在桌面端改，或点「Fork 副本」分出手机对话后可改）", 11f, color(R.color.extra_muted))), lp(start = 10, top = 6, end = 10, bottom = 2, width = -1))
 
         val menuW = minOf(screenW - dp(24), dp(340))
         card.measure(View.MeasureSpec.makeMeasureSpec(menuW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
@@ -1860,37 +1910,34 @@ class MainActivity : Activity() {
 
     private fun renderSideChatTab(body: LinearLayout) {
         body.addView(closeable(text("旁聊 Sidechat", 15f, color(R.color.text), medium = true)), lp(top = 4, bottom = 2))
-        body.addView(closeable(text("不影响主对话：不写入对话记录、不带工具；由同一会话的上下文回答（子进程用 CLI side_question，其它模式用临时 CLI 续接一次）。", 11f, color(R.color.muted))), lp(bottom = 10))
+        body.addView(closeable(text("不影响主对话：不写入对话记录、不带工具；由同一会话的上下文回答（常驻旁聊子进程，可连续追问）。", 11f, color(R.color.muted))), lp(bottom = 10))
         sideChatBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        for (h in sideChatHistory) {
-            val q = h.optString("question"); val a = h.optString("answer"); val err = h.optString("error")
-            val qb = text(q, 14f, color(R.color.text), selectable = true).apply {
-                setPadding(dp(12), dp(8), dp(12), dp(8))
-                background = GradientDrawable().apply { setColor(color(R.color.surface3)); cornerRadii = floatArrayOf(dpf(14f), dpf(14f), dpf(14f), dpf(14f), dpf(14f), dpf(14f), dpf(3f), dpf(3f)) }
-            }
-            sideChatBox!!.addView(qb, lp(top = 8, bottom = 4, width = -1))
-            val answer = if (a.isNotEmpty()) a else if (err.isNotEmpty()) "（失败：$err）" else "…"
-            val ab = text("", 14f, if (err.isNotEmpty() && a.isEmpty()) color(R.color.err) else color(R.color.text), selectable = true).apply {
-                setPadding(dp(4), dp(4), dp(4), dp(4))
-                setLineSpacing(dpf(2f), 1f)
-                movementMethod = LinkMovementMethod.getInstance()
-                highlightColor = Color.TRANSPARENT
-            }
-            ab.text = if (err.isNotEmpty() && a.isEmpty()) answer else Markdown.render(answer, mdStyle(), 14f)
-            sideChatBox!!.addView(ab, lp(top = 2, bottom = 6, width = -1))
-        }
+        sideChatAnswerViews.clear()
+        for (h in sideChatHistory) addSideChatEntry(h.optString("question"), h.optString("request_id"), h.optString("answer"), h.optString("error"), animate = false)
         body.addView(sideChatBox, lp(width = -1))
         val inputRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(4), dp(4), dp(4))
             background = rounded(color(R.color.surface2), 22, dp(1), color(R.color.border))
         }
+        sideChatInputRow = inputRow
         val e = EditText(this).apply {
             hint = "问一个旁聊问题…"
             setHintTextColor(color(R.color.extra_muted)); setTextColor(color(R.color.text)); textSize = 14f
             background = null; setPadding(dp(4), dp(10), dp(4), dp(10)); maxLines = 4
             tintInput(this)
             setText(sideChatPending)
+            val cur = sideChatCursor.coerceIn(0, text.length)
+            setSelection(cur)
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    sideChatPending = s?.toString() ?: ""
+                    sideChatCursor = selectionStart.coerceAtLeast(0)
+                }
+            })
+            setOnFocusChangeListener { _, has -> sideChatFocused = has }
         }
         sideChatInput = e
         inputRow.addView(e, LinearLayout.LayoutParams(0, -2, 1f))
@@ -1903,19 +1950,60 @@ class MainActivity : Activity() {
         body.addView(inputRow, lp(top = 10, width = -1))
     }
 
+    /** 旁聊问答的一条：问气泡 + 答（或 … / 失败）。rid 非空时把答的 TextView 记下来，回包就地更新、不重建输入行。 */
+    private fun addSideChatEntry(q: String, rid: String, a: String = "", err: String = "", animate: Boolean = true) {
+        val box = sideChatBox ?: return
+        val qb = text(q, 14f, color(R.color.text), selectable = true).apply {
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply { setColor(color(R.color.surface3)); cornerRadii = floatArrayOf(dpf(14f), dpf(14f), dpf(14f), dpf(14f), dpf(14f), dpf(14f), dpf(3f), dpf(3f)) }
+        }
+        val ab = text("", 14f, if (err.isNotEmpty() && a.isEmpty()) color(R.color.err) else color(R.color.text), selectable = true).apply {
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            setLineSpacing(dpf(2f), 1f)
+            movementMethod = LinkMovementMethod.getInstance()
+            highlightColor = Color.TRANSPARENT
+        }
+        ab.text = sideChatAnswerText(a, err)
+        if (rid.isNotEmpty()) sideChatAnswerViews[rid] = ab
+        box.addView(qb, lp(top = 8, bottom = 4, width = -1))
+        box.addView(ab, lp(top = 2, bottom = 6, width = -1))
+        if (animate) { fadeIn(qb, 8f); fadeIn(ab, 8f) }
+        scrollRightPanel()
+    }
+
+    private fun sideChatAnswerText(a: String, err: String): CharSequence {
+        val answer = if (a.isNotEmpty()) a else if (err.isNotEmpty()) "（失败：$err）" else "…"
+        return if (err.isNotEmpty() && a.isEmpty()) answer else Markdown.render(answer, mdStyle(), 14f)
+    }
+
+    private fun scrollRightPanel() {
+        val sv = rightBody?.parent as? ScrollView ?: return
+        sv.post { sv.scrollTo(0, maxOf(0, (sv.getChildAt(0)?.height ?: 0) - sv.height)) }
+    }
+
+    /** 旁聊回包：只改对应答文字，不重建面板（否则输入框会被销毁、失焦）。 */
+    private fun updateSideChatAnswer(rid: String) {
+        val h = sideChatHistory.firstOrNull { it.optString("request_id") == rid } ?: return
+        val tv = sideChatAnswerViews[rid] ?: return
+        val err = h.optString("error"); val a = h.optString("answer")
+        tv.setTextColor(if (err.isNotEmpty() && a.isEmpty()) color(R.color.err) else color(R.color.text))
+        tv.text = sideChatAnswerText(a, err)
+    }
+
     private fun sendSideChat() {
         val e = sideChatInput ?: return
         val q = e.text.toString().trim()
         if (q.isEmpty() || sideChatBusy) return
         sideChatBusy = true
         sideChatPending = ""
+        sideChatCursor = 0
         e.setText("")
         val rid = "sc-" + (++sideChatSeq) + "-" + System.currentTimeMillis()
         val hist = JSONArray()
         for (h in sideChatHistory) if (h.optString("answer").isNotEmpty()) hist.put(JSONObject().put("question", h.optString("question")).put("response", h.optString("answer")))
         sideChatHistory.add(JSONObject().put("request_id", rid).put("question", q).put("answer", "").put("error", ""))
         send(JSONObject().put("type", "sidechat_ask").put("request_id", rid).put("question", q).put("history", hist))
-        if (rightTab == "sidechat") renderRightPanel()
+        if (rightTab == "sidechat" && rightScrim != null) addSideChatEntry(q, rid)
     }
 
     // ---------------------------------------------------------------- 连接
@@ -2055,12 +2143,15 @@ class MainActivity : Activity() {
             }
             "attached" -> {
                 val prevSid = activeSid
+                val sameSid = prevSid.isNotEmpty() && prevSid == ev.optString("session_id", "")
                 activeSid = ev.optString("session_id", "")
                 activeKind = ev.optString("mode", "")
                 // 切到另一个会话时清掉上一个会话残留的输入/附件；同一会话的 rewind 会紧跟着发 prefill 事件把原文填回来
                 if (prevSid.isNotEmpty() && prevSid != activeSid) { input.setText(""); if (attachments.isNotEmpty()) { attachments.clear(); renderAttachments() } }
                 clearMessages()
-                showScreen("chat")
+                // 同一会话重新 attached（刷新/回退同步/旋转重建后重新拉取）时保留右侧面板（旁聊等）不关闭，
+                // 否则正在旁聊的输入框会被销毁而失焦；只有从别的页面进来或换了会话才走 showScreen 关面板。
+                if (screen == "chat" && sameSid) { hideOverlay() } else showScreen("chat")
                 val st = if (ev.optBoolean("busy")) "busy" else "ready"
                 updateStatusDot(st)
                 serverMode = ev.optString("permission_mode", "default")
@@ -2105,13 +2196,16 @@ class MainActivity : Activity() {
             "history" -> {
                 clearStreaming()
                 val items = ev.optJSONArray("items") ?: return
-                for (i in 0 until items.length()) {
-                    val it = items.getJSONObject(i)
-                    val type = it.optString("type")
-                    if (type == "permission_request" || type == "permission_resolved" || type == "status" || type == "hello" || type == "history") continue
-                    renderHistoryItem(it)
-                }
-                scrollBottom()
+                bulkReplay = true
+                try {
+                    for (i in 0 until items.length()) {
+                        val it = items.getJSONObject(i)
+                        val type = it.optString("type")
+                        if (type == "permission_request" || type == "permission_resolved" || type == "status" || type == "hello" || type == "history") continue
+                        renderHistoryItem(it)
+                    }
+                } finally { bulkReplay = false }
+                if (items.length() > 0) { endToolGroup(); scrollBottom() }
             }
             "session" -> {
                 if (ev.optString("session_id").isNotEmpty()) activeSid = ev.optString("session_id")
@@ -2160,8 +2254,10 @@ class MainActivity : Activity() {
                 for (h in sideChatHistory) {
                     if (h.optString("request_id") == rid) { h.put("answer", ev.optString("answer", "")); h.put("error", ev.optString("error", "")); break }
                 }
-                if (rightTab == "sidechat" && rightScrim != null) renderRightPanel()
+                // 就地更新答文字，不重建面板：输入框保持焦点和已输入内容
+                updateSideChatAnswer(rid)
             }
+            "activity" -> handleActivity(ev)
             "notice" -> addSystem(ev.optString("text"))
         }
     }
@@ -2470,13 +2566,13 @@ class MainActivity : Activity() {
             r.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
             sheet.addView(r, lp(width = -1))
         }
-        row(R.drawable.ic_git_branch, "从此处 Fork", "保留这条消息之前的上下文，分出新分支继续", canAct) {
+        row(R.drawable.ic_git_branch, "从此处 Fork", "分出一个独立的新对话（保留到这里为止的上下文）；原对话不受影响", canAct) {
             send(JSONObject().put("type", "message_action").put("op", "fork").put("message_id", msgId))
         }
         row(R.drawable.ic_restore, "回退到这里", "回到这条消息之前，并把原文填回输入框", canAct) {
             send(JSONObject().put("type", "message_action").put("op", "rewind").put("message_id", msgId).put("text", text))
         }
-        row(R.drawable.ic_pencil, "编辑并发送", "修改这条消息后作为新分支重新发送", canAct) { showEditMessageDialog(msgId, text) }
+        row(R.drawable.ic_pencil, "编辑并发送", "修改这条消息后重新发送", canAct) { showEditMessageDialog(msgId, text) }
         row(R.drawable.ic_copy, "复制", "复制这条消息的全文", text.isNotEmpty()) {
             try {
                 val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
@@ -2485,8 +2581,8 @@ class MainActivity : Activity() {
             } catch (_: Exception) { }
         }
         if (activeKind == "live" || activeKind == "mirror") {
-            val hint = if (activeKind == "live") "真同步会话：Fork / 回退 / 编辑会在手机端从这条消息处分出新分支并由手机接管，桌面端原会话不受影响。"
-            else "只读镜像会话：Fork / 回退 / 编辑会在手机端从这条消息处分出新分支并由手机接管，桌面端原会话不受影响。"
+            val hint = if (activeKind == "live") "真同步会话：Fork 会分出一个独立的新对话（手机端控制），原对话不受影响；回退 / 编辑会改写当前对话。"
+            else "只读镜像会话：Fork 会分出一个独立的新对话（手机端控制），原对话不受影响；回退 / 编辑会改写当前对话。"
             sheet.addView(closeable(text(hint, 11f, color(R.color.extra_muted))), lp(start = 12, top = 6, end = 12, width = -1))
         }
         if (!canAct) sheet.addView(closeable(text("这条消息缺少定位信息（旧缓存），请重新进入会话后再试；目前只能复制", 11f, color(R.color.extra_muted))), lp(start = 12, top = 6, end = 12, width = -1))
@@ -2510,7 +2606,7 @@ class MainActivity : Activity() {
             isClickable = true; setOnClickListener { }
         }
         card.addView(text("编辑并发送", 17f, color(R.color.text), medium = true), lp(width = -1))
-        card.addView(closeable(text("会从这条消息处分出新分支，并把修改后的内容发给 Claude", 11f, color(R.color.muted))), lp(top = 4, width = -1))
+        card.addView(closeable(text("会从这条消息处分出新对话，并把修改后的内容发给 Claude", 11f, color(R.color.muted))), lp(top = 4, width = -1))
         val edit = EditText(this).apply {
             setText(text); setSelection(text.length)
             setTextColor(color(R.color.text)); setHintTextColor(color(R.color.extra_muted)); hint = "消息内容"
@@ -3516,6 +3612,11 @@ class MainActivity : Activity() {
         permCards.clear()
         permActions.clear()
         clearStreaming()
+        // 新会话/切换前先收起活动状态行；随后的 attached 会带上服务端当前的活动状态
+        activityOn = false
+        main.removeCallbacks(activityTick)
+        stopActivityAnim()
+        activityRow?.visibility = View.GONE
     }
 
     private fun updateStatusDot(state: String) {
@@ -3533,6 +3634,71 @@ class MainActivity : Activity() {
     }
 
     private fun scrollBottom() {
-        msgScroll.post { msgScroll.fullScroll(View.FOCUS_DOWN) }
+        if (bulkReplay) return
+        // 不要用 fullScroll(FOCUS_DOWN)：它会 focusSearch + requestFocus，主对话来新消息时会把焦点从旁聊输入框抢走；
+        // 这里直接滚到底，不碰焦点。
+        msgScroll.post {
+            val child = msgScroll.getChildAt(0) ?: return@post
+            val target = maxOf(0, child.height - msgScroll.height)
+            if (msgScroll.scrollY != target) msgScroll.scrollTo(0, target)
+        }
+    }
+
+    // ---------------------------------------------------------------- 活动状态行
+    private fun fmtElapsed(ms: Long): String {
+        val s = (ms / 1000).coerceAtLeast(0)
+        return if (s < 60) "${s}s" else "${s / 60}m ${s % 60}s"
+    }
+
+    private fun stopActivityAnim() {
+        for (a in activityAnims) { try { a.cancel() } catch (_: Exception) {} }
+        activityAnims = emptyList()
+    }
+
+    private fun startActivityAnim() {
+        if (activityAnims.isNotEmpty()) return
+        val anims = ArrayList<android.animation.ObjectAnimator>()
+        for ((i, dv) in activityDots.withIndex()) {
+            dv.alpha = 0.25f
+            val a = android.animation.ObjectAnimator.ofFloat(dv, "alpha", 0.25f, 1f)
+            a.duration = 420L; a.startDelay = i * 140L
+            a.repeatCount = android.animation.ValueAnimator.INFINITE
+            a.repeatMode = android.animation.ValueAnimator.REVERSE
+            a.interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+            a.start()
+            anims.add(a)
+        }
+        activityAnims = anims
+    }
+
+    private fun handleActivity(ev: JSONObject) {
+        val active = ev.optBoolean("active", false)
+        val row = activityRow ?: return
+        if (!active) {
+            activityOn = false
+            main.removeCallbacks(activityTick)
+            stopActivityAnim()
+            row.visibility = View.GONE
+            return
+        }
+        val kind = ev.optString("kind", "thinking")
+        val label = ev.optString("label", "Thinking")
+        activityLabel?.text = label
+        val base = ev.optLong("elapsed_ms", 0L)
+        activityBaseMs = base
+        activityAt = android.os.SystemClock.uptimeMillis()
+        activityElapsed?.text = fmtElapsed(base)
+        if (row.visibility != View.VISIBLE) {
+            row.visibility = View.VISIBLE
+            fadeIn(row, 6f)
+        }
+        if (!activityOn) {
+            activityOn = true
+            main.removeCallbacks(activityTick)
+            main.postDelayed(activityTick, 1000L)
+            startActivityAnim()
+        }
+        // 颜色：思考/正文用 muted，工具执行用 warn（橙色脉冲点）
+        activityLabel?.setTextColor(if (kind == "tool") color(R.color.text) else color(R.color.muted))
     }
 }
