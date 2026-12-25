@@ -37,6 +37,10 @@
 | --- | --- | --- |
 | <img src="docs/screenshots/app-sidechat.png" width="230"> | <img src="docs/screenshots/app-attach-menu.png" width="230"> | <img src="docs/screenshots/app-settings-light.png" width="230"> |
 
+| 用户消息长按操作（Fork / 回退 / 编辑 / 复制） | 回退后原文填回输入框 | 真同步下模型菜单只读置灰 |
+| --- | --- | --- |
+| <img src="docs/screenshots/app-message-actions.png" width="230"> | <img src="docs/screenshots/app-rewind.png" width="230"> | <img src="docs/screenshots/app-model-menu-readonly.png" width="230"> |
+
 浏览器客户端（同一套功能，深色主题）：
 
 | 会话列表（桌面端分组） | 对话（Markdown 渲染 + 工具组） |
@@ -73,6 +77,14 @@
 - 底部输入区：输入框（多行自适应）、`＋` 附件菜单、审批模式下拉（`default / auto / acceptEdits / plan / dontAsk / bypassPermissions`）、中断按钮、发送按钮。
 - 输入框下方 **chips**：`项目`（打开文件面板）、`位置`（本地 / WSL · Debian，打开操作面板）、`分支`（打开 Git 面板）、`模型 effort`（弹出模型/思考强度/Ultracode 菜单）、`上下文 N%`（打开上下文面板）。上下文为实时值时显示 `N%`，估算值时带 `≈`。
 - **续接副本**条默认隐藏：只读镜像 / 真同步时不再占用输入框上方，可在 **设置 → 对话显示 → 显示「续接副本」条** 打开；Fork 入口在「⋯」面板与行菜单里。
+- **用户消息长按操作（Fork / 回退 / 编辑 / 复制）**：长按任意用户气泡弹出底部面板（网页端为悬停快捷按钮 + 右键 / 长按菜单）：
+  - **从此处 Fork**：保留这条消息之前的上下文（到上一条完整回复结束为止），用 `claude --resume <会话> --resume-session-at <切点> --fork-session --session-id <新 id>` 派生出一个由手机/网页控制的新分支。
+  - **回退到这里**：回到这条消息之前（这条消息及之后都不进入新分支），并把原消息原文填回输入框，下一条消息写入新分支。
+  - **编辑并发送**：弹出编辑框（预填原文），修改后从这条消息处派生新分支并立即发送修改后的内容。
+  - **复制**：复制全文到剪贴板。
+  - 每一轮的切点按 CLI 的 `--resume-session-at` 语义解析：沿 `parentUuid` 向上找最近的 `stop_reason: end_turn` 助手回复；第一条消息之前没有可回退内容（「回退」会提示改用编辑）。被新分支取代的旧手机分支从列表隐藏（记在 `overrides.json` 的 `superseded_by`，转录文件仍在磁盘）；桌面端原会话和转录完全不动。
+  - 真同步 / 只读镜像会话上做这些操作 = 在**手机端**分出一个新的手机分支并接管（原会话不受影响，可随时切回）；在手机自己的分支上操作则是在该分支上继续派生。
+- **桌面端 Rewind 同步**：桌面端点「Rewind to here」后 CLI 会换新的 cli 会话 id 并起新进程（`hostSessionId` 不变，记录里写 `priorCliSessionIds` / `rewindEdges` / `pendingRewindTo`）。桥接服务轮询注册表时发现旧进程/旧 cli id 失效 → 按同一 `hostSessionId` 找到新的运行中会话并自动重新附着、广播新的 `attached` + `history`；若新 CLI 还没起（桌面端要等发下一条消息），先按 `rewindEdges.forkPoint` 把手机历史裁成回退后的样子并提示「等待桌面端继续…」，之后自动跟随。桌面端在运行中的进程里原地 Rewind（转录被截断重写）时也会检测文件变小并重建历史。旧 cli id 仍留在列表里时点开会自动跳到该桌面会话当前正在用的 cli 会话。
 
 ### 附件上传
 
@@ -102,7 +114,7 @@
 
 - 点「模型」chip 打开菜单：模型列表（别名 · 显示名 · 描述，读取桌面端 `settings.json` 的 `ANTHROPIC_DEFAULT_*_MODEL*`；多个别名映射到同一个上游模型时用 `Fable / Opus / Sonnet / Haiku` 前缀区分）、思考强度 `Low / Medium / High / Extra / Max`、Ultracode 开关。
 - 子进程会话（`can_change_model / can_change_effort` 为 true）：走 CLI 控制协议 `set_model` 与 `apply_flag_settings {effortLevel, ultracode}`，即时生效。
-- 只读镜像 / 真同步：模型与强度跟随桌面端（菜单里会提示），要切换请 Fork 副本。
+- 只读镜像 / 真同步：模型、思考强度与 Ultracode 由桌面端原会话进程持有（cc-msg 管道只能注入用户消息，没有控制帧），菜单里这些选项**置灰不可点**，底部说明「真同步/只读：模型、思考强度与 Ultracode 由桌面端原会话持有，手机只能查看；Fork / 回退到手机分支后可切换」——不会再出现点了才弹「不能修改」提示的情况。`attached` 事件里 `can_change_model` / `can_change_effort` / `can_toggle_ultracode` 只在 `child` 模式为 true。要切换请在手机端 Fork / 回退/编辑出一个手机分支（`child` 模式后可自由切换），或到桌面端改。
 
 ### 新建对话
 
@@ -237,9 +249,9 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 
 ### WebSocket 协议速查
 
-客户端 → 服务端：`auth`、`list_sessions`、`list_projects`、`attach_session`、`fork_session`、`new_session {cwd, model, effort, ultracode, permission_mode, name}`、`user_message {text, attachments?}`、`permission_response`、`permission_release`、`interrupt`、`set_permission_mode`、`set_model`、`set_effort`、`set_ultracode`、`get_context_usage`、`get_git {cwd?}`、`list_files {path}`、`read_file {path}`、`sidechat_ask {request_id, question, history}`、`rename_session`、`pin_session`、`archive_session`、`move_session {session_id, group_id}`、`delete_session`、`ping`。
+客户端 → 服务端：`auth`、`list_sessions`、`list_projects`、`attach_session`、`fork_session`、`new_session {cwd, model, effort, ultracode, permission_mode, name}`、`user_message {text, attachments?}`、`message_action {op: fork|rewind|edit, message_id, text?}`、`permission_response`、`permission_release`、`interrupt`、`set_permission_mode`、`set_model`、`set_effort`、`set_ultracode`、`get_context_usage`、`get_git {cwd?}`、`list_files {path}`、`read_file {path}`、`sidechat_ask {request_id, question, history}`、`rename_session`、`pin_session`、`archive_session`、`move_session {session_id, group_id}`、`delete_session`、`ping`。
 
-服务端 → 客户端：`hello {cwd, default_cwd, active, busy, mode, platform, models, efforts, default_effort, default_model}`、`sessions {items, active, sections, groups}`、`projects {items}`、`attached {…}`、`history {items}`、`session`、`status`、`user`、`delta`、`tool_use {id, name, summary, input}`、`tool_result {tool_use_id, is_error, preview, truncated, full}`、`permission_request`、`permission_resolved`、`turn_end {…, context_used, context_window}`、`context_usage`、`git`、`files`、`file`、`sidechat_reply`、`notice`。
+服务端 → 客户端：`hello {cwd, default_cwd, active, busy, mode, platform, models, efforts, default_effort, default_model}`、`sessions {items, active, sections, groups}`、`projects {items}`、`attached {…, can_change_model, can_change_effort, can_toggle_ultracode}`、`history {items}`、`session`、`status`、`user {text, msg_id?, attachments?}`、`prefill {text}`、`delta`、`tool_use {id, name, summary, input}`、`tool_result {tool_use_id, is_error, preview, truncated, full}`、`permission_request`、`permission_resolved`、`turn_end {…, context_used, context_window}`、`context_usage`、`git`、`files`、`file`、`sidechat_reply`、`notice`。
 
 ## 第二步：安卓端连接
 
@@ -289,6 +301,13 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 - 审批重发：服务端断线/重连后 `attached.pending` 会带上未决请求，新设备也能接着审批。
 - 多个客户端（手机 + 浏览器）同时连上，都收到 `attached` / `history` 与后续广播。
 - 只读镜像（找不到管道时）：回放历史 + 实时状态，发送被拦截并提示。
+- **用户消息 Fork / 回退 / 编辑**（桥接端 WS 脚本 + 模拟器 App 实测，使用独立 lab 会话，不碰真实会话）：
+  - Fork 第 2 条消息 → 新 `session_id`、历史只剩第 1 条（切点为上一轮 `end_turn` 回复）；在新分支发消息得到回复。
+  - 回退到第 2 条消息之前 → 历史只剩第 1 条，`prefill` 把原文填回 App 输入框（截图确认）；再发送后回复写入新分支。
+  - 编辑第 2 条消息 → 自动发送改写后的文本并得到回复，旧文本不在历史里。
+  - 对自己的分支再次回退 → 用新分支已写出的转录定位成功；旧分支从会话列表隐藏，只剩新分支；被取代的旧分支 id 记在 `overrides.json` 的 `superseded_by`。
+  - 回退 / Fork 到第一条消息：回退会提示没有可回退内容；Fork 从开头开始。
+- **真同步下的模型菜单**：`attached` 为 `live` 时 `can_change_model = false`、`can_change_effort = false`、`can_toggle_ultracode = false`；App 截图确认模型行、思考强度按钮、Ultracode 开关都置灰不可点，底部显示说明文字，不再弹出「不能修改」的提示。
 - **插件安装**：`node plugin/install.mjs` → 插件 `remote-bridge@remote-bridge` 已启用、`~/.claude/settings.json` 里新增我们的 PermissionRequest hook 且保留 Clawd 的 23333 条目、配置写入 `~/.claude-remote/config.json`。
 
 ## 已知限制
@@ -299,10 +318,15 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
   - `crossSessionInbound` 为 hold/refuse 时，经管道注入的消息可能被扣住或拒绝，此时原会话不会收到。
   - 中断是先立即中止当前回合、再让原会话接收一条“停止指令”消息（因此对话里会多一句“已停止”，不会继续原任务）；`priority:"now"` 不是纯粹的“无消息中断”。
   - 真同步下切换审批模式是「待生效」：新模式在**下一次手机端批准的审批**里随 hook 决策的 `updatedPermissions(setMode)` 下发给原会话；如果一直不出现审批，模式不会变。`bypassPermissions` 这类放宽权限的切换可能被桌面端拒绝，需要到桌面端确认或改用 Fork 副本。子进程会话的模式切换是即时的。
-  - 真同步 / 只读镜像下不能切模型、思考强度、Ultracode（跟随桌面端）；附件里的图片在真同步下只能存到磁盘给路径，不能作为 image 块注入原会话。
+  - 真同步 / 只读镜像下不能切模型、思考强度、Ultracode（跟随桌面端；菜单置灰）；附件里的图片在真同步下只能存到磁盘给路径，不能作为 image 块注入原会话。
+  - 真同步 / 只读会话上的 Fork / 回退 / 编辑是**在手机端分出新分支**（`child` 子进程，`--resume <桌面会话> --resume-session-at <切点> --fork-session`），不会改写桌面端原会话，也不会同步回桌面端；桌面端原会话不受影响，可随时从列表切回。
+  - 每条消息的切点沿转录的 `parentUuid` 链解析：压缩（compact）之前的消息、已被后续分支取代的消息、或还没写进转录的消息无法定位（会提示「请稍后再试」）；助手消息里的压缩摘要行被跳过，因此压缩后的会话只能定位压缩边界之后的用户消息。
+  - 子进程 `-p stream-json` 模式在第一条用户消息发出前不写转录、不发 `system/init`：刚派生、还没发消息的分支的 `session_id` 由桥接服务用 `--session-id` 预先分配，此时再对这条分支做 Fork / 回退会用来源转录定位。
+  - 子进程分支正在生成回复时不能立刻再 Fork / 回退 / 编辑（需等本轮结束或先停止）。
   - 桌面端原会话如果正在运行一个很长的工具调用（如长命令），中断只能中止模型生成，不能强杀正在执行的工具。
   - WSL 里的会话：需要 WSL 处于运行状态且 `wsl.exe` / `node` 可用；WSL 会话要重启一次才会加载新装的 PermissionRequest hook（否则审批只在桌面端弹出，手机端仍可看和发消息）；WSL 里如果只有某些用户装了 hook，以会话所属用户为准。
 - 只读镜像（找不到管道）不解析桌面端正在等待的权限气泡；需要手机审批请用真同步（需 hook）或 Fork 副本。
+- **桌面端 Rewind 同步**：桥接服务通过轮询 `~/.claude/sessions/<pid>.json`、桌面端会话记录（`priorCliSessionIds` / `rewindEdges` / `pendingRewindTo`）以及转录文件大小变化来发现桌面端回退并重新附着/裁剪历史。这套逻辑写了并做了单元级的路径检查（`desktopRecordForCli` / `currentCliOf` 在真实桌面端数据上可用），但**没有在真实桌面端点击 Rewind 做端到端实测**（避免打断正在进行的桌面端会话）；若桌面端在回退后立即退出或长时间不发消息，手机端会停在「等待桌面端继续…」直到超时。桌面端原地 Rewind 如果只是追加新分支而不缩小文件，手机端会看到新内容追加在旧内容之后（历史不清空）。
 - 子代理（Task）内部的工具调用不单独展示（转录里 `isSidechain` 的行被过滤）；每个会话历史只保留最近 500 条事件回放；转录里的压缩摘要（`isCompactSummary`）不再被当成用户气泡显示。
 - 新会话/续接会话默认以 `default` 权限模式启动，桌面端原来的 `auto` 等模式不会继承（可在手机切换）。
 - 通过 `--resume` 续接一个已关闭的桌面端会话后，桌面端 App 列表里仍会保留旧条目；两者不会自动合并。

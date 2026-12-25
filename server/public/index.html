@@ -100,6 +100,16 @@
   .urow .att { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--muted); background:var(--surface2); border:1px solid var(--border); border-radius:8px; padding:3px 8px; }
   .urow .att svg { width:13px; height:13px; }
   .urow .bubble { background:linear-gradient(135deg, var(--surface3), #323a49); color:var(--fg); border-radius:16px; border-top-right-radius:4px; padding:10px 14px; max-width:86%; white-space:pre-wrap; word-break:break-word; font-size:15px; line-height:1.45; }
+  .urow .uacts { display:none; gap:2px; margin-bottom:4px; }
+  .urow:hover .uacts, .urow.showacts .uacts { display:flex; }
+  .urow .uact { width:28px; height:28px; border-radius:8px; border:none; background:transparent; color:var(--muted); cursor:pointer; display:grid; place-items:center; transition:background .12s, color .12s; }
+  .urow .uact:hover { background:var(--hover); color:var(--fg); }
+  .urow .uact svg { width:15px; height:15px; }
+  .urow .bubble { user-select:text; -webkit-touch-callout:none; }
+  .msgmodal textarea { width:100%; min-height:96px; resize:vertical; background:var(--surface2); color:var(--fg); border:1px solid var(--border); border-radius:12px; padding:10px 12px; font:inherit; font-size:14px; line-height:1.5; outline:none; }
+  .msgmodal textarea:focus { border-color:var(--accent-bright); }
+  .menu .mi.off { opacity:.5; cursor:default; }
+  .menu .mi.off:hover { background:transparent; }
   .arow { margin:8px 0; color:var(--fg); white-space:normal; overflow-wrap:anywhere; word-break:break-word; font-size:15px; line-height:1.55; user-select:text; animation:rise .2s ease-out; }
   /* markdown 渲染（.arow 助手正文 / .sc-msg .a 旁聊回答） */
   .arow p, .sc-msg .a p { margin:0 0 8px; }
@@ -339,6 +349,7 @@
   <symbol id="i-image" viewBox="0 0 24 24"><path d="M3 5h18v14H3zM3 16l5-5 4 4 3-3 6 6"/><path d="M8.5 9.5h.01"/></symbol>
   <symbol id="i-paperclip" viewBox="0 0 24 24"><path d="M21.4 11.1l-9.2 9.2a5 5 0 0 1-7.1-7.1l9.2-9.2a3.3 3.3 0 0 1 4.7 4.7l-9.2 9.2a1.7 1.7 0 0 1-2.4-2.4l8.5-8.5"/></symbol>
   <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
   <symbol id="i-server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></symbol>
 </svg>
 
@@ -872,15 +883,54 @@ function showModelMenu() {
   const curBase = String(M.model || '').replace(/\[[^\]]*\]$/, '');
   const w = menuAt($('#chipModel'), `
     <div class="mtitle">模型</div>
-    ${models.map(m => { const base = m.id.replace(/\[[^\]]*\]$/, ''); const sel = curBase && (base === curBase || m.alias === curBase); return `<div class="mi" data-m="${esc(m.id)}"><div class="grow"><b>${esc(m.label || m.name || m.id)}</b><span>${esc(m.description || m.id)}</span></div>${sel ? ic('check', 'i ck') : ''}</div>`; }).join('') || `<div class="mi"><div class="grow"><b>${esc(M.modelName || M.model || '默认模型')}</b></div></div>`}
+    ${models.map(m => { const base = m.id.replace(/\[[^\]]*\]$/, ''); const sel = curBase && (base === curBase || m.alias === curBase); return `<div class="mi${M.canModel ? '' : ' off'}" data-m="${esc(m.id)}"><div class="grow"><b>${esc(m.label || m.name || m.id)}</b><span>${esc(m.description || m.id)}</span></div>${sel ? ic('check', 'i ck') : ''}</div>`; }).join('') || `<div class="mi off"><div class="grow"><b>${esc(M.modelName || M.model || '默认模型')}</b></div></div>`}
     <div class="msep"></div><div class="mtitle">思考强度</div>
-    <div class="effs">${S.efforts.map(e => `<button data-e="${e}" class="${M.effort === e ? 'on' : ''}">${EFF[e] || e}</button>`).join('')}</div>
+    <div class="effs">${S.efforts.map(e => `<button data-e="${e}" class="${M.effort === e ? 'on' : ''}"${M.canEffort ? '' : ' disabled style="opacity:.5;cursor:default"'}>${EFF[e] || e}</button>`).join('')}</div>
     <div class="msep"></div>
-    <div class="mi" id="ucToggle"><div class="grow"><b>Ultracode</b><span>大任务：让 Claude 规划和运行工作流</span></div><span class="switch ${M.ultracode ? 'on' : ''}"></span></div>
-    ${!M.canModel ? '<div class="mtitle" style="font-weight:400;white-space:normal">当前为只读/真同步：模型跟随桌面端；Fork 到网页后可切换</div>' : ''}`);
-  w.querySelectorAll('[data-m]').forEach(mi => mi.onclick = () => { sendObj({ type: 'set_model', model: mi.dataset.m }); w.remove(); });
-  w.querySelectorAll('[data-e]').forEach(b => b.onclick = () => { sendObj({ type: 'set_effort', effort: b.dataset.e }); w.remove(); });
-  w.querySelector('#ucToggle').onclick = () => { sendObj({ type: 'set_ultracode', enabled: !M.ultracode }); w.remove(); };
+    <div class="mi${M.canEffort ? '' : ' off'}" id="ucToggle"><div class="grow"><b>Ultracode</b><span>大任务：让 Claude 规划和运行工作流</span></div><span class="switch ${M.ultracode ? 'on' : ''}"${M.canEffort ? '' : ' style="opacity:.5;cursor:default"'}></span></div>
+    ${(!M.canModel || !M.canEffort) ? '<div class="mtitle" style="font-weight:400;white-space:normal">真同步/只读：模型、思考强度与 Ultracode 由桌面端原会话持有，网页只能查看；Fork / 回退到网页分支后可切换</div>' : ''}`);
+  if (M.canModel) w.querySelectorAll('[data-m]').forEach(mi => mi.onclick = () => { sendObj({ type: 'set_model', model: mi.dataset.m }); w.remove(); });
+  if (M.canEffort) w.querySelectorAll('[data-e]').forEach(b => b.onclick = () => { sendObj({ type: 'set_effort', effort: b.dataset.e }); w.remove(); });
+  if (M.canEffort) w.querySelector('#ucToggle').onclick = () => { sendObj({ type: 'set_ultracode', enabled: !M.ultracode }); w.remove(); };
+}
+
+/* -------------------- 用户消息操作：Fork / 回退 / 编辑 / 复制 -------------------- */
+function copyText(t) {
+  const done = () => toast('已复制');
+  try { if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(t).then(done, () => fallbackCopy(t, done)); return; } } catch {}
+  fallbackCopy(t, done);
+}
+function fallbackCopy(t, done) {
+  try { const ta = el('textarea'); ta.value = t; ta.style.cssText = 'position:fixed;opacity:0'; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove(); done(); } catch { toast('复制失败'); }
+}
+function showMessageActions(anchor, msgId, text) {
+  const canAct = !!msgId;
+  const w = menuAt(anchor, `
+    <div class="mtitle">这条消息</div>
+    <div class="mi${canAct ? '' : ' off'}" data-op="fork">${ic('git')}<div class="grow"><b>从此处 Fork</b><span>保留这条消息之前的上下文，分出新分支继续</span></div></div>
+    <div class="mi${canAct ? '' : ' off'}" data-op="rewind">${ic('restore')}<div class="grow"><b>回退到这里</b><span>回到这条消息之前，并把原文填回输入框</span></div></div>
+    <div class="mi${canAct ? '' : ' off'}" data-op="edit">${ic('pencil')}<div class="grow"><b>编辑并发送</b><span>修改这条消息后作为新分支重新发送</span></div></div>
+    <div class="mi" data-op="copy">${ic('copy')}<div class="grow"><b>复制</b><span>复制这条消息的全文</span></div></div>
+    ${(live || readonly) ? '<div class="mtitle" style="font-weight:400;white-space:normal">' + (live ? '真同步会话' : '只读镜像会话') + '：Fork / 回退 / 编辑会在网页端从这条消息处分出新分支并由网页接管，桌面端原会话不受影响。</div>' : ''}
+    ${canAct ? '' : '<div class="mtitle" style="font-weight:400;white-space:normal">这条消息缺少定位信息（旧缓存），请重新进入会话后再试；目前只能复制</div>'}`);
+  w.querySelectorAll('[data-op]').forEach(mi => mi.onclick = () => {
+    const op = mi.dataset.op;
+    if (op === 'copy') { w.remove(); copyText(text); return; }
+    if (!canAct) return;
+    w.remove();
+    if (op === 'fork') sendObj({ type: 'message_action', op: 'fork', message_id: msgId, text });
+    else if (op === 'rewind') sendObj({ type: 'message_action', op: 'rewind', message_id: msgId, text });
+    else if (op === 'edit') showEditMessageModal(msgId, text);
+  });
+}
+function showEditMessageModal(msgId, text) {
+  closeOverlays(['modalWrap']);
+  const w = overlay('modalWrap')(null, `<div class="card msgmodal"><h3>编辑并发送</h3><div class="sub">会从这条消息处分出新分支，并把修改后的内容发给 Claude</div>
+    <textarea id="emText"></textarea><div class="mact"><button class="pill" id="emCancel">取消</button><button class="pill primary" id="emOk">发送</button></div></div>`);
+  const ta = w.querySelector('#emText'); ta.value = text || ''; ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length);
+  w.querySelector('#emCancel').onclick = () => w.remove();
+  w.querySelector('#emOk').onclick = () => { const t = ta.value.trim(); if (!t) return; sendObj({ type: 'message_action', op: 'edit', message_id: msgId, text: t }); w.remove(); };
+  ta.onkeydown = e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) w.querySelector('#emOk').click(); };
 }
 
 /* -------------------- 附件 -------------------- */
@@ -1092,11 +1142,13 @@ function applyAttached(ev) {
   writable = ev.writable != null ? !!ev.writable : !readonly;
   const canInterrupt = ev.can_interrupt != null ? !!ev.can_interrupt : !readonly;
   const canSetMode = ev.can_set_mode != null ? !!ev.can_set_mode : !readonly;
+  const prevSid = activeSid;
   activeSid = ev.session_id || null; endStream(); toolEls.clear(); lastToolKey = ''; toolGroup = null;
+  if (prevSid && prevSid !== activeSid) { $('#in').value = ''; attachments = []; renderAttachments(); autoGrow(); }
   M = {
     name: ev.name || '', cwd: ev.cwd || '', env: ev.env || '', model: ev.model || '', modelName: ev.model_name || '', effort: ev.effort || '', ultracode: !!ev.ultracode,
     pinned: !!ev.pinned, archived: !!ev.archived, project: ev.project || '', groupId: ev.group_id || '', groupName: ev.group_name || '',
-    canModel: !!ev.can_change_model, canEffort: !!ev.can_change_effort, mode: ev.mode || 'none', busy: !!ev.busy,
+    canModel: !!ev.can_change_model, canEffort: !!ev.can_change_effort, canUltra: ev.can_toggle_ultracode != null ? !!ev.can_toggle_ultracode : !!ev.can_change_effort, mode: ev.mode || 'none', busy: !!ev.busy,
   };
   GIT = null; FILES = null; FILEVIEW = null; CTX = null;
   $('#msgs').textContent = ''; perms.clear();
@@ -1160,6 +1212,24 @@ function render(ev, replay) {
     case 'user': {
       endStream(); closeToolGroup();
       const row = el('div', 'urow');
+      const msgId = ev.msg_id || '';
+      const fullText = ev.text || '';
+      row.dataset.msgId = msgId; row.dataset.text = fullText;
+      if (fullText) {
+        // 悬停（桌面）显示的快捷操作栏 + 右键 / 长按弹出完整面板
+        const acts = el('div', 'uacts');
+        for (const [op, icon, title] of [['fork', 'git', '从此处 Fork'], ['rewind', 'restore', '回退到这里'], ['edit', 'pencil', '编辑并发送'], ['copy', 'copy', '复制']]) {
+          const b = el('button', 'uact'); b.type = 'button'; b.title = title; b.innerHTML = ic(icon);
+          b.onclick = e => { e.stopPropagation(); if (op === 'copy') copyText(fullText); else if (msgId) { if (op === 'edit') showEditMessageModal(msgId, fullText); else sendObj({ type: 'message_action', op, message_id: msgId, text: fullText }); } else toast('这条消息缺少定位信息，请重新进入会话后再试'); };
+          acts.appendChild(b);
+        }
+        row.appendChild(acts);
+        let lpTimer = 0;
+        row.addEventListener('contextmenu', e => { e.preventDefault(); showMessageActions(row, msgId, fullText); });
+        row.addEventListener('touchstart', e => { const t = e.touches[0]; lpTimer = setTimeout(() => { showMessageActions(row, msgId, fullText); }, 480); }, { passive: true });
+        const cancelLp = () => { clearTimeout(lpTimer); };
+        row.addEventListener('touchend', cancelLp); row.addEventListener('touchmove', cancelLp); row.addEventListener('touchcancel', cancelLp);
+      }
       if ((ev.attachments || []).length) {
         const atts = el('div', 'atts');
         for (const a of ev.attachments) { const c = el('span', 'att'); c.innerHTML = ic(a.kind === 'image' ? 'image' : 'file') + `<span>${esc(a.name)}</span>`; atts.appendChild(c); }
@@ -1167,6 +1237,9 @@ function render(ev, replay) {
       }
       if (ev.text) row.appendChild(el('div', 'bubble', ev.text));
       add(row); break;
+    }
+    case 'prefill': {
+      const inp = $('#in'); inp.value = ev.text || ''; inp.focus(); try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch {} autoGrow(); break;
     }
     case 'delta': {
       if (ev.kind === 'thinking') {

@@ -1283,12 +1283,14 @@ class MainActivity : Activity() {
                 val id = m.optString("id")
                 val base = id.replace(Regex("\\[[^\\]]*\\]$"), "")
                 val selected = curBase.isNotEmpty() && (base == curBase || m.optString("alias") == curBase)
+                val canPickModel = canChangeModel
                 val r = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(10), dp(8), dp(10), dp(8))
-                    background = rippleBg(if (selected) color(R.color.surface2) else Color.TRANSPARENT, 10)
-                    isClickable = true; isFocusable = true
-                    setOnClickListener {
+                    background = if (canPickModel) rippleBg(if (selected) color(R.color.surface2) else Color.TRANSPARENT, 10) else rounded(if (selected) color(R.color.surface2) else Color.TRANSPARENT, 10)
+                    isClickable = canPickModel; isFocusable = canPickModel
+                    alpha = if (canPickModel) 1f else 0.55f
+                    if (canPickModel) setOnClickListener {
                         hideOverlay()
                         send(JSONObject().put("type", "set_model").put("model", id))
                     }
@@ -1307,14 +1309,16 @@ class MainActivity : Activity() {
         card.addView(divider(), lp(top = 8, bottom = 8, width = -1, height = 1))
         card.addView(closeable(text("思考强度", 12f, color(R.color.muted), medium = true)), lp(start = 8, bottom = 4))
         val effortRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(4), 2, dp(4), 4) }
+        val canPickEffort = canChangeEffort
         for (e in efforts) {
             val selected = sessionEffort == e
             val b = text(effortLabels[e] ?: e, 13f, if (selected) color(R.color.text) else color(R.color.muted), medium = selected).apply {
                 gravity = Gravity.CENTER
                 setPadding(dp(4), dp(8), dp(4), dp(8))
-                background = if (selected) rounded(color(R.color.surface2), 10, dp(1), color(R.color.accent_bright)) else rippleBg(Color.TRANSPARENT, 10, dp(1), color(R.color.border))
-                isClickable = true; isFocusable = true
-                setOnClickListener { hideOverlay(); send(JSONObject().put("type", "set_effort").put("effort", e)) }
+                background = if (selected) rounded(color(R.color.surface2), 10, dp(1), color(R.color.accent_bright)) else if (canPickEffort) rippleBg(Color.TRANSPARENT, 10, dp(1), color(R.color.border)) else rounded(Color.TRANSPARENT, 10, dp(1), color(R.color.border))
+                alpha = if (canPickEffort) 1f else 0.55f
+                isClickable = canPickEffort; isFocusable = canPickEffort
+                if (canPickEffort) setOnClickListener { hideOverlay(); send(JSONObject().put("type", "set_effort").put("effort", e)) }
             }
             effortRow.addView(b, LinearLayout.LayoutParams(0, -2, 1f).apply { if (e != efforts.first()) leftMargin = dp(4) })
         }
@@ -1326,9 +1330,10 @@ class MainActivity : Activity() {
         val ucRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = rippleBg(Color.TRANSPARENT, 10)
-            isClickable = true; isFocusable = true
-            setOnClickListener {
+            background = if (canPickEffort) rippleBg(Color.TRANSPARENT, 10) else rounded(Color.TRANSPARENT, 10)
+            alpha = if (canPickEffort) 1f else 0.55f
+            isClickable = canPickEffort; isFocusable = canPickEffort
+            if (canPickEffort) setOnClickListener {
                 if (ucBusy) return@setOnClickListener
                 ucBusy = true
                 // 先让开关滑到新状态再收起弹层、发请求
@@ -1341,7 +1346,7 @@ class MainActivity : Activity() {
         ucRow.addView(ucCol, LinearLayout.LayoutParams(0, -2, 1f))
         ucRow.addView(sw, lp(start = 8, width = SW_W, height = SW_H))
         card.addView(ucRow, lp(width = -1))
-        if (!canChangeModel) card.addView(closeable(text("当前为只读/真同步：模型跟随桌面端；Fork 到手机后可切换", 11f, color(R.color.extra_muted))), lp(start = 10, top = 6, end = 10, bottom = 2))
+        if (!canChangeModel || !canChangeEffort) card.addView(closeable(text("真同步/只读：模型、思考强度与 Ultracode 由桌面端原会话持有，手机只能查看；Fork / 回退到手机分支后可切换", 11f, color(R.color.extra_muted))), lp(start = 10, top = 6, end = 10, bottom = 2, width = -1))
 
         val menuW = minOf(screenW - dp(24), dp(340))
         card.measure(View.MeasureSpec.makeMeasureSpec(menuW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
@@ -2049,8 +2054,11 @@ class MainActivity : Activity() {
                 if (overlay != null && screen == "list") { /* 新建会话对话框打开时不需要重绘 */ }
             }
             "attached" -> {
+                val prevSid = activeSid
                 activeSid = ev.optString("session_id", "")
                 activeKind = ev.optString("mode", "")
+                // 切到另一个会话时清掉上一个会话残留的输入/附件；同一会话的 rewind 会紧跟着发 prefill 事件把原文填回来
+                if (prevSid.isNotEmpty() && prevSid != activeSid) { input.setText(""); if (attachments.isNotEmpty()) { attachments.clear(); renderAttachments() } }
                 clearMessages()
                 showScreen("chat")
                 val st = if (ev.optBoolean("busy")) "busy" else "ready"
@@ -2123,7 +2131,11 @@ class MainActivity : Activity() {
                 updateBusyUi(st)
                 if (st == "exited") { clearStreaming(); addSystem("Claude 进程已退出" + if (ev.has("code")) " (code ${ev.optInt("code")})" else "") }
             }
-            "user" -> { clearStreaming(); addUserMessage(ev.optString("text"), ev.optJSONArray("attachments")) }
+            "user" -> { clearStreaming(); addUserMessage(ev.optString("text"), ev.optJSONArray("attachments"), ev.optString("msg_id")) }
+            "prefill" -> {
+                val t = ev.optString("text", "")
+                if (t.isNotEmpty()) { input.setText(t); input.setSelection(t.length); input.requestFocus() }
+            }
             "delta" -> onDelta(ev.optString("kind"), ev.optString("text"), live = true)
             "tool_use" -> { clearStreaming(); addToolUse(ev.optString("id"), ev.optString("name"), ev.optString("summary"), ev.optString("input", "")) }
             "tool_result" -> { addToolResult(ev.optString("tool_use_id"), ev.optBoolean("is_error"), ev.optString("preview"), ev.optBoolean("truncated"), ev.optString("full", "")) }
@@ -2373,8 +2385,8 @@ class MainActivity : Activity() {
         scrollBottom()
     }
 
-    /** 用户消息气泡（可带附件小卡片）。 */
-    private fun addUserMessage(s: String, atts: JSONArray?) {
+    /** 用户消息气泡（可带附件小卡片）。长按弹出 Fork / 回退 / 编辑 / 复制 操作面板。 */
+    private fun addUserMessage(s: String, atts: JSONArray?, msgId: String = "") {
         endToolGroup()
         val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
         if (atts != null && atts.length() > 0) {
@@ -2394,7 +2406,7 @@ class MainActivity : Activity() {
             wrap.addView(row, lp(width = -2))
         }
         if (s.isNotEmpty()) {
-            val tv = text(s, 15f, color(R.color.text), selectable = true).apply {
+            val tv = text(s, 15f, color(R.color.text), selectable = false).apply {
                 setPadding(dp(14), dp(10), dp(14), dp(10))
                 background = GradientDrawable().apply {
                     setColor(color(R.color.surface3))
@@ -2402,6 +2414,7 @@ class MainActivity : Activity() {
                     cornerRadii = floatArrayOf(big, big, small, small, big, big, big, big)
                 }
                 setLineSpacing(dpf(3f), 1f)
+                setOnLongClickListener { showMessageActions(msgId, s); true }
             }
             tv.maxWidth = ((dp(chatW) - dp(40)) * 0.86f).toInt()
             // 必须显式 WRAP_CONTENT：竖向 LinearLayout 默认给 MATCH_PARENT，父容器是 wrap_content 时
@@ -2413,6 +2426,123 @@ class MainActivity : Activity() {
         msgBox.addView(wrap, p)
         fadeIn(wrap, 10f)
         scrollBottom()
+    }
+
+    // ---------------------------------------------------------------- 用户消息长按操作（Fork / 回退 / 编辑 / 复制）
+    /** 底部弹层：长按用户消息后选择操作。Fork / 回退 / 编辑都会在手机端从这条消息处派生一个手机分支。 */
+    private fun showMessageActions(msgId: String, text: String) {
+        hideOverlay()
+        val canAct = msgId.isNotEmpty()
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(if (palette.light) 0x66000000 else 0x99000000.toInt())
+            isClickable = true; setOnClickListener { hideOverlay() }
+        }
+        val sheet = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(14))
+            background = rounded(color(R.color.panel), 18, dp(1), color(R.color.border_accent))
+            isClickable = true; setOnClickListener { }
+        }
+        val handle = FrameLayout(this).apply {
+            addView(View(this@MainActivity).apply { background = rounded(color(R.color.border), 2) }, FrameLayout.LayoutParams(dp(36), dp(4), Gravity.CENTER))
+        }
+        sheet.addView(handle, lp(top = 2, bottom = 8, width = -1))
+        sheet.addView(closeable(text("这条消息", 12f, color(R.color.muted), medium = true)), lp(start = 12, bottom = 4))
+        val preview = text(text.replace("\n", " "), 13f, color(R.color.text)).apply {
+            maxLines = 2; ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = rounded(color(R.color.surface2), 10, dp(1), color(R.color.border))
+        }
+        sheet.addView(preview, lp(start = 4, end = 4, bottom = 6, width = -1))
+        fun row(iconRes: Int, title: String, sub: String, enabled: Boolean, onClick: () -> Unit) {
+            val fg = if (enabled) color(R.color.text) else color(R.color.extra_muted)
+            val r = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                background = if (enabled) rippleBg(Color.TRANSPARENT, 12) else rounded(Color.TRANSPARENT, 12)
+                isClickable = enabled; isFocusable = enabled
+                if (enabled) setOnClickListener { hideOverlay(); onClick() }
+            }
+            r.addView(icon(iconRes, 18, if (enabled) color(R.color.muted) else color(R.color.extra_muted)), lp(end = 12, width = 18, height = 18))
+            val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            col.addView(closeable(text(title, 14f, fg, medium = true)))
+            col.addView(closeable(text(sub, 11f, color(R.color.muted))))
+            r.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+            sheet.addView(r, lp(width = -1))
+        }
+        row(R.drawable.ic_git_branch, "从此处 Fork", "保留这条消息之前的上下文，分出新分支继续", canAct) {
+            send(JSONObject().put("type", "message_action").put("op", "fork").put("message_id", msgId))
+        }
+        row(R.drawable.ic_restore, "回退到这里", "回到这条消息之前，并把原文填回输入框", canAct) {
+            send(JSONObject().put("type", "message_action").put("op", "rewind").put("message_id", msgId).put("text", text))
+        }
+        row(R.drawable.ic_pencil, "编辑并发送", "修改这条消息后作为新分支重新发送", canAct) { showEditMessageDialog(msgId, text) }
+        row(R.drawable.ic_copy, "复制", "复制这条消息的全文", text.isNotEmpty()) {
+            try {
+                val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("message", text))
+                android.widget.Toast.makeText(this, "已复制", android.widget.Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) { }
+        }
+        if (activeKind == "live" || activeKind == "mirror") {
+            val hint = if (activeKind == "live") "真同步会话：Fork / 回退 / 编辑会在手机端从这条消息处分出新分支并由手机接管，桌面端原会话不受影响。"
+            else "只读镜像会话：Fork / 回退 / 编辑会在手机端从这条消息处分出新分支并由手机接管，桌面端原会话不受影响。"
+            sheet.addView(closeable(text(hint, 11f, color(R.color.extra_muted))), lp(start = 12, top = 6, end = 12, width = -1))
+        }
+        if (!canAct) sheet.addView(closeable(text("这条消息缺少定位信息（旧缓存），请重新进入会话后再试；目前只能复制", 11f, color(R.color.extra_muted))), lp(start = 12, top = 6, end = 12, width = -1))
+        scrim.addView(sheet, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        overlay = scrim
+        popIn(sheet)
+    }
+
+    /** 编辑并发送：修改后从这条消息处派生分支并立即发送。 */
+    private fun showEditMessageDialog(msgId: String, text: String) {
+        hideOverlay()
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(if (palette.light) 0x66000000 else 0x99000000.toInt())
+            isClickable = true; setOnClickListener { hideOverlay() }
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(14))
+            background = rounded(color(R.color.panel), 16, dp(1), color(R.color.border_accent))
+            isClickable = true; setOnClickListener { }
+        }
+        card.addView(text("编辑并发送", 17f, color(R.color.text), medium = true), lp(width = -1))
+        card.addView(closeable(text("会从这条消息处分出新分支，并把修改后的内容发给 Claude", 11f, color(R.color.muted))), lp(top = 4, width = -1))
+        val edit = EditText(this).apply {
+            setText(text); setSelection(text.length)
+            setTextColor(color(R.color.text)); setHintTextColor(color(R.color.extra_muted)); hint = "消息内容"
+            textSize = 15f; minLines = 3; maxLines = 8
+            gravity = Gravity.TOP or Gravity.START
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = rounded(color(R.color.surface2), 12, dp(1), Color.TRANSPARENT)
+            setOnFocusChangeListener { _, has -> background = rounded(color(R.color.surface2), 12, dp(1), if (has) color(R.color.border_focus) else Color.TRANSPARENT) }
+            tintInput(this)
+        }
+        card.addView(edit, lp(top = 12, width = -1))
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END or Gravity.CENTER_VERTICAL }
+        actions.addView(text("取消", 14f, color(R.color.text), medium = true).apply {
+            gravity = Gravity.CENTER; setPadding(dp(16), 0, dp(16), 0); background = rippleBg(color(R.color.surface2), 12)
+            isClickable = true; isFocusable = true; setOnClickListener { hideOverlay() }
+        }, lp(height = 38, width = -2))
+        actions.addView(text("发送", 14f, onAccent(), medium = true).apply {
+            gravity = Gravity.CENTER; setPadding(dp(18), 0, dp(18), 0); background = rippleBg(color(R.color.accent), 12)
+            isClickable = true; isFocusable = true
+            setOnClickListener {
+                val t = edit.text.toString().trim(); if (t.isEmpty()) return@setOnClickListener
+                hideOverlay()
+                send(JSONObject().put("type", "message_action").put("op", "edit").put("message_id", msgId).put("text", t))
+            }
+        }, lp(start = 8, height = 38, width = -2))
+        card.addView(actions, lp(top = 14, width = -1))
+        scrim.addView(card, FrameLayout.LayoutParams(minOf(screenW - dp(40), dp(440)), -2, Gravity.CENTER))
+        rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        overlay = scrim
+        popIn(card)
+        edit.requestFocus()
+        edit.post { (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)?.showSoftInput(edit, InputMethodManager.SHOW_IMPLICIT) }
     }
 
     private fun addBubble(s: String, user: Boolean) {
