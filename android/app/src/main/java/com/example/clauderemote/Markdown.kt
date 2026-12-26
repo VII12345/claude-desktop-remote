@@ -32,6 +32,7 @@ object Markdown {
         val codeBg: Int,
         val density: Float,   // dp → px：行内尺寸的换算
         val onLink: ((String) -> Unit)? = null,
+        val border: Int = 0,
     )
 
     private const val MONO = "monospace"
@@ -73,7 +74,7 @@ object Markdown {
 
         fun applyCodeSpans() {
             if (codeEnd <= codeStart) return
-            out.setSpan(CodeBlockSpan(st.codeBg, padV, rad, padL, codeLines), codeStart, codeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            out.setSpan(CodeBlockSpan(st.codeBg, st.border, st.density, padV, rad, padL, codeLines), codeStart, codeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             out.setSpan(TypefaceSpan(MONO), codeStart, codeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             out.setSpan(RelativeSizeSpan(0.86f), codeStart, codeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             out.setSpan(ForegroundColorSpan(st.text), codeStart, codeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -431,12 +432,19 @@ object Markdown {
      */
     private class CodeBlockSpan(
         bg: Int,
+        private val borderColor: Int,
+        density: Float,
         private val padV: Float,
         private val rad: Float,
         private val padL: Int,
         private val lineCount: Int,
     ) : LineBackgroundSpan, LeadingMarginSpan {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bg }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = borderColor
+            style = Paint.Style.STROKE
+            strokeWidth = 1f * density
+        }
 
         override fun getLeadingMargin(first: Boolean): Int = padL
 
@@ -457,16 +465,35 @@ object Markdown {
             val t = if (first) top - padV else top - 0.5f
             val b = if (last) bottom + padV else bottom + 0.5f
             when {
-                first && last -> c.drawRoundRect(l, t, r, b, rad, rad, paint)
+                first && last -> {
+                    c.drawRoundRect(l, t, r, b, rad, rad, paint)
+                    if (borderColor != 0) c.drawRoundRect(l + 0.5f, t + 0.5f, r - 0.5f, b - 0.5f, rad, rad, strokePaint)
+                }
                 first -> {
                     c.drawRoundRect(l, t, r, b, rad, rad, paint)
                     c.drawRect(l, bottom - rad, r, b, paint)
+                    if (borderColor != 0) {
+                        c.drawLine(l + rad, t + 0.5f, r - rad, t + 0.5f, strokePaint)
+                        c.drawLine(l + 0.5f, t + rad, l + 0.5f, b, strokePaint)
+                        c.drawLine(r - 0.5f, t + rad, r - 0.5f, b, strokePaint)
+                    }
                 }
                 last -> {
                     c.drawRoundRect(l, t, r, b, rad, rad, paint)
                     c.drawRect(l, t, r, top + rad, paint)
+                    if (borderColor != 0) {
+                        c.drawLine(l + rad, b - 0.5f, r - rad, b - 0.5f, strokePaint)
+                        c.drawLine(l + 0.5f, t, l + 0.5f, b - rad, strokePaint)
+                        c.drawLine(r - 0.5f, t, r - 0.5f, b - rad, strokePaint)
+                    }
                 }
-                else -> c.drawRect(l, t, r, b, paint)
+                else -> {
+                    c.drawRect(l, t, r, b, paint)
+                    if (borderColor != 0) {
+                        c.drawLine(l + 0.5f, t, l + 0.5f, b, strokePaint)
+                        c.drawLine(r - 0.5f, t, r - 0.5f, b, strokePaint)
+                    }
+                }
             }
         }
     }

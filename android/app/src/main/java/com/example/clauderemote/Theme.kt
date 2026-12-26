@@ -27,51 +27,51 @@ class ThemePalette(
         private const val OK_D = 0x6CB17B; private const val WARN_D = 0xC09664; private const val ERR_D = 0xE0857B
         private const val DOT_OK_D = 0x35C264; private const val DOT_WARN_D = 0xDB932E; private const val DOT_RUN_D = 0x5CAAF6
 
-        /** 默认：石墨蓝（冷调深色 + 钴蓝强调）。 */
+        /** 默认：石墨蓝（冷调深色 + 钴蓝强调，与 Web 端同步）。 */
         val INK = ThemePalette(
             "ink", "石墨蓝", false,
-            h(0x12151A), h(0x181C23), h(0x20252E), h(0x3A4250), h(0x0D1015),
-            h(0xF7F8FA), h(0x9BA3B0), h(0x687080),
-            h(0x4E7CF6), h(0x93B4FF), h(0xFFFFFF), h(0xD14F4F),
+            h(0x101319), h(0x161B23), h(0x1E2430), h(0x2E3646), h(0x0C0F14),
+            h(0xF5F7FA), h(0x9AA3B2), h(0x677082),
+            h(0x4E7CF6), h(0x93B4FF), h(0xFFFFFF), h(0xD85656),
             h(OK_D), h(WARN_D), h(ERR_D),
             h(DOT_OK_D), h(DOT_WARN_D), h(DOT_RUN_D),
-            h(0x232936), h(0x2C3443), h(0x3A4250),
+            h(0x222938), h(0x2D3648), h(0x4E7CF6),
         )
         val ZINC = ThemePalette(
             "zinc", "锌灰", false,
-            h(0x18181B), h(0x1F1F22), h(0x27272A), h(0x3F3F46), h(0x131316),
+            h(0x141417), h(0x1B1B1F), h(0x242429), h(0x383840), h(0x101013),
             h(0xFAFAFA), h(0xA1A1AA), h(0x71717A),
-            h(0xE4E4E7), h(0xFAFAFA), h(0x18181B), h(0xC44A4A),
+            h(0xE4E4E7), h(0xFAFAFA), h(0x141417), h(0xD45252),
             h(OK_D), h(WARN_D), h(ERR_D),
             h(DOT_OK_D), h(DOT_WARN_D), h(DOT_RUN_D),
-            h(0x212124), h(0x2B2B2F), h(0x3F3F46),
+            h(0x25252A), h(0x32323A), h(0xA1A1AA),
         )
         val MIDNIGHT = ThemePalette(
             "midnight", "午夜蓝", false,
-            h(0x161820), h(0x1C1E27), h(0x252731), h(0x3C3E4C), h(0x121420),
-            h(0xFAFAFC), h(0x9A9DB0), h(0x6B6E82),
-            h(0x3B6FCF), h(0x7EAAEB), h(0xFFFFFF), h(0xC44A52),
+            h(0x121520), h(0x181C2A), h(0x212638), h(0x343B52), h(0x0E111B),
+            h(0xF8F9FC), h(0x989DB2), h(0x696E85),
+            h(0x4275D8), h(0x8BB5F6), h(0xFFFFFF), h(0xD4545C),
             h(OK_D), h(WARN_D), h(ERR_D),
             h(DOT_OK_D), h(DOT_WARN_D), h(DOT_RUN_D),
-            h(0x1D202B), h(0x252936), h(0x333748),
+            h(0x202536), h(0x2C3349), h(0x4275D8),
         )
         val CLAUDE = ThemePalette(
             "claude", "Claude 暖橙", false,
-            h(0x1F1F1E), h(0x262523), h(0x2F2D2B), h(0x4A4745), h(0x1A1918),
-            h(0xFAF9F6), h(0xADA9A5), h(0x78746F),
-            h(0xD97757), h(0xE89A7F), h(0x1F1F1E), h(0xCF513E),
+            h(0x1C1B19), h(0x242220), h(0x2D2B28), h(0x44403C), h(0x161514),
+            h(0xFAF9F6), h(0xADA9A3), h(0x7B7670),
+            h(0xD97757), h(0xF0A68B), h(0x1C1B19), h(0xD95745),
             h(OK_D), h(WARN_D), h(ERR_D),
             h(DOT_OK_D), h(DOT_WARN_D), h(DOT_RUN_D),
-            h(0x292826), h(0x32302E), h(0x4A4745),
+            h(0x2C2A27), h(0x3A3632), h(0xD97757),
         )
         val LIGHT = ThemePalette(
             "light", "浅色", true,
-            h(0xFFFFFF), h(0xFAFAFA), h(0xF2F3F5), h(0xE2E5EA), h(0xF4F5F7),
-            h(0x1A1A1E), h(0x6E7480), h(0x9AA0AA),
-            h(0xD97757), h(0xE8926F), h(0xFFFFFF), h(0xB04138),
-            h(0x3E8E52), h(0x9A6B1F), h(0xB04138),
-            h(0x2FA653), h(0xD08A1E), h(0x3B82F6),
-            h(0xE8EAEE), h(0xE2E5EA), h(0xC6CAD2),
+            h(0xF7F8FA), h(0xFFFFFF), h(0xEEF0F5), h(0xDCE0EA), h(0xF2F4F8),
+            h(0x171A21), h(0x5A6270), h(0x7A8291),
+            h(0xD46B48), h(0xB8502E), h(0xFFFFFF), h(0xC24138),
+            h(0x2E8547), h(0x9E6A18), h(0xC24138),
+            h(0x29A34E), h(0xD08819), h(0x3B82F6),
+            h(0xE2E6EE), h(0xCFD5E2), h(0xD46B48),
         )
 
         val ALL: List<ThemePalette> = listOf(INK, ZINC, MIDNIGHT, CLAUDE, LIGHT)

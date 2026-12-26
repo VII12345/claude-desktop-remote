@@ -254,15 +254,15 @@ class MainActivity : Activity() {
      * 再点单个工具行可看它的输入/输出。设置里打开「工具调用默认展开」时，整组与每个工具默认都展开。
      */
     private inner class ToolGroup(val headText: TextView) {
-        val root = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(2), 0, dp(2)) }
+        val root = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(3), 0, dp(3)) }
         val head = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(6), dp(4), dp(6))
-            background = rippleBg(Color.TRANSPARENT, 8)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = rippleBg(color(R.color.panel), 12, dp(1), color(R.color.border))
             isClickable = true; isFocusable = true
         }
         val arrow: ImageView = icon(R.drawable.ic_chevron_down, 13, color(R.color.extra_muted))
-        val body = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        val body = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(0, dp(4), 0, 0) }
         val rows = ArrayList<ToolRow>()
         private val counts = LinkedHashMap<String, Int>()
         private var errors = 0
@@ -270,15 +270,15 @@ class MainActivity : Activity() {
 
         init {
             val lead = FrameLayout(this@MainActivity).apply {
-                background = oval(color(R.color.surface2))
-                addView(icon(R.drawable.ic_terminal, 11, color(R.color.muted)), FrameLayout.LayoutParams(dp(11), dp(11), Gravity.CENTER))
+                background = rounded(color(R.color.surface2), 7, dp(1), color(R.color.border))
+                addView(icon(R.drawable.ic_terminal, 12, color(R.color.accent_bright)), FrameLayout.LayoutParams(dp(12), dp(12), Gravity.CENTER))
             }
-            head.addView(lead, lp(end = 8, width = 20, height = 20))
+            head.addView(lead, lp(end = 9, width = 22, height = 22))
             head.addView(headText, LinearLayout.LayoutParams(0, -2, 1f))
             head.addView(arrow, lp(start = 6, width = 13, height = 13))
             head.setOnClickListener { applyGroupExpanded(!expanded); scrollBottom() }
             root.addView(head, lp(width = -1))
-            root.addView(body, lp(start = 23, width = -1))
+            root.addView(body, lp(start = 14, width = -1))
         }
 
         fun add(tr: ToolRow) {
@@ -674,9 +674,9 @@ class MainActivity : Activity() {
             isSingleLine = true
             inputType = if (numeric) InputType.TYPE_CLASS_NUMBER else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = rounded(color(R.color.surface2), 12, dp(1), Color.TRANSPARENT)
+            background = rounded(color(R.color.surface2), 12, dp(1), color(R.color.border))
             setOnFocusChangeListener { _, has ->
-                background = rounded(color(R.color.surface2), 12, dp(1), if (has) color(R.color.border_focus) else Color.TRANSPARENT)
+                background = rounded(color(R.color.surface2), 12, dp(1), if (has) color(R.color.border_focus) else color(R.color.border))
             }
             tintInput(this)
         }
@@ -684,32 +684,42 @@ class MainActivity : Activity() {
     private fun buildLogin(): LinearLayout {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(32), dp(24), dp(32))
+            setPadding(dp(20), dp(28), dp(20), dp(28))
             gravity = Gravity.CENTER
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(22), dp(26), dp(22), dp(22))
+            background = rounded(color(R.color.panel), 20, dp(1), color(R.color.border_accent))
+            elevation = dpf(6f)
         }
         val logo = FrameLayout(this).apply {
-            background = rounded(color(R.color.accent), 18)
+            background = rounded(color(R.color.accent), 17)
+            elevation = dpf(4f)
             addView(icon(R.drawable.ic_spark, 28, onAccent()), FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
         }
-        box.addView(logo, lp(width = 56, height = 56, bottom = 16))
-        box.addView(text("Claude 远程", 24f, color(R.color.text), bold = true), lp(width = loginW))
-        box.addView(text("连接到电脑上运行的桥接服务（server.js）", 13f, color(R.color.muted)), lp(top = 6, bottom = 20, width = loginW))
+        card.addView(logo, lp(width = 56, height = 56, bottom = 14))
+        card.addView(text("Claude 远程", 23f, color(R.color.text), bold = true).apply { gravity = Gravity.CENTER }, lp(width = -1))
+        card.addView(text("连接到电脑上运行的桥接服务（server.js）", 13f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 6, bottom = 20, width = -1))
 
         urlEdit = editField("ws://192.168.x.x:8787/ws")
-        box.addView(urlEdit, lp(width = loginW))
+        card.addView(urlEdit, lp(width = -1))
         tokenEdit = editField("访问令牌（服务端启动时打印）", numeric = true)
-        box.addView(tokenEdit, lp(top = 10, width = loginW))
+        card.addView(tokenEdit, lp(top = 10, width = -1))
 
-        connectBtn = text("连接", 15f, onAccent(), medium = true).apply {
+        connectBtn = text("连接到主机", 15f, onAccent(), medium = true).apply {
             gravity = Gravity.CENTER
-            background = rippleBg(color(R.color.accent), 12)
+            background = rippleBg(color(R.color.accent), 14)
+            elevation = dpf(3f)
             isClickable = true; isFocusable = true
             setOnClickListener { startConnect() }
         }
-        box.addView(connectBtn, lp(top = 16, width = loginW, height = 46))
+        card.addView(connectBtn, lp(top = 16, width = -1, height = 46))
 
         loginErr = text("", 13f, color(R.color.err)).apply { gravity = Gravity.CENTER }
-        box.addView(loginErr, lp(top = 12, width = loginW))
+        card.addView(loginErr, lp(top = 10, width = -1))
+        box.addView(card, lp(width = loginW))
         return box
     }
 
@@ -740,6 +750,7 @@ class MainActivity : Activity() {
         header.addView(iconBtn(R.drawable.ic_settings, color(R.color.muted)) { openSettings() })
         headerWrap.addView(header, fplp(listW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 6, start = 0, end = 0))
         col.addView(headerWrap, LinearLayout.LayoutParams(-1, dp(58)))
+        col.addView(divider(), lp(width = -1, height = 1))
 
         val scroll = tidyScroll(ScrollView(this).apply { isFillViewport = true })
         val frame = FrameLayout(this)
@@ -803,6 +814,7 @@ class MainActivity : Activity() {
         header.addView(moreBtn, lp(end = 4, width = 36, height = 36))
         headerWrap.addView(header, fplp(chatW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 4, start = 0, end = 0))
         col.addView(headerWrap, LinearLayout.LayoutParams(-1, dp(58)))
+        col.addView(divider(), lp(width = -1, height = 1))
 
         // 消息区
         msgScroll = tidyScroll(ScrollView(this).apply { isFillViewport = true })
@@ -1067,6 +1079,7 @@ class MainActivity : Activity() {
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = rounded(color(R.color.sidebar), 0, dp(1), color(R.color.border))
+            elevation = dpf(10f)
             isClickable = true
             setOnClickListener { }
             setPadding(dp(10), dp(10), dp(10), dp(6))
@@ -1594,6 +1607,7 @@ class MainActivity : Activity() {
             val panel = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 background = rounded(color(R.color.panel), 0, dp(1), color(R.color.border))
+                elevation = dpf(10f)
                 isClickable = true; setOnClickListener { }
             }
             val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(10), dp(6), dp(10)) }
@@ -1601,19 +1615,23 @@ class MainActivity : Activity() {
             head.addView(iconBtn(R.drawable.ic_x, color(R.color.muted), size = 34, iconSize = 17) { closeRightPanel() })
             panel.addView(head, LinearLayout.LayoutParams(-1, -2))
             panel.addView(divider(), lp(width = -1, height = 1))
-            val tabs = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(8), dp(8), dp(8)) }
+            val tabs = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+                background = rounded(color(R.color.bg), 12, dp(1), color(R.color.border))
+            }
             val tabDefs = listOf("actions" to "操作", "files" to "文件", "git" to "Git", "context" to "上下文", "sidechat" to "旁聊")
             for ((tid, label) in tabDefs) {
-                val b = text(label, 13f, color(R.color.muted), medium = true).apply {
+                val b = text(label, 12.5f, color(R.color.muted), medium = true).apply {
                     gravity = Gravity.CENTER
-                    setPadding(dp(2), dp(8), dp(2), dp(8))
+                    setPadding(dp(2), dp(7), dp(2), dp(7))
                     isClickable = true; isFocusable = true
                     tag = tid
                     setOnClickListener { rightTab = tid; renderRightPanel(); onRightTab(tid) }
                 }
-                tabs.addView(b, LinearLayout.LayoutParams(0, -2, 1f).apply { if (tid != "actions") leftMargin = dp(4) })
+                tabs.addView(b, LinearLayout.LayoutParams(0, -2, 1f).apply { if (tid != "actions") leftMargin = dp(3) })
             }
-            panel.addView(tabs, LinearLayout.LayoutParams(-1, -2))
+            panel.addView(tabs, lp(start = 10, end = 10, top = 8, bottom = 4, width = -1))
             val sv = tidyScroll(ScrollView(this).apply { isFillViewport = true })
             rightBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(4), dp(14), dp(20)) }
             sv.addView(rightBody, ViewGroup.LayoutParams(-1, -2))
@@ -2288,22 +2306,54 @@ class MainActivity : Activity() {
         if (kind == "thinking") {
             if (thinkingMode == "hidden") return   // 设置：不显示思考
             val tv = thinkText ?: run {
-                val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(4), 0, dp(4)) }
-                val bar = View(this).apply { background = rounded(color(R.color.surface3), 1) }
-                row.addView(bar, LinearLayout.LayoutParams(dp(2), -1).apply { topMargin = dp(2); bottomMargin = dp(2) })
-                val v = text("", 13f, color(R.color.muted))
-                row.addView(v, lp(start = 10, width = -2).apply { weight = 1f; width = 0 })
+                var open = thinkingMode == "full"
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = rounded(color(R.color.panel), 12, dp(1), color(R.color.border))
+                }
+                val head = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(11), dp(7), dp(11), dp(7))
+                    background = rippleBg(Color.TRANSPARENT, 11)
+                    isClickable = true; isFocusable = true
+                }
+                head.addView(icon(R.drawable.ic_spark, 13, color(R.color.accent_bright)), lp(end = 6, width = 13, height = 13))
+                head.addView(closeable(text("思考过程", 12.5f, color(R.color.muted), medium = true)), LinearLayout.LayoutParams(0, -2, 1f))
+                val chev = icon(R.drawable.ic_chevron_down, 13, color(R.color.extra_muted)).apply { rotation = if (open) 180f else 0f }
+                head.addView(chev, lp(start = 6, width = 13, height = 13))
+                val sep = divider().apply { visibility = if (open) View.VISIBLE else View.GONE }
+                val v = text("", 13f, color(R.color.muted), selectable = true).apply {
+                    setPadding(dp(12), dp(8), dp(12), dp(10))
+                    setLineSpacing(dpf(2.5f), 1f)
+                    visibility = if (open) View.VISIBLE else View.GONE
+                }
+                head.setOnClickListener {
+                    open = !open
+                    sep.visibility = if (open) View.VISIBLE else View.GONE
+                    v.visibility = if (open) View.VISIBLE else View.GONE
+                    chev.animate().rotation(if (open) 180f else 0f).setDuration(160).start()
+                    scrollBottom()
+                }
+                card.addView(head, lp(width = -1))
+                card.addView(sep, lp(width = -1, height = 1))
+                card.addView(v, lp(width = -1))
                 endToolGroup()
-                msgBox.addView(row, lp(top = 4, width = -1))
-                thinkRow = row
+                msgBox.addView(card, lp(top = 6, bottom = 2, width = -1))
+                thinkRow = card
                 thinkText = v
                 v
             }
             tv.text = if (live) tv.text.toString() + t else t
-            if (thinkingMode != "full") tv.maxLines = 2   // 折叠：只露两行
             scrollBottom()
         } else {
-            if (thinkingMode == "collapsed") thinkRow?.visibility = View.GONE   // 正文开始后收起思考块；完整模式保留全文
+            if (thinkingMode == "collapsed") {
+                thinkRow?.let { card ->
+                    if (card.childCount >= 3) {
+                        card.getChildAt(1).visibility = View.GONE
+                        card.getChildAt(2).visibility = View.GONE
+                    }
+                }
+            }
             val tv = textBubble ?: run {
                 val v = text("", 15f, color(R.color.text), selectable = true).apply {
                     setLineSpacing(dpf(3f), 1f)
@@ -2339,6 +2389,7 @@ class MainActivity : Activity() {
         codeBg = color(R.color.surface2),
         density = resources.displayMetrics.density,
         onLink = { url -> openMdLink(url) },
+        border = color(R.color.border),
     )
 
     private fun renderTextBubble(tv: TextView) {
@@ -2398,13 +2449,14 @@ class MainActivity : Activity() {
     private fun addToolUse(id: String, name: String, summary: String, input: String = ""): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, dp(2), 0, dp(2))
+            background = rounded(color(R.color.panel), 11, dp(1), color(R.color.border))
+            setPadding(dp(2), dp(1), dp(2), dp(1))
         }
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(4), dp(6), dp(4), dp(6))
-            background = rippleBg(Color.TRANSPARENT, 8)
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            background = rippleBg(Color.TRANSPARENT, 9)
             isClickable = true; isFocusable = true
         }
         head.addView(icon(toolIcon(name), 15, color(R.color.muted)), lp(end = 8, width = 15, height = 15))
@@ -2432,25 +2484,25 @@ class MainActivity : Activity() {
         head.addView(arrow, lp(start = 6, width = 13, height = 13))
 
         // 展开区：输入 + 输出（默认隐藏；整行默认收成一行，和桌面端一致）
-        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(dp(8), 0, dp(8), dp(8)) }
         val inputLabel = closeable(text("输入", 11f, color(R.color.extra_muted), medium = true))
         val inputView = text("", 12f, color(R.color.muted), mono = true, selectable = true).apply {
             setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = rounded(color(R.color.bg), 8, dp(1), color(R.color.border))
+            background = rounded(color(R.color.surface2), 9, dp(1), color(R.color.border))
             setLineSpacing(dpf(2f), 1f)
         }
         val resultLabel = closeable(text("输出", 11f, color(R.color.extra_muted), medium = true))
         val resultView = text("", 12f, color(R.color.muted), mono = true, selectable = true).apply {
             setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = rounded(color(R.color.bg), 8, dp(1), color(R.color.border))
+            background = rounded(color(R.color.surface2), 9, dp(1), color(R.color.border))
             setLineSpacing(dpf(2f), 1f)
         }
         body.addView(inputLabel, lp(start = 2, top = 2, bottom = 3))
         body.addView(inputView, lp(width = -1))
         body.addView(resultLabel, lp(start = 2, top = 8, bottom = 3))
-        body.addView(resultView, lp(bottom = 4, width = -1))
+        body.addView(resultView, lp(bottom = 2, width = -1))
         row.addView(head, lp(width = -1))
-        row.addView(body, lp(start = 23, width = -1))
+        row.addView(body, lp(width = -1))
 
         val tr = ToolRow(id, row, head, arrow, body, inputView, resultView, resultLabel)
         tr.input = input
@@ -2503,10 +2555,11 @@ class MainActivity : Activity() {
         }
         if (s.isNotEmpty()) {
             val tv = text(s, 15f, color(R.color.text), selectable = false).apply {
-                setPadding(dp(14), dp(10), dp(14), dp(10))
+                setPadding(dp(15), dp(10), dp(15), dp(10))
                 background = GradientDrawable().apply {
                     setColor(color(R.color.surface3))
-                    val big = dpf(16f); val small = dpf(3f)
+                    setStroke(dp(1), color(R.color.border_accent))
+                    val big = dpf(18f); val small = dpf(5f)
                     cornerRadii = floatArrayOf(big, big, small, small, big, big, big, big)
                 }
                 setLineSpacing(dpf(3f), 1f)
@@ -2656,32 +2709,33 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------------------------------------------------------- 权限审批卡片（Paseo 卡片样式）
+    // ---------------------------------------------------------------- 权限审批卡片（精致卡片样式）
     private fun newPermCard(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = rounded(color(R.color.panel), 8, dp(1), color(R.color.border))
-        setPadding(dp(12), dp(12), dp(12), dp(12))
+        background = rounded(color(R.color.panel), 14, dp(1), color(R.color.border_accent))
+        elevation = dpf(2f)
+        setPadding(dp(14), dp(14), dp(14), dp(14))
     }
 
-    /** 卡片内的操作按钮：surface1 + borderAccent 描边；primary 用前景色文字，其余用 muted。 */
+    /** 卡片内的操作按钮：primary 用主题强调色实心填充，次要按钮用 surface2 + borderAccent 描边。 */
     private fun permBtn(label: String, iconRes: Int, primary: Boolean, onClick: () -> Unit): LinearLayout {
-        val fg = if (primary) color(R.color.text) else color(R.color.muted)
+        val fg = if (primary) onAccent() else color(R.color.text)
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), 0, dp(14), 0)
-            background = rippleBg(color(R.color.panel), 6, dp(1), color(R.color.border_accent))
+            setPadding(dp(13), 0, dp(15), 0)
+            background = if (primary) rippleBg(color(R.color.accent), 10) else rippleBg(color(R.color.surface2), 10, dp(1), color(R.color.border_accent))
             isClickable = true; isFocusable = true
             setOnClickListener { onClick() }
         }
         row.addView(icon(iconRes, 14, fg))
-        row.addView(closeable(text(label, 14f, fg, medium = true)), lp(start = 8))
+        row.addView(closeable(text(label, 14f, fg, medium = true)), lp(start = 7))
         return row
     }
 
     private fun detailBox(detail: String): TextView = text(detail, 12f, color(R.color.muted), mono = true, selectable = true).apply {
         setPadding(dp(10), dp(8), dp(10), dp(8))
-        background = rounded(color(R.color.bg), 6, dp(1), color(R.color.border))
+        background = rounded(color(R.color.surface2), 9, dp(1), color(R.color.border))
         maxLines = 8
         ellipsize = TextUtils.TruncateAt.END
         setLineSpacing(dpf(2f), 1f)
@@ -2952,6 +3006,11 @@ class MainActivity : Activity() {
     private fun resolvePermission(id: String, allow: Boolean, expired: Boolean, released: Boolean = false, interrupted: Boolean = false) {
         val card = permCards[id] ?: return
         val actions = permActions[id] ?: return
+        val statusColor = when {
+            interrupted || released || expired -> color(R.color.muted)
+            allow -> color(R.color.ok)
+            else -> color(R.color.err)
+        }
         val label = text(
             when {
                 interrupted -> "已中断"
@@ -2960,7 +3019,7 @@ class MainActivity : Activity() {
                 allow -> "✓ 已允许"
                 else -> "✗ 已拒绝"
             },
-            13f, color(R.color.muted), medium = true
+            13f, statusColor, medium = true
         )
         val idx = card.indexOfChild(actions)
         if (idx >= 0) {
@@ -2992,9 +3051,10 @@ class MainActivity : Activity() {
         if (ev.optString("subtype") == "success") {
             send(JSONObject().put("type", "get_context_usage"))
         }
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(10), 0, dp(4)) }
-        row.addView(icon(R.drawable.ic_spark, 13, if (ev.optBoolean("is_error")) color(R.color.err) else color(R.color.muted)), lp(end = 6, width = 13, height = 13))
-        row.addView(closeable(text(parts.joinToString(" · "), 12f, if (ev.optBoolean("is_error")) color(R.color.err) else color(R.color.muted))))
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(12), 0, dp(6)) }
+        row.addView(icon(R.drawable.ic_spark, 13, if (ev.optBoolean("is_error")) color(R.color.err) else color(R.color.accent_bright)), lp(end = 6, width = 13, height = 13))
+        row.addView(closeable(text(parts.joinToString(" · "), 12f, if (ev.optBoolean("is_error")) color(R.color.err) else color(R.color.extra_muted))))
+        row.addView(View(this).apply { setBackgroundColor(color(R.color.border)) }, LinearLayout.LayoutParams(0, dp(1), 1f).apply { leftMargin = dp(10) })
         msgBox.addView(row, lp(width = -1))
         scrollBottom()
     }
@@ -3057,11 +3117,12 @@ class MainActivity : Activity() {
         val status = it.optString("status", "")
         val busy = status == "busy"
         val isRemote = owner == "remote"
+        val isActive = activeSid.isNotEmpty() && activeSid == sid
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(10), dp(2), dp(10))
-            background = rippleBg(Color.TRANSPARENT, 12)
+            setPadding(dp(8), dp(10), dp(4), dp(10))
+            background = if (isActive) rippleBg(color(R.color.surface2), 13, dp(1), color(R.color.border_accent)) else rippleBg(Color.TRANSPARENT, 13)
             isClickable = true; isFocusable = true
             setOnClickListener {
                 if (drawerScrim != null) closeDrawer(instant = true)
@@ -3086,10 +3147,10 @@ class MainActivity : Activity() {
             glyph.addView(View(this).apply { background = oval(dotColor, dp(1) + 1, color(R.color.bg)) }, FrameLayout.LayoutParams(dp(10), dp(10), Gravity.BOTTOM or Gravity.END))
         }
         val glyphWrap = FrameLayout(this).apply {
-            background = rounded(color(R.color.surface2), 9)
+            background = rounded(color(R.color.surface2), 10, dp(1), color(R.color.border))
             addView(glyph, FrameLayout.LayoutParams(-1, -1))
         }
-        row.addView(glyphWrap, lp(width = 34, height = 34))
+        row.addView(glyphWrap, lp(width = 36, height = 36))
 
         val main = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val name = it.optString("name", "")
@@ -3340,10 +3401,12 @@ class MainActivity : Activity() {
         }
         for ((value, textLabel) in options) {
             val active = value == current
+            val activeBg = if (palette.light) color(R.color.panel) else color(R.color.surface3)
             val b = text(textLabel, 13f, if (active) color(R.color.text) else color(R.color.muted), medium = active).apply {
                 gravity = Gravity.CENTER
                 setPadding(dp(10), dp(8), dp(10), dp(8))
-                background = if (active) rounded(color(R.color.surface3), 8) else rippleBg(Color.TRANSPARENT, 8)
+                background = if (active) rounded(activeBg, 8, dp(1), color(R.color.border_accent)) else rippleBg(Color.TRANSPARENT, 8)
+                elevation = if (active && palette.light) dpf(1f) else 0f
                 isClickable = true; isFocusable = true
                 setOnClickListener { onSelect(value) }
             }
