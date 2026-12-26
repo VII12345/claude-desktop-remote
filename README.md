@@ -61,6 +61,15 @@
 | `android/` | 安卓源码（Kotlin + 原生 View + OkHttp，无 AndroidX 依赖） |
 | `docs/screenshots/` | 上面的截图 |
 
+## 下载（GitHub Releases）
+
+[Releases](https://github.com/VII12345/claude-remote-control/releases) 页面提供两个资产：
+
+- `ClaudeRemote-demo.apk` — 安卓 App（debug 签名，Android 8.0+，仅用于试用），与 `dist/ClaudeRemote-demo.apk` 相同。
+- `ClaudeRemote-bridge-v0.4.0.zip` — PC 端桥接服务 + Claude Code 插件（`plugin/` 与 `server/`，已带 `ws` 依赖）。解压后在该目录运行 `node plugin/install.mjs --port 8787 --token 123456` 即可（见下文「桌面端插件」）。
+
+仓库是私有的：下载 Release 资产需要登录有权限的 GitHub 账号。
+
 ## 界面与功能（安卓 App / 浏览器）
 
 ### 会话列表与左侧抽屉
@@ -164,11 +173,13 @@
 
 `plugin/` 是一个标准的 Claude Code 插件市场：`plugin/.claude-plugin/marketplace.json` + 插件 `remote-bridge`（`plugin/remote-bridge/`）。插件带一个 `SessionStart` hook：每次 Claude 桌面端 / CLI 开新会话时运行 `scripts/ensure-server.mjs`——读 `~/.claude-remote/config.json`，`/health` 正常就立即退出，没在运行就在后台拉起 `server.js`（脱离父进程，日志写到 `~/.claude-remote/server.log`）。所以**不用手动开服务**，打开桌面端会话即自动启动桥接。
 
-安装（一次即可，Windows / Linux / macOS 通用，需要 Node 18+ 和 `claude` CLI 在 PATH 里）：
+安装（一次即可，Windows / Linux / macOS 通用，需要 Node 18+ 和 `claude` CLI 在 PATH 里）。在仓库里直接跑：
 
 ```powershell
 node plugin/install.mjs --port 8787 --token 123456
 ```
+
+或者从 [Releases](https://github.com/VII12345/claude-remote-control/releases) 下载 `ClaudeRemote-bridge-v0.4.0.zip`，解压后进入解压目录（里面有 `plugin/` 和 `server/`）运行同一条命令。
 
 安装脚本做三件事（都是幂等的）：
 
