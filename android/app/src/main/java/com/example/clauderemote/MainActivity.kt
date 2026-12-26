@@ -130,6 +130,7 @@ class MainActivity : Activity() {
     private var sideChatBox: LinearLayout? = null
     private var sideChatInput: EditText? = null
     private var sideChatBusy = false
+    private var sideChatFresh = false   // 旁聊「新对话」：不继承主会话上下文（空白子进程），只靠本地旁聊历史连续追问
     private var sideChatSeq = 0
     private var sideChatAnswerViews = HashMap<String, TextView>()
     private var sideChatFocused = false
@@ -1927,8 +1928,18 @@ class MainActivity : Activity() {
     }
 
     private fun renderSideChatTab(body: LinearLayout) {
-        body.addView(closeable(text("旁聊 Sidechat", 15f, color(R.color.text), medium = true)), lp(top = 4, bottom = 2))
-        body.addView(closeable(text("不影响主对话：不写入对话记录、不带工具；由同一会话的上下文回答（常驻旁聊子进程，可连续追问）。", 11f, color(R.color.muted))), lp(bottom = 10))
+        val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        head.addView(closeable(text("旁聊 Sidechat", 15f, color(R.color.text), medium = true)), LinearLayout.LayoutParams(0, -2, 1f))
+        head.addView(text("＋ 新对话", 12f, if (sideChatFresh) onAccent() else color(R.color.text), medium = true).apply {
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = if (sideChatFresh) rounded(color(R.color.accent), 10) else rippleBg(color(R.color.surface2), 10, dp(1), color(R.color.border))
+            isClickable = true; isFocusable = true
+            setOnClickListener { newSideChat() }
+        }, lp(start = 8))
+        body.addView(head, lp(top = 4, bottom = 2, width = -1))
+        val sub = if (sideChatFresh) "新对话：从空白开始，不带上主会话上下文、不写入对话记录、不带工具；这轮旁聊内可连续追问。"
+        else "不影响主对话：不写入对话记录、不带工具；由同一会话的上下文回答（常驻旁聊子进程，可连续追问）。"
+        body.addView(closeable(text(sub, 11f, color(R.color.muted))), lp(bottom = 10))
         sideChatBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         sideChatAnswerViews.clear()
         for (h in sideChatHistory) addSideChatEntry(h.optString("question"), h.optString("request_id"), h.optString("answer"), h.optString("error"), animate = false)
@@ -2020,8 +2031,18 @@ class MainActivity : Activity() {
         val hist = JSONArray()
         for (h in sideChatHistory) if (h.optString("answer").isNotEmpty()) hist.put(JSONObject().put("question", h.optString("question")).put("response", h.optString("answer")))
         sideChatHistory.add(JSONObject().put("request_id", rid).put("question", q).put("answer", "").put("error", ""))
-        send(JSONObject().put("type", "sidechat_ask").put("request_id", rid).put("question", q).put("history", hist))
+        send(JSONObject().put("type", "sidechat_ask").put("request_id", rid).put("question", q).put("history", hist).put("fresh", sideChatFresh))
         if (rightTab == "sidechat" && rightScrim != null) addSideChatEntry(q, rid)
+    }
+
+    /** 旁聊「新对话」：清空本地的旁聊历史和界面，通知服务端回收常驻旁聊子进程；之后的问题以 fresh 空白上下文发问。 */
+    private fun newSideChat() {
+        sideChatFresh = true
+        sideChatBusy = false
+        sideChatHistory.clear()
+        sideChatAnswerViews.clear()
+        send(JSONObject().put("type", "sidechat_new"))
+        if (rightTab == "sidechat" && rightScrim != null) renderRightPanel() // 输入草稿存在 sideChatPending 里，重建后会填回
     }
 
     // ---------------------------------------------------------------- 连接
@@ -2166,6 +2187,11 @@ class MainActivity : Activity() {
                 activeKind = ev.optString("mode", "")
                 // 切到另一个会话时清掉上一个会话残留的输入/附件；同一会话的 rewind 会紧跟着发 prefill 事件把原文填回来
                 if (prevSid.isNotEmpty() && prevSid != activeSid) { input.setText(""); if (attachments.isNotEmpty()) { attachments.clear(); renderAttachments() } }
+                // 换了会话：旁聊历史属于上一个会话的上下文，清空并从「继承主会话上下文」的默认模式重新开始
+                if (prevSid != activeSid) {
+                    sideChatFresh = false; sideChatBusy = false
+                    sideChatHistory.clear(); sideChatAnswerViews.clear()
+                }
                 clearMessages()
                 // 同一会话重新 attached（刷新/回退同步/旋转重建后重新拉取）时保留右侧面板（旁聊等）不关闭，
                 // 否则正在旁聊的输入框会被销毁而失焦；只有从别的页面进来或换了会话才走 showScreen 关面板。

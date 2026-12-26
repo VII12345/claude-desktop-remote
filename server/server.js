@@ -83,23 +83,122 @@ let contextCache = { at: 0, data: null }; // get_context_usage 的结果缓存�
 // 旁聊常驻子进程（真同步/只读/历史会话用）：--resume 源会话 --fork-session --no-session-persistence，
 // 不写入转录、不进会话列表；靠 CLI 的 side_question 控制请求连续问答（客户端把旁聊历史一起带上来）。
 let sideChild = null;
+let sideChildFresh = false;          // 当前常驻旁聊子进程是否为「新对话」（未 resume 主会话）
 let sideSpawnSeq = 0;
 let sideBuf = '';
 const sidePending = new Map();      // request_id -> { ws, clientReq, question, timer }
 
 // 活动状态（手机/网页底部状态行：正在做什么 + 已用时）
+// 对齐桌面端：已用时按「本轮」（用户发出消息起）算，同一轮里换步骤不归零（52s / 57s / 1m46s 是整轮用时）；
+// 工具描述转成进行时（"Read rest of …" → "Reading rest of …"），超过 72 字符按桌面端样式截断成 "...".
 let activity = null;                // null | { kind: 'thinking'|'text'|'tool', label, since }
+let turnAnchor = 0;                 // 本轮起点（用户消息时间）；0 = 当前没有进行中的轮次
 const runningTools = new Map();     // toolUseId -> { name, label, since }（正在执行、还没返回结果的工具调用）
+let thinkTimer = null;              // 新请求开始后延迟切到 Thinking 的定时器（桌面端等思考真正开始流式输出时才从工具标签切走）
+const THINK_SWITCH_MS = 1300;
+function turnSince(fallback) { return turnAnchor || fallback || Date.now(); }
+function cancelThinkTimer() { if (thinkTimer) { clearTimeout(thinkTimer); thinkTimer = null; } }
+function scheduleThinking() {
+  cancelThinkTimer();
+  thinkTimer = setTimeout(() => {
+    thinkTimer = null;
+    if (runningTools.size) return;
+    emitActivity({ kind: 'thinking', label: 'Thinking', since: turnSince() });
+  }, THINK_SWITCH_MS);
+  if (thinkTimer.unref) thinkTimer.unref();
+}
+
+// ---- 桌面端式工具描述：动词转进行时 ----
+const VERB_GERUND = {
+  be: 'being', have: 'having', do: 'doing', go: 'going', see: 'seeing', agree: 'agreeing', free: 'freeing', die: 'dying', lie: 'lying', tie: 'tying',
+  run: 'running', get: 'getting', set: 'setting', put: 'putting', cut: 'cutting', hit: 'hitting', sit: 'sitting', let: 'letting', begin: 'beginning', forget: 'forgetting',
+  stop: 'stopping', drop: 'dropping', crop: 'cropping', tap: 'tapping', map: 'mapping', pop: 'popping', pin: 'pinning', spin: 'spinning', win: 'winning', ban: 'banning',
+  plan: 'planning', scan: 'scanning', ship: 'shipping', skip: 'skipping', slip: 'slipping', snap: 'snapping', spot: 'spotting', step: 'stepping', swap: 'swapping', strip: 'stripping',
+  trim: 'trimming', grab: 'grabbing', drag: 'dragging', tag: 'tagging', log: 'logging', dig: 'digging', fit: 'fitting', sum: 'summing', zip: 'zipping', chat: 'chatting',
+  quit: 'quitting', shop: 'shopping', shut: 'shutting', swim: 'swimming', jog: 'jogging', nod: 'nodding', pat: 'patting', pet: 'petting', plug: 'plugging', prop: 'propping',
+  rub: 'rubbing', sip: 'sipping', slam: 'slamming', slim: 'slimming', snip: 'snipping', sob: 'sobbing', stab: 'stabbing', stem: 'stemming', stir: 'stirring',
+  strap: 'strapping', stub: 'stubbing', sun: 'sunning', tan: 'tanning', tip: 'tipping', top: 'topping', trap: 'trapping', trek: 'trekking', trip: 'tripping', trot: 'trotting',
+  tug: 'tugging', wag: 'wagging', wed: 'wedding', wet: 'wetting', whip: 'whipping', wrap: 'wrapping', zap: 'zapping', commit: 'committing', submit: 'submitting', admit: 'admitting',
+  omit: 'omitting', permit: 'permitting', emit: 'emitting', transmit: 'transmitting', format: 'formatting', occur: 'occurring', prefer: 'preferring', refer: 'referring', transfer: 'transferring',
+  control: 'controlling', patrol: 'patrolling', compel: 'compelling', excel: 'excelling', expel: 'expelling', propel: 'propelling', rebel: 'rebelling', regret: 'regretting', forbid: 'forbidding',
+  equip: 'equipping', label: 'labeling', travel: 'traveling', cancel: 'canceling', model: 'modeling', signal: 'signaling', total: 'totaling', fuel: 'fueling', dial: 'dialing',
+  focus: 'focusing', panic: 'panicking', mimic: 'mimicking', picnic: 'picnicking', traffic: 'trafficking', program: 'programming', debug: 'debugging', unplug: 'unplugging', embed: 'embedding',
+  redo: 'redoing', undo: 'undoing', outdo: 'outdoing', overrun: 'overrunning', rerun: 'rerunning', outrun: 'outrunning', reset: 'resetting', preset: 'presetting', offset: 'offsetting',
+  upset: 'upsetting', input: 'inputting', output: 'outputting', refit: 'refitting', retrofit: 'retrofitting', skim: 'skimming', dim: 'dimming', cram: 'cramming', jam: 'jamming', ram: 'ramming',
+  backup: 'backing up', checkout: 'checking out', split: 'splitting', blur: 'blurring', unzip: 'unzipping', unwrap: 'unwrapping', infer: 'inferring', plot: 'plotting',
+  screenshot: 'screenshotting', snapshot: 'snapshotting', upsert: 'upserting', scroll: 'scrolling',
+};
+const VERBS = new Set((
+  'check inspect read find measure list locate crop show zoom search verify analyze create look dump wait commit compare build generate rebuild sample review compute ' +
+  'separate split scan confirm view test tap dismiss stage copy grep inventory backup sanitize remove trace upload extract upscale print start survey open type restart ' +
+  'get install retry make run probe apply expire diff delete push compile load drive kill amend download switch stop update connect see clear fill rotate emulate count capture ' +
+  'match query attach back dry-run syntax-check re-analyze re-scan re-verify re-check force-push fast-forward ' +
+  'add edit write move rename enable disable configure launch close send sync watch fix refactor debug parse validate ensure assert collect gather report summarize explain ' +
+  'describe try use call invoke execute spawn terminate pause resume scroll swipe click press record play save export import convert resize compress blur mask redact clean tidy ' +
+  'format lint bundle package deploy publish release tag branch merge rebase stash clone fetch pull checkout reset revert restore archive unarchive pin unpin mute unmute mark ' +
+  'highlight select deselect toggle expand collapse hide reveal adjust tune tweak optimize simplify double-check cross-check copy paste cut sort filter append insert replace ' +
+  'strip trim pad wrap join encode decode hash encrypt decrypt sign mock stub seed migrate rollback snapshot zip unzip tar dump notify alert prompt ask reply answer post put ' +
+  'set place embed mount unmount bind link unlink connect disconnect redirect rewrite reorder reorganize refactor polish simplify harden tighten loosen raise lower increase ' +
+  'decrease reduce grow shrink extend shorten widen narrow enlarge expand shrink flush seek forward rewind skip play pause record stop eject loop iterate repeat recurse ' +
+  'verify confirm ensure assert test benchmark profile trace sample replay screenshot print log warn throw catch handle retry backoff timeout abort cancel exit quit shutdown ' +
+  'init initialize setup bootstrap provision distribute deliver mirror replicate rsync curl ping fetch clone fork merge commit stage push pull tag release publish ' +
+  'emit broadcast subscribe listen observe monitor queue enqueue dequeue shift unshift peek poll sleep delay schedule trigger fire exec eval interpret transpile minify beautify ' +
+  'prettify typecheck spy bench reinstall uninstall upgrade downgrade patch repair heal troubleshoot diagnose investigate explore examine audit assess evaluate enforce guard ' +
+  'protect secure lock unlock restrict allow deny block grant revoke activate deactivate reload refresh synchronize isolate detach dump focus blur submit serialize deserialize ' +
+  'transform translate reduce filter group aggregate combine slice splice dedupe deduplicate normalize escape unescape quote unquote unwrap substitute prepend clear empty ' +
+  'populate rank score average mean median derive infer estimate approximate round floor clamp limit cap truncate stringify tokenize stem translate compress decompress pack ' +
+  'unpack bundle unbundle document annotate comment explain describe outline summarize tabulate enumerate index catalog inventory archive extract unpack overlay underlay ' +
+  'animate plot chart visualize draw render paint illustrate sketch draft prototype scaffold template stamp label number page paginate format indent align center justify ' +
+  'wrap unwrap split join concat interleave merge diff patch revert undo redo reapply restart retry resume continue proceed advance step walk trace follow track chase'
+).split(/\s+/).filter(Boolean));
+function matchCase(orig, out) {
+  if (orig.length > 1 && orig === orig.toUpperCase()) return out.toUpperCase();
+  if (orig[0] === orig[0].toUpperCase()) return out[0].toUpperCase() + out.slice(1);
+  return out;
+}
+function gerundOf(word) {
+  const lower = word.toLowerCase();
+  if (VERB_GERUND[lower]) return matchCase(word, VERB_GERUND[lower]);
+  if (/ie$/.test(lower)) return matchCase(word, lower.slice(0, -2) + 'ying');
+  if (/e$/.test(lower) && !/(ee|ye|oe)$/.test(lower)) return matchCase(word, lower.slice(0, -1) + 'ing');
+  return matchCase(word, lower + 'ing');
+}
+/** 桌面端样式："Read rest of buildSessionRow" → "Reading rest of buildSessionRow"；"Connect … and check …" → "Connecting … and checking …"。 */
+function gerundizeDescription(desc) {
+  const parts = String(desc || '').split(/(\s+)/);
+  let wantVerb = true;
+  for (let i = 0; i < parts.length; i++) {
+    const tok = parts[i];
+    if (!tok || /^\s+$/.test(tok)) continue;
+    const m = tok.match(/^([^A-Za-z]*)([A-Za-z][A-Za-z'-]*?)([^A-Za-z]*)$/);
+    if (!m) { wantVerb = false; continue; }
+    const pre = m[1], core = m[2], post = m[3];
+    const lower = core.toLowerCase();
+    const hy = lower.lastIndexOf('-');
+    const tail = hy >= 0 ? lower.slice(hy + 1) : lower;
+    if (wantVerb && !/ing$/.test(tail) && (VERBS.has(lower) || VERBS.has(tail))) {
+      const coreTail = core.slice(hy >= 0 ? core.lastIndexOf('-') + 1 : 0);
+      parts[i] = pre + (hy >= 0 ? core.slice(0, core.lastIndexOf('-') + 1) : '') + gerundOf(coreTail) + post;
+    }
+    wantVerb = lower === 'and' || lower === 'then' || lower === 'or' || /[,;]$/.test(post);
+  }
+  return parts.join('');
+}
+function clipActivityLabel(s) {
+  s = String(s || '');
+  return s.length > 72 ? s.slice(0, 69).trimEnd() + '...' : s;
+}
 function prettyToolName(name) { const n = String(name || ''); return n.startsWith('mcp__') ? n.slice(5).replace(/__/g, '/') : n; }
 function toolActivityLabel(name, input, desc) {
   const d = String(desc || (input && typeof input === 'object' && typeof input.description === 'string' ? input.description : '') || '').replace(/\s+/g, ' ').trim();
-  if (d) return d.slice(0, 120);
+  if (d) return clipActivityLabel(gerundizeDescription(d.slice(0, 160)));
   const n = prettyToolName(name);
   const s = summarizeInput(name || '', input || {}).replace(/\s+/g, ' ').trim();
   // 空输入（Read 等不带 description 的工具在 call-started 里可能只有 {}）时只显示工具名，别显示 "Read · {}"
-  return (s && s !== n && s !== '{}' && s !== '[]' ? n + ' · ' + s : n).slice(0, 120);
+  return clipActivityLabel(s && s !== n && s !== '{}' && s !== '[]' ? n + ' · ' + s : n);
 }
 function emitActivity(next, quiet = false) {
+  if (!next) { turnAnchor = 0; cancelThinkTimer(); }
   const same = (!next && !activity) || (next && activity && next.kind === activity.kind && next.label === activity.label && next.since === activity.since);
   if (same) return;
   activity = next;
@@ -110,37 +209,47 @@ function emitActivity(next, quiet = false) {
 const callStarted = new Map(); // toolUseId -> { label, since }（转录里 call-started 行的真实开始时间与描述）
 function activityToolStart(id, name, input, desc, since, quiet = false) {
   if (!id) return;
+  cancelThinkTimer();
   const cs = callStarted.get(id); if (cs) callStarted.delete(id);
   const label = cs ? cs.label : toolActivityLabel(name, input, desc);
-  const start = cs ? cs.since : (since || Date.now());
+  const start = turnSince(cs ? cs.since : since);
   runningTools.set(id, { name: name || '', label, since: start });
   emitActivity({ kind: 'tool', label, since: start }, quiet);
 }
 function activityToolEnd(id, since, quiet = false) {
   if (id) runningTools.delete(id);
-  if (runningTools.size) { const last = [...runningTools.values()].pop(); emitActivity({ kind: 'tool', label: last.label, since: last.since }, quiet); return; }
-  emitActivity({ kind: 'thinking', label: 'Thinking', since: since || Date.now() }, quiet);
+  if (runningTools.size) { const last = [...runningTools.values()].pop(); emitActivity({ kind: 'tool', label: last.label, since: turnSince() }, quiet); return; }
+  // 工具跑完后桌面端仍显示这个工具的进行时描述，直到下一步思考真正开始流式输出才切到 Thinking（见 scheduleThinking / 子进程的 thinking_delta）
 }
-function activityClear(quiet = false) { runningTools.clear(); callStarted.clear(); emitActivity(null, quiet); }
+function activityClear(quiet = false) { runningTools.clear(); callStarted.clear(); cancelThinkTimer(); emitActivity(null, quiet); }
 function tsOfLine(j) { const t = j && Date.parse(j.timestamp); return Number.isFinite(t) ? t : Date.now(); }
+/** call-started 行的 input 一般是对象；个别版本/宿主里是 python-dict 风格的字符串，从里面抠出 description。 */
+function descFromInput(input) {
+  if (input && typeof input === 'object') return typeof input.description === 'string' ? input.description : '';
+  if (typeof input === 'string') {
+    const m = input.match(/['"]description['"]\s*:\s*(['"])((?:\\.|(?!\1).)*)\1/);
+    return m ? m[2].replace(/\\(['"\\])/g, '$1') : '';
+  }
+  return '';
+}
 function onCallStarted(j, quiet = false) {
   const id = j.toolUseId; if (!id) return;
-  const label = toolActivityLabel(j.name, j.input, j.input && j.input.description);
-  const since = tsOfLine(j);
+  const label = toolActivityLabel(j.name, j.input, descFromInput(j.input));
+  const since = turnSince(tsOfLine(j));
   const r = runningTools.get(id);
   if (r) { r.label = label; r.since = since; emitActivity({ kind: 'tool', label, since }, quiet); }
   else callStarted.set(id, { label, since });
 }
-/** 会话事件 → 活动状态（依赖转录行时间戳算真实已用时；quiet 用于历史静默回放，只记录不广播）。 */
+/** 会话事件 → 活动状态（已用时按本轮起点算；quiet 用于历史静默回放，只记录不广播）。 */
 function trackLiveEvent(ev, since, quiet = false) {
   const t = since || Date.now();
-  if (ev.type === 'user') { if (!runningTools.size) emitActivity({ kind: 'thinking', label: 'Thinking', since: t }, quiet); }
+  if (ev.type === 'user') { turnAnchor = t; if (!runningTools.size) emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor }, quiet); }
   else if (ev.type === 'tool_use') activityToolStart(ev.id, ev.name, null, ev.desc, t, quiet);
   else if (ev.type === 'tool_result') { if (runningTools.has(ev.tool_use_id)) activityToolEnd(ev.tool_use_id, t, quiet); }
   else if (ev.type === 'delta') {
-    if (ev.kind === 'thinking') { if (!runningTools.size && (!activity || activity.kind !== 'thinking')) emitActivity({ kind: 'thinking', label: 'Thinking', since: t }, quiet); }
-    else if (!runningTools.size && (!activity || activity.kind !== 'text')) emitActivity({ kind: 'text', label: 'Responding', since: t }, quiet);
-  } else if (ev.type === 'turn_end') { if (!runningTools.size) emitActivity(null, quiet); }
+    if (ev.kind === 'thinking') { if (!runningTools.size && (!activity || activity.kind !== 'thinking')) { cancelThinkTimer(); emitActivity({ kind: 'thinking', label: 'Thinking', since: turnSince(t) }, quiet); } }
+    else if (!runningTools.size && (!activity || activity.kind !== 'text')) { cancelThinkTimer(); emitActivity({ kind: 'text', label: 'Responding', since: turnSince(t) }, quiet); }
+  } else if (ev.type === 'turn_end') { runningTools.clear(); callStarted.clear(); cancelThinkTimer(); emitActivity(null, quiet); }
 }
 
 // 镜像（attachMode === 'mirror'）
@@ -925,16 +1034,23 @@ function convertDesktopLine(j) {
       // attachment: { type:'queued_command', prompt, origin:{ kind:'peer' } }。这里把它还原成用户气泡；
       // 人类在桌面端的输入（kind:'human'）另有正常的 user 行，任务通知（kind:'task-notification'）不显示。
       const a = j.attachment;
-      if (a && a.type === 'queued_command' && typeof a.prompt === 'string' && a.prompt.trim()) {
+      if (a && a.type === 'queued_command') {
         // 真同步（peer）与桌面端运行中排队发的消息（human）都会记成 queued_command；两者都没有对应的 user 行。
+        // prompt 通常是字符串；桌面端带图片打断时是 content 块数组（image… + text），也要还原成用户气泡。
         const kind = (a.origin && a.origin.kind) || '';
         if (kind === 'peer' || kind === 'remote' || kind === 'cross-session' || kind === 'human') {
-          out.push({ type: 'user', text: a.prompt.trim(), peer: kind !== 'human', msg_id: j.uuid || '', parent_id: j.parentUuid || '', source_id: a.source_uuid || '' });
+          let text = ''; let att = false;
+          if (typeof a.prompt === 'string') text = a.prompt;
+          else if (Array.isArray(a.prompt)) {
+            for (const b of a.prompt) {
+              if (!b || typeof b !== 'object') continue;
+              if (b.type === 'image' || b.type === 'document') att = true;
+              else if (b.type === 'text' && typeof b.text === 'string') text += stripSystemReminders(b.text);
+            }
+          }
+          text = text.trim();
+          if (text || att) out.push({ type: 'user', text, peer: kind !== 'human', msg_id: j.uuid || '', parent_id: j.parentUuid || '', source_id: a.source_uuid || '', att: att || undefined });
         }
-      } else if (a && a.type === 'queued_command' && a.origin && a.origin.kind === 'peer') {
-        // 管道消息还可能落成 origin=peer 的普通 user 行（没有 human 标记）：也要显示，不能当桌面端输入过滤掉
-        const t = stripSystemReminders(typeof a.prompt === 'string' ? a.prompt : '');
-        if (t) out.push({ type: 'user', text: t, peer: true, msg_id: j.uuid || '', parent_id: j.parentUuid || '' });
       }
       break;
     }
@@ -1055,7 +1171,12 @@ function applyDesktopStatus(s) {
     busy = state === 'busy';
     broadcast({ type: 'status', state });
     if (!busy) { runningTools.clear(); callStarted.clear(); emitActivity(null); }
-    else if (!activity) emitActivity({ kind: 'thinking', label: 'Thinking', since: s.promptedAt || s.statusUpdatedAt || Date.now() });
+    else if (!activity) {
+      // 注册表里的 statusUpdatedAt / promptedAt 只在桌面端状态切换时才刷新（长轮次中途压缩续跑时会停留在旧值），
+      // 不可信；这里在刚变为 busy 时从当前时刻起算，随后转录里的 user / api-request 行会把起点校回消息时间。
+      turnAnchor = Date.now();
+      emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor });
+    }
     changed = true;
   }
   if (s.name && s.name !== sessionInfo.name) {
@@ -1178,12 +1299,18 @@ function readNewTranscript(silent = false) {
 }
 function applyTranscriptLine(j, silent) {
   if (j.type === 'call-started') { onCallStarted(j, silent); return; }
+  if (j.type === 'api-request') {
+    // 新一次模型请求开始：桌面端等思考真正开始流式输出才从工具标签切到 Thinking（TTFT 中位 ~1.3s），这里延迟切换
+    const t = tsOfLine(j);
+    if (!turnAnchor) turnAnchor = t;
+    if (!runningTools.size) { if (silent) emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor }, true); else scheduleThinking(); }
+    return;
+  }
   const q = !!silent;
   for (const ev of convertDesktopLine(j)) {
     noteUserEvent(ev);
     if (q) record(ev); else broadcast(ev);
     trackLiveEvent(ev, tsOfLine(j), q);
-    if (ev.type === 'turn_end' && !runningTools.size) callStarted.clear();
   }
 }
 /** 从转录文件按祖先链重建 mirror 的 transcript 与活动状态（每次 rebuild 前先清空；只包含当前分支）。 */
@@ -1195,10 +1322,10 @@ function rebuildMirrorHistory(m) {
   for (const j of ti.lines) {
     if (!j) continue;
     if (j.type === 'call-started') { onCallStarted(j, true); continue; }
+    if (j.type === 'api-request') { const t = tsOfLine(j); if (!turnAnchor) turnAnchor = t; if (!runningTools.size) emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor }, true); continue; }
     if (j.isSidechain || typeof j.uuid !== 'string' || !j.uuid || !keep.has(j.uuid)) continue;
     const since = tsOfLine(j);
     for (const ev of convertDesktopLine(j)) { noteUserEvent(ev); record(ev); trackLiveEvent(ev, since, true); }
-    if (j.type === 'assistant' && j.message && j.message.stop_reason === 'end_turn' && !runningTools.size) callStarted.clear();
   }
   for (const id of [...callStarted.keys()]) if (!runningTools.has(id)) callStarted.delete(id);
   return true;
@@ -1817,7 +1944,10 @@ function startMirror(s) {
   mirror.timer = setInterval(readNewTranscript, 250);
   mirror.regTimer = setInterval(pollRegistry, 500);
   applyDesktopStatus(s);
-  if (s.status === 'busy' || busy) emitActivity(activity || { kind: 'thinking', label: 'Thinking', since: Date.now() }, true);
+  if (s.status === 'busy' || busy) {
+    if (!turnAnchor) turnAnchor = Date.now();
+    emitActivity(activity || { kind: 'thinking', label: 'Thinking', since: turnAnchor }, true);
+  }
   return true;
 }
 
@@ -1977,16 +2107,17 @@ function sideArgs() {
   return { cwd, root, model: model.includes('[') ? model : model, args: ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--permission-prompt-tool=stdio', '--permission-mode', 'plan', '--no-session-persistence'] };
 }
 /** 拉起/复用旁聊常驻子进程：问题走 stdin JSON 的 side_question（不再拼进 argv，Windows shell 也不会截断），
- *  带 history 可连续追问；--fork-session 让它继承主对话上下文但绝不写入主转录。 */
-function ensureSideChild() {
-  if (sideChild) return true;
+ *  带 history 可连续追问；--fork-session 让它继承主对话上下文但绝不写入主转录。
+ *  fresh=true 是旁聊「新对话」：不 resume 主会话，从空白对话开始（不继承主会话上下文，只靠客户端带的 history 连续追问）。 */
+function ensureSideChild(fresh = false) {
+  if (sideChild) { if (sideChildFresh === !!fresh) return true; killSideChild(); }
   const sid = sessionInfo.session_id;
   if (!sid) return false;
   const { cwd, root, model, args: baseArgs } = sideArgs();
   // 主会话是手机 child 分支时，resume 的应是它「来源」转录（新分支第一轮之后才写自己的转录；没写时用 baseFile）
   let resumeSid = sid;
   if (attachMode === 'child' && lastChildOpts && lastChildOpts.baseFile && !findTranscript(sid, cwd)) { resumeSid = lastChildOpts.baseSid || sid; }
-  const args = [...baseArgs, '--model', model, '--resume', resumeSid, '--fork-session'];
+  const args = fresh ? [...baseArgs, '--model', model] : [...baseArgs, '--model', model, '--resume', resumeSid, '--fork-session'];
   const mySeq = ++sideSpawnSeq;
   sideBuf = '';
   let c;
@@ -1999,7 +2130,8 @@ function ensureSideChild() {
     }
   } catch (e) { log('旁聊子进程启动失败:', e.message); return false; }
   sideChild = c;
-  log('旁聊子进程已启动（常驻 · fork 副本不落盘）:', root.kind === 'wsl' ? '[WSL ' + root.distro + '] ' : '', 'cwd', cwd);
+  sideChildFresh = !!fresh;
+  log(fresh ? '旁聊子进程已启动（常驻 · 新对话，不继承主会话上下文）:' : '旁聊子进程已启动（常驻 · fork 副本不落盘）:', root.kind === 'wsl' ? '[WSL ' + root.distro + '] ' : '', 'cwd', cwd);
   c.stdout.setEncoding('utf8');
   c.stdout.on('data', (chunk) => {
     if (mySeq !== sideSpawnSeq) return;
@@ -2055,8 +2187,9 @@ function killSideChild() {
   try { c.stdin.end(); } catch {}
   try { c.kill(); } catch {}
 }
-function askSideChild(ws, requestId, question, history) {
-  if (!sideChild && !ensureSideChild()) { sendTo(ws, { type: 'sidechat_reply', request_id: requestId, question, answer: '', error: '旁聊子进程启动失败' }); return true; }
+function askSideChild(ws, requestId, question, history, fresh = false) {
+  if (sideChild && sideChildFresh !== !!fresh) killSideChild();
+  if (!sideChild && !ensureSideChild(fresh)) { sendTo(ws, { type: 'sidechat_reply', request_id: requestId, question, answer: '', error: '旁聊子进程启动失败' }); return true; }
   if (!sideChild) { sendTo(ws, { type: 'sidechat_reply', request_id: requestId, question, answer: '', error: '旁聊子进程不可用' }); return true; }
   const id = 'side-' + crypto.randomUUID();
   const timer = setTimeout(() => {
@@ -2144,9 +2277,14 @@ function onCliMessage(m) {
     }
     case 'stream_event': {
       const ev = m.event || {};
-      if (ev.type === 'content_block_delta' && ev.delta) {
-        if (ev.delta.type === 'text_delta' && ev.delta.text) { broadcast({ type: 'delta', kind: 'text', text: ev.delta.text }); if (!runningTools.size && (!activity || activity.kind !== 'text')) emitActivity({ kind: 'text', label: 'Responding', since: Date.now() }); }
-        else if (ev.delta.type === 'thinking_delta' && ev.delta.thinking) { broadcast({ type: 'delta', kind: 'thinking', text: ev.delta.thinking }); if (!runningTools.size && (!activity || activity.kind !== 'thinking')) emitActivity({ kind: 'thinking', label: 'Thinking', since: Date.now() }); }
+      if (ev.type === 'message_start') {
+        // 新一轮请求发出：已用时按本轮起点；等思考/正文真正流式输出再切换标签（子进程在工具跑完后仍显示工具名，与桌面端一致）
+        if (!turnAnchor) turnAnchor = Date.now();
+        cancelThinkTimer();
+      } else if (ev.type === 'content_block_delta' && ev.delta) {
+        const t = turnSince(Date.now());
+        if (ev.delta.type === 'text_delta' && ev.delta.text) { broadcast({ type: 'delta', kind: 'text', text: ev.delta.text }); if (!runningTools.size && (!activity || activity.kind !== 'text')) { cancelThinkTimer(); emitActivity({ kind: 'text', label: 'Responding', since: t }); } }
+        else if (ev.delta.type === 'thinking_delta' && ev.delta.thinking) { broadcast({ type: 'delta', kind: 'thinking', text: ev.delta.thinking }); if (!runningTools.size && (!activity || activity.kind !== 'thinking')) { cancelThinkTimer(); emitActivity({ kind: 'thinking', label: 'Thinking', since: t }); } }
       }
       break;
     }
@@ -2687,14 +2825,39 @@ function ledgerFor(sid) {
   return { cost_usd: e.cost, turns: e.turns, input: e.input, output: e.output, cache_read: e.cache_read, cache_write: e.cache_write, tools: Object.entries(e.tools).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([name, count]) => ({ name, count })) };
 }
 
+/** 设置里给该模型配置的 auto-compact 窗口（/autocompact 写入 modelSettings[模型].autoCompactWindow，键不带 [1m] 后缀）；没有返回 0。 */
+function autoCompactWindowFor(model) {
+  const base = String(model || '').replace(/\[[^\]]*\]$/, '');
+  if (!base) return 0;
+  const files = [];
+  try { const r = sessionRootFor(sessionInfo.cwd || ''); if (r && r.claude) files.push(r.claude + '/settings.json'); } catch {}
+  const winFile = path.join(os.homedir(), '.claude', 'settings.json');
+  if (!files.includes(winFile)) files.push(winFile);
+  for (const f of files) {
+    let s; try { s = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { continue; }
+    const ms = s && s.modelSettings;
+    if (!ms || typeof ms !== 'object') continue;
+    for (const k of Object.keys(ms)) {
+      if (String(k).replace(/\[[^\]]*\]$/, '') !== base) continue;
+      const w = Number(ms[k] && ms[k].autoCompactWindow);
+      if (Number.isFinite(w) && w > 0) return w;
+    }
+  }
+  return 0;
+}
+
 function buildContextUsageFromCli(data) {
   const cats = Array.isArray(data.categories) ? data.categories : [];
-  const max = typeof data.maxTokens === 'number' ? data.maxTokens : null;
   const used = typeof data.totalTokens === 'number' ? data.totalTokens : cats.filter((c) => c.kind === 'used').reduce((s, c) => s + (c.tokens || 0), 0);
+  const cliMax = typeof data.maxTokens === 'number' ? data.maxTokens : null;
+  // 桌面端的实际上限是 auto-compact 窗口（如 /autocompact 400000）；CLI 报的 maxTokens 没算它时以设置为准
+  const autoMax = autoCompactWindowFor(sessionInfo.model || lastTurnModel || NEW_SESSION_MODEL);
+  const max = autoMax || cliMax;
+  const override = !!(autoMax && cliMax !== autoMax);
   return {
     type: 'context_usage', estimated: false,
-    used, max, percent: typeof data.percentage === 'number' ? data.percentage : (max ? Math.round(used / max * 100) : 0),
-    autocompact_source: data.autocompactSource || '',
+    used, max, percent: override ? (max ? Math.min(100, Math.round(used / max * 100)) : 0) : (typeof data.percentage === 'number' ? data.percentage : (max ? Math.round(used / max * 100) : 0)),
+    autocompact_source: data.autocompactSource || (override ? 'settings' : ''),
     categories: cats.map((c) => ({ id: c.id || '', name: c.name || '', tokens: c.tokens || 0, kind: c.kind || 'used' })),
     grid: data.gridRows || null,
     ledger: ledgerFor(sessionInfo.session_id),
@@ -2708,12 +2871,13 @@ function estimateContextUsage() {
   let used = childContextUsed;
   if (used == null && file) used = estimateContextFromTranscript(file);
   if (used == null) used = 0;
-  const model = String(sessionInfo.model || NEW_SESSION_MODEL);
-  const max = childContextWindow || (model.includes('[1m]') ? 1000000 : 500000);
+  const model = String(sessionInfo.model || lastTurnModel || NEW_SESSION_MODEL);
+  const autoMax = autoCompactWindowFor(model);
+  const max = autoMax || childContextWindow || (model.includes('[1m]') ? 1000000 : 500000);
   return {
     type: 'context_usage', estimated: true,
     used, max, percent: max ? Math.min(100, Math.round(used / max * 100)) : 0,
-    autocompact_source: '',
+    autocompact_source: autoMax ? 'settings' : '',
     categories: used ? [{ id: 'messages', name: '对话上下文（按最近一次用量估算）', tokens: used, kind: 'used' }] : [],
     grid: null, ledger: ledgerFor(sid), session_id: sid,
   };
@@ -2769,13 +2933,14 @@ function sideQuestion(ws, msg) {
   const question = String(msg.question || '').trim();
   if (!question) return;
   const history = Array.isArray(msg.history) ? msg.history.filter((h) => h && typeof h.question === 'string').map((h) => ({ question: String(h.question), response: String(h.response || '') })) : [];
-  if (attachMode === 'child' && child && childReady && sessionInfo.session_id) {
+  const fresh = msg.fresh === true; // 旁聊「新对话」：不继承主会话上下文（也不走主 child 的 side_question）
+  if (!fresh && attachMode === 'child' && child && childReady && sessionInfo.session_id) {
     const ok = cliControl({ subtype: 'side_question', question, history }, { prefix: 'side', clientReq: requestId, question });
     if (ok) return;
   }
-  // 真同步 / 只读 / 无子进程：走常驻旁聊子进程（--resume 主会话 --fork-session --no-session-persistence），
+  // 真同步 / 只读 / 无子进程：走常驻旁聊子进程（--resume 主会话 --fork-session --no-session-persistence；fresh 时不 resume），
   // 问题走 stdin JSON 的 side_question，带 history 可连续追问，不写入主对话转录。
-  if (sessionInfo.session_id) { askSideChild(ws, requestId, question, history); return; }
+  if (sessionInfo.session_id) { askSideChild(ws, requestId, question, history, fresh); return; }
   sendTo(ws, { type: 'sidechat_reply', request_id: requestId, question, answer: '', error: '请先打开一个会话再旁聊' });
 }
 
@@ -2819,7 +2984,8 @@ function handleClientMessage(ws, msg) {
           liveText = (liveText ? liveText + '\n\n' : '') + '[用户从手机上传了附件]\n' + notes.map((n) => '- ' + n).join('\n');
         }
         if (attMeta.length) broadcast({ type: 'user', text: liveText, attachments: attMeta });
-        if (!runningTools.size) emitActivity({ kind: 'thinking', label: 'Thinking', since: Date.now() });
+        turnAnchor = Date.now();
+        if (!runningTools.size) emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor });
         pipeInject(mirror, liveText).then((r) => {
           if (r.ok) {
             log('已通过管道向原会话注入消息:', liveText.slice(0, 40));
@@ -2834,7 +3000,8 @@ function handleClientMessage(ws, msg) {
       if (attachMode !== 'child') { sendTo(ws, { type: 'notice', text: '请先在会话列表里选择一个会话' }); return; }
       if (!child) spawnChild({ resume: sessionInfo.session_id || undefined, cwd: sessionInfo.cwd, model: sessionInfo.model || undefined, permissionMode: sessionInfo.permission_mode || PERMISSION_MODE, effort: sessionInfo.effort || undefined, root: childRoot || winRoot() });
       busy = true;
-      emitActivity({ kind: 'thinking', label: 'Thinking', since: Date.now() });
+      turnAnchor = Date.now();
+      emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor });
       const content = buildUserContent(childRoot || winRoot(), sessionInfo.session_id, text, attachments);
       const msgUuid = UUID_RE.test(String(msg.client_id || '')) ? String(msg.client_id) : crypto.randomUUID();
       broadcast({ type: 'user', text: text || (attMeta.length ? '（已发送附件）' : ''), attachments: attMeta, msg_id: msgUuid });
@@ -3058,6 +3225,11 @@ function handleClientMessage(ws, msg) {
     }
     case 'sidechat_ask':
       sideQuestion(ws, msg);
+      break;
+    case 'sidechat_new':
+      // 旁聊「新对话」：回收常驻旁聊子进程（不动主会话/主 child）；客户端清空本地旁聊历史后，下一条带 fresh:true 的问会起空白子进程
+      killSideChild();
+      sendTo(ws, { type: 'sidechat_new_ok', request_id: msg.request_id || '' });
       break;
     case 'ping':
       sendTo(ws, { type: 'pong' });

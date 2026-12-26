@@ -83,7 +83,7 @@
 
 - 顶部：返回抽屉、标题、`环境 · 目录 · 模型 effort` 副标题、连接状态点、右侧「⋯」打开详情面板。
 - 消息区：用户气泡（带附件标签）、思考过程、助手正文、工具调用行、每轮用时/费用。
-- **活动状态行（思考中 / 正在跑的工具 + 已用时）**：对话底部、输入框上方显示当前正在做的事——左侧 3 个橙色圆点依次脉冲（错开 140ms 循环明暗动画），中间是状态文字（`Thinking`、`Writing`，或工具的真实描述，如 `Inspecting tail of this session's transcript after desktop rewind`、`Bash · npm test`），右侧是从开始起跳动的已用时（`53s`、`1m 3s`），末尾一个折叠箭头；空闲 / 回合结束 / 切走会话时自动消失。桌面端由转录里的 `call-started` 行给出工具的真实开始时间与描述（无描述时用 `工具名 · 参数摘要`），手机侧定时用本地时钟续算，不随每次消息重算。
+- **活动状态行（思考中 / 正在跑的工具 + 已用时）**：对话底部、输入框上方显示当前正在做的事——左侧 3 个橙色圆点依次脉冲（错开 140ms 循环明暗动画），中间是状态文字，右侧是**本轮已用时**（从本轮用户消息起算、跨步骤累加，和桌面端一致：`52s`、`57s`、`1m 46s`），末尾一个折叠箭头；空闲 / 回合结束 / 切走会话时自动消失。工具标签和桌面端一样转成进行时（`Read rest of …` → `Reading rest of …`，`Connect … and check …` → `Connecting … and checking …`），超过 72 字符按桌面端样式截断成 `… con...`；工具跑完后保持这个工具标签，直到下一步思考真正开始流式输出（约 TTFT 1.3s 后）才切到 `Thinking`。桌面端由转录里的 `call-started` 行给出工具的真实开始时间与描述（无描述时用 `工具名 · 参数摘要`），手机侧定时用本地时钟续算。
 - **连续工具调用合并成一行**：中间没有正文隔开的一串工具调用（比如一次回复里连跑 30 个 Bash/Edit）收成一个折叠组，只占一行——`N 次工具调用  Bash ×34 · Edit ×6 …`（有失败的调用会标红 `✗ N 处出错`）。点一下展开整组、看到组内每个工具一行；再点某个工具看它的「输入」「输出」（错误输出标红）。设置里「工具调用默认展开」打开后，组内工具默认展开输入/输出。只有单个工具时直接显示那一行，不套组。
 - **Markdown 渲染**：助手正文按 Markdown 显示——`#` 标题（分级放大加粗）、`**粗体**`、`*斜体*`、`~~删除线~~`、`` `行内代码` ``（等宽 + 底色）、``` 围栏代码块 ```（整行宽底色带、等宽、圆角）、有序/无序/任务列表（`- [ ]` / `- [x]`）、`>` 引用、`---` 分隔线、`|` 表格（表头加粗）、`[文字](url)` 链接（http(s) 用浏览器打开，本地路径点击复制到剪贴板）、裸 URL 自动识别。流式输出时实时渲染（节流重绘，回合结束再补一次完整渲染）。旁聊回答同样渲染。
 - 底部输入区：输入框（多行自适应）、`＋` 附件菜单、审批模式下拉（`default / auto / acceptEdits / plan / dontAsk / bypassPermissions`）、中断按钮、发送按钮。
@@ -121,6 +121,7 @@
 - 子进程会话（Fork / 历史 / 新会话）：通过 CLI 控制协议 `side_question` 直接问，主对话可以同时在跑。
 - 只读镜像 / 真同步会话：桥接服务在第一次旁聊时起一个**常驻的旁聊子进程**——`claude -p --input-format stream-json --output-format stream-json --no-session-persistence --resume <id> --fork-session`（复制一份会话上下文作答，不写任何转录文件）。之后每次追问都发给同一个进程（`control_request` 的 `side_question`，附上之前的问答作为 history），所以是接续的同一段旁聊，不再每问一次起一个新进程；旁聊子进程与主对话的桌面端进程完全独立，主对话在跑也不影响。手机全部断开 / 切换会话 / 停止镜像时子进程被回收，下次旁聊重新起。
 - 多轮旁聊会带上之前的问答作为 history；回答在面板里**就地更新**（只改那一条的答文字，不重建输入框），主对话刷新时旁聊输入框不丢焦点、不丢已输入的文字和光标。
+- 面板右上角 **「＋ 新对话」**：清空本地旁聊历史并通知服务端回收常驻旁聊子进程（`sidechat_new`，不动主会话/主 child）；之后的问题带 `fresh: true` 发出，服务端起一个**空白旁聊子进程**（不带 `--resume/--fork-session`，不继承主会话上下文、不写转录、不带工具），只靠客户端随问题带上的 history 在这轮新对话里连续追问。切换会话 / 重新 attach 别的会话时自动回到默认模式（继承主会话上下文）。网页端同样有「＋ 新对话」按钮。
 
 ### 模型 / 思考强度 / Ultracode
 
@@ -325,6 +326,9 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 - **真同步下的模型菜单**：`attached` 为 `live` 时 `can_change_model = false`、`can_change_effort = false`、`can_toggle_ultracode = false`；App 截图确认模型行、思考强度按钮、Ultracode 开关都置灰不可点，底部显示说明文字，不再弹出「不能修改」的提示。
 - **插件安装**：`node plugin/install.mjs` → 插件 `remote-bridge@remote-bridge` 已启用、`~/.claude/settings.json` 里新增我们的 PermissionRequest hook 且保留 Clawd 的 23333 条目、配置写入 `~/.claude-remote/config.json`。
 - **活动状态行**（WS 脚本 + 模拟器截图实测）：真同步会话里截图看到 3 个橙色圆点 + 工具真实描述（`Wait for history render and screenshot again`）+ 跳动的 `8s` / `3s` / `5s` 与末尾箭头；回放历史结束后状态行随工具调用实时切换，回合结束消失。JSON 协议里 `activity {active, kind, label, since, elapsed_ms}` 与 `{active:false}` 经 `ws-verify-lab.mjs` 核对。
+- **活动状态行对齐桌面端**（`actprobe.mjs` + 模拟器截图实测）：真同步会话里描述转成进行时并截断（`Check …` → `Checking …`、`Inspect …` → `Inspecting …`、`Connecting adb to MuMu emulator and checking server log for phone con...`），工具结束后保持工具标签、`api-request` 后约 1.3s 才切 `Thinking`，已用时从本轮用户消息起累加（模拟器截图 `Capturing emulator chat … 106m 57s`，与桌面端 `52s / 57s / 1m 46s` 同一口径）；带图的 `queued_command` 用户消息也还原成气泡并重置起点。
+- **上下文上限读设置**（`ctxprobe.mjs` + 模拟器截图实测）：`/autocompact 400000` 后，只读镜像/真同步的估算值返回 `223.4K / 400.0K · auto-compact: settings`（此前是硬编码的 500K）。
+- **旁聊「＋ 新对话」**（`sideprobe.mjs` + 模拟器实测）：默认旁聊继承主会话上下文（问项目目录答 `claude-remotecontrol`）；点「＋ 新对话」后起空白子进程，不带 history 问之前的问题答「没有记录」，带 history 追问仍答对（`OK` → `42`）；`sidechat_new` 回收子进程并回 `sidechat_new_ok`。
 - **旁聊接续 + 输入框焦点**（模拟器实测）：打开右面板「旁聊」，在真同步会话上问 “what does this project do in one sentence” → 得到基于本会话上下文的回答；追问 “and who wrote it” → 回答正确指到本会话（用户 + Claude Code、`feat/desktop-sync` 分支），证明两问是同一段接续对话。回答到达、主对话同时持续更新（工具组计数在变）时 `uiautomator` 显示旁聊 `EditText focused="true"` 且已输入的文字仍在，输入框没有失焦。之前 WS 脚本（`ws-verify-lab.mjs`）也核对过 3 连问上下文正确且不写转录。
 - **完整历史回放**（模拟器截图 + `fork-semantics-lab.mjs`）：当前长会话点开会看到本轮之前的更早用户气泡（`[Request interrupted by user]`、`/model`、`/autocompact`、`继续吧` 等），一直往上滚都是历史轮次，底部活动状态行仍在。
 - **Fork 语义**（`fork-semantics-lab.mjs` 实测）：在真同步会话的某条用户消息处 Fork → 会话列表里同时出现原会话（`owner: desktop, live: true`）与新的 `… (Fork)`（`owner: remote, live: true`，新 session id，子进程 `can_change_model/can_change_effort = true`）；原会话未被隐藏、未改名、转录不变；切回原会话重新附着为真同步；再点 Fork 行按同一 id `--resume` 重新附着（历史 590 条事件）；删除 Fork 行只移除该行；两次测试的 Fork 行都已删除，桥接恢复附着原会话。
@@ -351,9 +355,9 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 - 新会话/续接会话默认以 `default` 权限模式启动，桌面端原来的 `auto` 等模式不会继承（可在手机切换）。
 - 通过 `--resume` 续接一个已关闭的桌面端会话后，桌面端 App 列表里仍会保留旧条目；两者不会自动合并。
 - **桌面端数据同步是只读快照**：桌面端打开时才会写这些文件，桥接服务每 3 秒重读一次；在桌面端里改的分组/置顶在手机抽屉里最多延迟几秒出现。移动分组、重命名、置顶、归档、删除只在桥接服务自己的 `overrides.json` 里生效（重命名额外写 `custom-title`），**不会**写回桌面端的 `claude_desktop_config.json` 或会话索引文件。
-- **上下文用量**：子进程会话（Fork / 历史 / 新会话）能拿到 CLI 的实时 `get_context_usage`（首轮对话前不可用，会先显示估算值）；只读镜像 / 真同步会话拿不到实时值，按转录里最近一次请求的用量估算（带 `≈` 标记）。桌面端账本来自 `usage-ledger`，只统计桌面端记录的轮次。
-- **旁聊**：子进程会话用 CLI 的 `side_question` 控制请求；只读/真同步用一个常驻的 fork 副本旁聊子进程（第一个问题冷启动要几秒，之后追问复用同一进程、很快），一次只处理一个问题，要等回答返回才能问下一个，不能中途打断；旁聊历史在桥接服务的内存里（按当前活动会话）和当前页面/App 进程里各存一份，不写入任何会话转录；手机全部断开 / 切换会话 / 停止镜像时旁聊子进程被回收。
-- **活动状态行**：真同步 / 只读镜像下由转录的 `call-started` 行、助手 `tool_use` 块与 desktop 注册表的 `status/busy`、`promptedAt` 推算；子进程会话由 CLI 的流式事件推算。工具没有 `description` 时只显示「工具名 · 摘要」；一次跑多个工具时只显示最近开始的那个；状态行只反映当前正在跑的那一步，历史轮次不保留。
+- **上下文用量**：子进程会话（Fork / 历史 / 新会话）能拿到 CLI 的实时 `get_context_usage`（首轮对话前不可用，会先显示估算值）；只读镜像 / 真同步会话拿不到实时值，按转录里最近一次请求的用量估算（带 `≈` 标记）。**上限优先读设置里的 auto-compact 窗口**：`~/.claude/settings.json`（WSL 会话读 WSL 里的）的 `modelSettings[<模型>].autoCompactWindow`（`/autocompact 400000` 写入这里；键名不带 `[1m]` 后缀，按去掉后缀的模型名匹配），有值时用它覆盖 CLI 上报的 `maxTokens` / 硬编码兜底（`[1m]` → 1M，否则 500K），并标注 `auto-compact: settings`；没配过时才用 CLI 的窗口或兜底值。桌面端账本来自 `usage-ledger`，只统计桌面端记录的轮次。
+- **旁聊**：子进程会话用 CLI 的 `side_question` 控制请求；只读/真同步用一个常驻的 fork 副本旁聊子进程（第一个问题冷启动要几秒，之后追问复用同一进程、很快），一次只处理一个问题，要等回答返回才能问下一个，不能中途打断；「＋ 新对话」后改为不带主会话上下文的空白子进程（同样 `--no-session-persistence`、不带工具），只靠客户端带的 history 连续追问。CLI 的 `side_question` 本身是无状态的——连续追问靠的是客户端每次把之前的问答作为 history 发上来。旁聊历史在桥接服务的内存里（按当前活动会话）和当前页面/App 进程里各存一份，不写入任何会话转录；手机全部断开 / 切换会话 / 停止镜像时旁聊子进程被回收；切换会话时本地旁聊历史与「新对话」状态一并清空。
+- **活动状态行**：真同步 / 只读镜像下由转录的 `user` 行 / `api-request` 行 / `call-started` 行 / 助手 `tool_use` 块与 desktop 注册表的 `status/busy` 推算；子进程会话由 CLI 的流式事件推算。已用时统一按**本轮起点**（最后一条用户消息的时间，压缩续跑后的 `api-request` 兜底）累加，不再用注册表里可能过期的 `promptedAt` / `statusUpdatedAt`；新一次 `api-request` 后延迟约 1.3s（TTFT 中位值）才从工具标签切到 `Thinking`，工具 `tool_result` 后不立刻切回 `Thinking`，保持工具标签直到下一步思考真正开始。工具描述转成进行时（只转动词：首个动词以及 `and / then / or`、逗号后的动词），超过 72 字符截断成 `...`；工具没有 `description` 时只显示「工具名 · 摘要」；一次跑多个工具时只显示最近开始的那个；状态行只反映当前正在跑的那一步，历史轮次不保留。桌面端在运行中排队的带图消息（`queued_command` 的 prompt 是 content 块数组）也会还原成用户气泡并重置本轮起点。
 - **附件**：单文件 ≤8MB，一次 ≤8 个；图片在 App 里压缩到 ≤1568px JPEG；网页端不压缩（直接 base64 原图）。选择文件在模拟器里没有文件管理器可测，只验证了网页端的文件选择路径。
 - 主题/思考显示等设置两端都有：安卓在设置页，网页在「外观与偏好设置」弹窗（5 套主题预览、思考显示、工具默认展开、字号、轮末元信息，保存在浏览器 localStorage；续接副本条在网页端已默认去掉，Fork 入口在「⋯」面板）。网页端另有已保存主机、断线自动重连、会话列表/抽屉搜索、代码块语言头与复制按钮。
 - 模型列表来自桌面端 `settings.json` 的 `ANTHROPIC_DEFAULT_*_MODEL*`；若所有别名映射到同一个上游模型，菜单里用 `Fable / Opus / Sonnet / Haiku` 前缀区分，但显示名仍是上游模型名。

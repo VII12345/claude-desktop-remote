@@ -1142,7 +1142,7 @@ let S = { items: [], sections: [], groups: [], projects: [], models: [], efforts
 let M = { name: '', cwd: '', env: '', model: '', modelName: '', effort: '', ultracode: false, pinned: false, archived: false, project: '', groupId: '', groupName: '', canModel: false, canEffort: false, mode: 'none', busy: false };
 let GIT = null, FILES = null, FILEVIEW = null, CTX = null;
 let attachments = [];
-let sideHistory = [], sideBusy = false, sideSeq = 0;
+let sideHistory = [], sideBusy = false, sideSeq = 0, sideFresh = false;
 let listFilter = '', drawerFilter = '';
 const perms = new Map();
 const collapsed = { list: new Set(), drawer: new Set() };
@@ -1756,7 +1756,15 @@ function renderPanel() {
     }
     h(`<div class="sub" style="margin-top:12px">${CTX.estimated ? '只读镜像 / 真同步会话拿不到 CLI 的实时统计，这里按转录里最近一次请求的用量估算；Fork 到网页或新建会话后为实时值。' : '数据来自 CLI 的 get_context_usage 控制请求。'}</div>`);
   } else if (panelTab === 'sidechat') {
-    h(`<b style="display:block;font-size:15px;margin:4px 2px">旁聊 Sidechat</b><div class="sub" style="margin:0 0 8px">不影响主对话：不写入对话记录、不带工具；由同一会话的上下文回答（常驻旁聊子进程，可连续追问）。</div>`);
+    const subText = sideFresh
+      ? '新对话：从空白开始，不带上主会话上下文、不写入对话记录、不带工具；这轮旁聊内可连续追问。'
+      : '不影响主对话：不写入对话记录、不带工具；由同一会话的上下文回答（常驻旁聊子进程，可连续追问）。';
+    h(`<div style="display:flex;align-items:center;gap:8px;margin:4px 0 2px"><b style="flex:1;font-size:15px">旁聊 Sidechat</b><button type="button" id="scNew" style="padding:5px 10px;border-radius:10px;font-size:12px;font-weight:600;cursor:pointer;background:${sideFresh ? 'var(--accent)' : 'var(--surface2)'};color:${sideFresh ? 'var(--accent-ink)' : 'var(--fg)'};border:1px solid ${sideFresh ? 'var(--accent)' : 'var(--border)'}">＋ 新对话</button></div><div class="sub" style="margin:0 0 8px">${subText}</div>`);
+    body.querySelector('#scNew').onclick = () => {
+      sideFresh = true; sideBusy = false; sideHistory = [];
+      sendObj({ type: 'sidechat_new' });
+      renderPanel();
+    };
     const box = el('div'); box.id = 'scBox'; body.appendChild(box);
     const draw = () => {
       box.textContent = '';
@@ -1792,7 +1800,7 @@ function renderPanel() {
       const rid = 'sc-' + (++sideSeq) + '-' + Date.now();
       const hist = sideHistory.filter(x => x.answer).map(x => ({ question: x.question, response: x.answer }));
       sideHistory.push({ request_id: rid, question: q, answer: '', error: '' });
-      sendObj({ type: 'sidechat_ask', request_id: rid, question: q, history: hist });
+      sendObj({ type: 'sidechat_ask', request_id: rid, question: q, history: hist, fresh: sideFresh });
       draw();
     };
     btn.onclick = go; inp.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) go(); };
@@ -2072,6 +2080,8 @@ function applyAttached(ev) {
   const prevSid = activeSid;
   activeSid = ev.session_id || null; endStream(); toolEls.clear(); lastToolKey = ''; toolGroup = null;
   if (prevSid && prevSid !== activeSid) { $('#in').value = ''; attachments = []; renderAttachments(); autoGrow(); }
+  // 换了会话：旁聊历史属于上一个会话的上下文，清空并从「继承主会话上下文」的默认模式重新开始
+  if (prevSid !== activeSid) { sideFresh = false; sideBusy = false; sideHistory = []; }
   M = {
     name: ev.name || '', cwd: ev.cwd || '', env: ev.env || '', model: ev.model || '', modelName: ev.model_name || '', effort: ev.effort || '', ultracode: !!ev.ultracode,
     pinned: !!ev.pinned, archived: !!ev.archived, project: ev.project || '', groupId: ev.group_id || '', groupName: ev.group_name || '',
