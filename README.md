@@ -43,7 +43,7 @@
 | --- | --- | --- |
 | <img src="docs/screenshots/app-message-actions.png" width="230"> | <img src="docs/screenshots/app-rewind.png" width="230"> | <img src="docs/screenshots/app-model-menu-readonly.png" width="230"> |
 
-浏览器客户端（同一套功能，深色主题）：
+浏览器客户端（同一套功能，同样支持 5 套主题与设置面板）：
 
 | 会话列表（桌面端分组） | 对话（Markdown 渲染 + 工具组） |
 | --- | --- |
@@ -344,7 +344,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 - **旁聊**：子进程会话用 CLI 的 `side_question` 控制请求；只读/真同步用一个常驻的 fork 副本旁聊子进程（第一个问题冷启动要几秒，之后追问复用同一进程、很快），一次只处理一个问题，要等回答返回才能问下一个，不能中途打断；旁聊历史在桥接服务的内存里（按当前活动会话）和当前页面/App 进程里各存一份，不写入任何会话转录；手机全部断开 / 切换会话 / 停止镜像时旁聊子进程被回收。
 - **活动状态行**：真同步 / 只读镜像下由转录的 `call-started` 行、助手 `tool_use` 块与 desktop 注册表的 `status/busy`、`promptedAt` 推算；子进程会话由 CLI 的流式事件推算。工具没有 `description` 时只显示「工具名 · 摘要」；一次跑多个工具时只显示最近开始的那个；状态行只反映当前正在跑的那一步，历史轮次不保留。
 - **附件**：单文件 ≤8MB，一次 ≤8 个；图片在 App 里压缩到 ≤1568px JPEG；网页端不压缩（直接 base64 原图）。选择文件在模拟器里没有文件管理器可测，只验证了网页端的文件选择路径。
-- 主题/思考显示等设置只作用于安卓 App；浏览器客户端固定深色（石墨蓝）主题，没有设置面板（续接副本条在网页端已默认去掉，Fork 入口在「⋯」面板）。
+- 主题/思考显示等设置两端都有：安卓在设置页，网页在「外观与偏好设置」弹窗（5 套主题预览、思考显示、工具默认展开、字号、轮末元信息，保存在浏览器 localStorage；续接副本条在网页端已默认去掉，Fork 入口在「⋯」面板）。网页端另有已保存主机、断线自动重连、会话列表/抽屉搜索、代码块语言头与复制按钮。
 - 模型列表来自桌面端 `settings.json` 的 `ANTHROPIC_DEFAULT_*_MODEL*`；若所有别名映射到同一个上游模型，菜单里用 `Fable / Opus / Sonnet / Haiku` 前缀区分，但显示名仍是上游模型名。
 - APK 是 debug 签名，仅用于试用。
 
@@ -367,4 +367,4 @@ $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 2. **传输安全**：wss + 设备配对码 + 多令牌，或直接把桥接服务挂在 Tailscale 上。
 3. **写回桌面端**：把重命名 / 置顶 / 归档 / 分组同步回桌面端的会话索引与 `claude_desktop_config.json`（需处理桌面端正在运行时的文件锁与冲突）。
 4. **真同步里的更多控制**：原生权限模式切换（等待 Claude Code 提供对运行中会话的外部控制通道）；用 `Elicitation` hook 覆盖 MCP 提问；`Stop`/`Notification` hook 把桌面端原生通知推到手机。
-5. **子代理进度**：展示 `isSidechain` 事件 / `parent_tool_use_id` 嵌套步骤；文件面板里直接预览图片 / diff；网页端跟随主题与设置。
+5. **子代理进度**：展示 `isSidechain` 事件 / `parent_tool_use_id` 嵌套步骤；文件面板里直接预览图片 / diff。
