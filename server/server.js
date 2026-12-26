@@ -61,6 +61,10 @@ function buildChildEnv() {
     const s = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.claude', 'settings.json'), 'utf8'));
     if (s && s.env && typeof s.env === 'object') Object.assign(env, s.env);
   } catch { /* 没有 settings.json 就用当前环境变量 */ }
+  // 桌面端 Code 侧栏的 CLI 会话发现（listCliSessions）会过滤掉隐藏入口的转录：sdk-cli（-p 子进程默认）和
+  // claude-desktop-3p（从桌面转录 fork 出来会继承的）都不列，手机端发起的会话因此永远不会出现在桌面端。
+  // 统一标成 terminal（普通终端 CLI 入口，不在隐藏表里），桌面端才会把这些转录列成 CLI 会话；fork 出的子转录也会带这个标记。
+  env.CLAUDE_CODE_ENTRYPOINT = 'terminal';
   return env;
 }
 
@@ -1867,10 +1871,12 @@ if (winEnv && winEnv.ANTHROPIC_BASE_URL && await probe(winEnv.ANTHROPIC_BASE_URL
   // 所以再用 --settings 文件把桌面端的 env 叠到用户设置之上（文件 600 权限，不经过命令行参数）。
   try {
     settingsFile = '/tmp/claude-remote-wsl-settings.json';
-    fs.writeFileSync(settingsFile, JSON.stringify({ env: winEnv }), { mode: 0o600 });
+    fs.writeFileSync(settingsFile, JSON.stringify({ env: Object.assign({}, winEnv, { CLAUDE_CODE_ENTRYPOINT: 'terminal' }) }), { mode: 0o600 });
     try { fs.chmodSync(settingsFile, 0o600); } catch {}
   } catch { settingsFile = ''; }
 }
+// 与 Windows 侧 buildChildEnv 一致：手机端拉起的 WSL 子进程标成 terminal 入口，桌面端 CLI 会话列表才会列出手机发起的会话
+env.CLAUDE_CODE_ENTRYPOINT = 'terminal';
 const [bin, ...args] = process.argv.slice(2);
 if (!bin) { console.error('missing binary'); process.exit(2); }
 const finalArgs = settingsFile ? ['--settings', settingsFile, ...args] : args;
@@ -2725,6 +2731,53 @@ function rememberBranch(sid, info) {
 function branchInfoFor(sid) { return sid ? (loadBranches()[sid] || null) : null; }
 /** 删除某个分支记录（手机侧隐藏）；不会动磁盘上的转录。 */
 function forgetBranch(sid) { const b = loadBranches(); if (sid && b[sid]) { delete b[sid]; saveBranches(); } }
+
+// 旧版本拉起的手机会话转录入口标记是 sdk-cli（新建/续接）或 claude-desktop-3p + entrypointInherited（从桌面转录 fork 出来继承的），
+// 桌面端 CLI 会话列表会过滤隐藏入口的转录，所以这些会话在桌面端看不到。新子进程已统一标成 terminal（见 buildChildEnv / WSL 启动器）；
+// 这里把旧手机分支自己的转录也改标成 terminal（只动手机分支、不归桌面端记录所有、当前没有进程在写的转录；幂等）。
+const HIDDEN_BRANCH_ENTRY = new Set(['claude-desktop', 'claude-desktop-3p', 'local-agent', 'sdk-cli', 'sdk-ts', 'sdk-py', 'mcp', 'bench', 'remote', 'remote_baku', 'remote_cowork', 'remote_trigger', 'remote_desktop', 'remote_mobile', 'claude_in_slack', 'ssh-remote']);
+function restampBranchTranscript(sid, bi, file) {
+  try {
+    // 保护放在函数里，所有调用点（启动 / attach 续接前）都适用：
+    // 归桌面端记录所有的 cli id（桌面端自己列出、原始转录不能动）、手机端删除/已被取代的分支、还有进程在写的转录都不改。
+    if (desktopRecordForCli(sid)) return false;
+    const ov = overrideOf(sid);
+    if (ov.deleted || ov.superseded_by) return false;
+    try { if (listLiveSessions().some((s) => s.sessionId === sid)) return false; } catch {}
+    const st = fs.statSync(file);
+    const text = fs.readFileSync(file, 'utf8');
+    let oldFirst = '';
+    let changed = 0;
+    const out = text.split('\n').map((l) => {
+      if (!l.trim()) return l;
+      let j; try { j = JSON.parse(l); } catch { return l; }
+      if (typeof j.entrypoint !== 'string') return l;
+      if (!oldFirst) oldFirst = j.entrypoint + (j.entrypointInherited === true ? '+inherited' : '');
+      const hidden = HIDDEN_BRANCH_ENTRY.has(j.entrypoint) || j.entrypoint.startsWith('claude-coworker');
+      if (!hidden && j.entrypointInherited === undefined) return l;
+      j.entrypoint = 'terminal';
+      if (j.entrypointInherited !== undefined) delete j.entrypointInherited;
+      changed++;
+      return JSON.stringify(j);
+    }).join('\n');
+    if (!changed) return false;
+    fs.writeFileSync(file, out);
+    try { fs.utimesSync(file, st.atime, st.mtime); } catch {} // 保留原修改时间，桌面端列表的最近活动时间不乱跳
+    log('手机分支转录已改标为 terminal 入口:', sid.slice(0, 8), '原入口', oldFirst, '| 改行数', changed);
+    return true;
+  } catch (e) { log('改标手机分支转录失败:', sid.slice(0, 8), e.message); return false; }
+}
+/** 启动时给所有旧手机分支转录改标（归属 / 删除 / 取代 / 运行中都在 restampBranchTranscript 里跳过）。 */
+function restampPhoneBranches() {
+  for (const [sid, bi] of Object.entries(loadBranches())) {
+    if (!bi || !UUID_RE.test(sid)) continue;
+    const cwd = bi.cwd || CWD;
+    const root = branchRootOf(bi);
+    let file = '';
+    try { file = findTranscriptInRoot(root, sid, cwd) || findTranscript(sid, cwd); } catch {}
+    if (file) restampBranchTranscript(sid, bi, file);
+  }
+}
 /** 刚由本服务拉起、还在启动中的 child（resetConversation 会清掉 childRoot，这里单独存一份供列表显示）。 */
 let childLaunch = null; // { sid, cwd, env, root, name, model, effort, ultracode, at }
 function findWslRootById(id) { for (const r of wslRoots()) if (r.id === id) return r; return null; }
@@ -2819,6 +2872,7 @@ function attachSession(sid, fork, opts = {}) {
     childLaunch = { sid, cwd, env: sessionInfo.env, root, name: bi.name || '', model: bi.model || NEW_SESSION_MODEL, effort: sessionInfo.effort, ultracode: !!sessionInfo.ultracode, at: Date.now() };
     pendingAttach = { op: 'attach', prevSid: bi.resumeSid || sid, prevMode: 'child', hideSid: '', sendText: '', sendUuid: '', cutFile: ownFile || srcFile, anchor: bi.anchor || '', startedAt: Date.now(), newSid: sid };
     broadcastAttached();
+    if (ownFile) restampBranchTranscript(sid, bi, ownFile); // 旧版本拉起的转录还是隐藏入口标记：续接前先改标，桌面端 30 秒内刷新时就能列出来
     if (ownFile) {
       spawnChild({ resume: sid, cwd, model: bi.model || NEW_SESSION_MODEL, permissionMode: sessionInfo.permission_mode, effort: sessionInfo.effort, root, ultra: !!sessionInfo.ultracode, baseFile: ownFile, baseSid: sid });
     } else if (bi.kind === 'new' || !bi.resumeSid) {
@@ -3553,6 +3607,7 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(' 浏览器测试: http://127.0.0.1:' + PORT + '/');
   console.log(' 新会话默认目录:', CWD);
   console.log('==============================================');
+  try { restampPhoneBranches(); } catch (e) { log('启动改标手机分支失败:', e.message); }
   if (SESSION_ARG) attachSession(SESSION_ARG, false);
 });
 
