@@ -21,6 +21,8 @@
 
 ## 截图
 
+> 截图中的真实对话内容（会话标题、消息正文、工具命令、项目路径）已做马赛克打码处理，仅保留界面结构。
+
 | 对话（工具组收成一行 + Markdown） | 工具组展开 / 单个工具展开 | 左侧抽屉（桌面端分组） | 新建对话选项目 |
 | --- | --- | --- | --- |
 | <img src="docs/screenshots/app-chat.png" width="230"> | <img src="docs/screenshots/app-tool-expanded.png" width="230"> | <img src="docs/screenshots/app-drawer.png" width="230"> | <img src="docs/screenshots/app-new-session.png" width="230"> |
@@ -33,7 +35,7 @@
 | --- | --- | --- | --- |
 | <img src="docs/screenshots/app-panel-actions.png" width="230"> | <img src="docs/screenshots/app-panel-context.png" width="230"> | <img src="docs/screenshots/app-panel-git.png" width="230"> | <img src="docs/screenshots/app-panel-files.png" width="230"> |
 
-| 旁聊 Sidechat | 附件菜单 | 设置（浅色主题） |
+| 旁聊 Sidechat | 附件菜单 | 浅色主题 · 对话 |
 | --- | --- | --- |
 | <img src="docs/screenshots/app-sidechat.png" width="230"> | <img src="docs/screenshots/app-attach-menu.png" width="230"> | <img src="docs/screenshots/app-settings-light.png" width="230"> |
 
