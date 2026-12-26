@@ -1136,7 +1136,7 @@ function renderSavedHostsLogin() {
   else if (saved && saved.token) $('#token').value = saved.token;
 })();
 
-let ws = null, cur = null, attached = false, readonly = false, live = false, writable = true, activeSid = null, defaultCwd = '';
+let ws = null, cur = null, attached = false, readonly = false, live = false, waiting = false, writable = true, activeSid = null, defaultCwd = '';
 let manualClose = false, reconnTimer = 0, reconnDelay = 800, authedOnce = false, currentConn = { url: '', token: '' };
 let S = { items: [], sections: [], groups: [], projects: [], models: [], efforts: ['low','medium','high','xhigh','max'], defaultEffort: 'high', defaultModel: '' };
 let M = { name: '', cwd: '', env: '', model: '', modelName: '', effort: '', ultracode: false, pinned: false, archived: false, project: '', groupId: '', groupName: '', canModel: false, canEffort: false, mode: 'none', busy: false };
@@ -1677,7 +1677,7 @@ function renderPanel() {
       <div class="kv-card">
         ${kv('项目', M.project || shortCwd(M.cwd))}${kv('位置', M.env || '本地')}${kv('目录', M.cwd)}
         ${kv('模型', (M.modelName || M.model) + (M.effort ? ' · ' + (EFF[M.effort] || M.effort) : '') + (M.ultracode ? ' · Ultracode' : ''))}
-        ${kv('模式', M.mode === 'child' ? '网页 / 手机控制' : M.mode === 'live' ? '真同步' : M.mode === 'mirror' ? '只读镜像' : M.mode)}
+        ${kv('模式', M.mode === 'child' ? '网页 / 手机控制' : M.mode === 'live' ? '真同步' : M.mode === 'mirror' ? '只读镜像' : M.mode === 'waiting' ? '等待桌面端继续' : M.mode)}
       </div>
       ${actRow('rename', 'pencil', '重命名对话', '给这个会话起个新名字')}
       ${actRow('pin', M.pinned ? 'unpin' : 'pin', M.pinned ? '取消置顶' : '置顶对话', '固定到列表顶部的「置顶」分组')}
@@ -1841,7 +1841,7 @@ function showMessageActions(anchor, msgId, text) {
     <div class="mi${canAct ? '' : ' off'}" data-op="rewind">${ic('restore')}<div class="grow"><b>回退到这里</b><span>回到这条消息之前，并把原文填回输入框</span></div></div>
     <div class="mi${canAct ? '' : ' off'}" data-op="edit">${ic('pencil')}<div class="grow"><b>编辑并发送</b><span>修改这条消息后作为新分支重新发送</span></div></div>
     <div class="mi" data-op="copy">${ic('copy')}<div class="grow"><b>复制</b><span>复制这条消息的全文</span></div></div>
-    ${(live || readonly) ? '<div class="mtitle" style="font-weight:400;white-space:normal">' + (live ? '真同步会话' : '只读镜像会话') + '：Fork / 回退 / 编辑会在网页端从这条消息处分出新分支并由网页接管，桌面端原会话不受影响。</div>' : ''}
+    ${(live || readonly) ? '<div class="mtitle" style="font-weight:400;white-space:normal">' + (waiting ? '桌面端刚回退了这条会话、还没继续' : live ? '真同步会话' : '只读镜像会话') + '：Fork / 回退 / 编辑会在网页端从这条消息处分出新分支并由网页接管，桌面端原会话不受影响。</div>' : ''}
     ${canAct ? '' : '<div class="mtitle" style="font-weight:400;white-space:normal">这条消息缺少定位信息（旧缓存），请重新进入会话后再试；目前只能复制</div>'}`);
   w.querySelectorAll('[data-op]').forEach(mi => mi.onclick = () => {
     const op = mi.dataset.op;
@@ -2073,7 +2073,7 @@ function setToolInput(d, input) { if (!input) return; const t = d.querySelector(
 function setToolResult(d, isError, text) { d.classList.toggle('err', !!isError); const r = d.querySelector('.tres'); r.style.display = ''; r.previousElementSibling.style.display = ''; r.textContent = text || ''; }
 
 function applyAttached(ev) {
-  attached = true; readonly = !!ev.readonly; live = !!ev.live;
+  attached = true; readonly = !!ev.readonly; live = !!ev.live; waiting = !!ev.waiting || ev.mode === 'waiting';
   writable = ev.writable != null ? !!ev.writable : !readonly;
   const canInterrupt = ev.can_interrupt != null ? !!ev.can_interrupt : !readonly;
   const canSetMode = ev.can_set_mode != null ? !!ev.can_set_mode : !readonly;
@@ -2097,7 +2097,7 @@ function applyAttached(ev) {
   $('#mode').style.display = canSetMode ? '' : 'none';
   $('#int').style.display = canInterrupt ? '' : 'none';
   $('#in').disabled = !writable; $('#send').disabled = !writable;
-  $('#in').placeholder = readonly ? '只读镜像：点右上「⋯」→ Fork 副本 后在网页输入' : live ? '输入消息…（真同步到桌面端原会话）' : '输入消息…（Enter 发送，Shift+Enter 换行）';
+  $('#in').placeholder = waiting ? '等待桌面端继续…（桌面端发出下一条消息后自动同步）' : readonly ? '只读镜像：点右上「⋯」→ Fork 副本 后在网页输入' : live ? '输入消息…（真同步到桌面端原会话）' : '输入消息…（Enter 发送，Shift+Enter 换行）';
   $('#chipCtx').className = 'chip';
   $('#chipCtx').querySelector('span').textContent = '上下文 —';
   $('#chipBranch').querySelector('span').textContent = 'branch';
@@ -2331,7 +2331,7 @@ $('#listSearchClear').onclick = () => { listFilter = ''; $('#listSearch').value 
 
 function send() {
   const t = $('#in').value.trim(); if ((!t && !attachments.length) || !ws || ws.readyState !== 1) return;
-  if (!writable) { sys('当前会话只读：点右上「⋯」→ Fork 副本 后在网页输入'); return; }
+  if (!writable) { sys(waiting ? '等待桌面端继续：桌面端发出下一条消息后自动同步；或点右上「⋯」→ Fork 副本 后在网页输入' : '当前会话只读：点右上「⋯」→ Fork 副本 后在网页输入'); return; }
   const msg = { type: 'user_message', text: t };
   if (attachments.length) msg.attachments = attachments.map(a => ({ kind: a.kind, name: a.name, mime: a.mime, data: a.data }));
   sendObj(msg); $('#in').value = ''; attachments = []; renderAttachments(); autoGrow();

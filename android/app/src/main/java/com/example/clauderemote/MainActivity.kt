@@ -56,7 +56,8 @@ class MainActivity : Activity() {
     private var currentToken = ""
     private var screen = "login"          // login | list | chat | settings
     private var activeSid = ""
-    private var activeKind = ""           // mirror | live | child | none
+    private var activeKind = ""           // mirror | live | waiting | child | none
+    private var waitingMode = false       // 桌面端刚 Rewind、还没发下一条消息：只读等待，桌面端继续后自动同步
     private var readonlyMode = false
     private var liveMode = false
     private var writableMode = true
@@ -1700,7 +1701,7 @@ class MainActivity : Activity() {
         kv("目录", sessionCwd)
         kv("模型", (sessionModelName.ifEmpty { sessionModel }) + if (sessionEffort.isNotEmpty()) " · " + (effortLabels[sessionEffort] ?: sessionEffort) else "")
         kv("Ultracode", if (sessionUltracode) "开启" else "关闭")
-        kv("模式", if (activeKind == "child") "手机控制" else if (activeKind == "live") "真同步" else if (activeKind == "mirror") "只读镜像" else activeKind)
+        kv("模式", if (activeKind == "child") "手机控制" else if (activeKind == "live") "真同步" else if (activeKind == "mirror") "只读镜像" else if (activeKind == "waiting") "等待桌面端继续" else activeKind)
         if (sessionPinned || sessionArchived || sessionGroupName.isNotEmpty()) kv("分组", listOfNotNull(if (sessionPinned) "置顶" else null, sessionGroupName.ifEmpty { null }, if (sessionArchived) "已归档" else null).joinToString(" · "))
         body.addView(divider(), lp(top = 8, bottom = 8, width = -1, height = 1))
 
@@ -2221,6 +2222,7 @@ class MainActivity : Activity() {
                     writable = if (ev.has("writable")) ev.optBoolean("writable") else !ev.optBoolean("readonly", false),
                     canInterrupt = if (ev.has("can_interrupt")) ev.optBoolean("can_interrupt") else !ev.optBoolean("readonly", false),
                     canSetMode = if (ev.has("can_set_mode")) ev.optBoolean("can_set_mode") else !ev.optBoolean("readonly", false),
+                    waiting = ev.optBoolean("waiting", false) || activeKind == "waiting",
                 )
                 updateBusyUi(st)
                 val pending = ev.optJSONArray("pending")
@@ -2659,8 +2661,9 @@ class MainActivity : Activity() {
                 android.widget.Toast.makeText(this, "已复制", android.widget.Toast.LENGTH_SHORT).show()
             } catch (_: Exception) { }
         }
-        if (activeKind == "live" || activeKind == "mirror") {
+        if (activeKind == "live" || activeKind == "mirror" || activeKind == "waiting") {
             val hint = if (activeKind == "live") "真同步会话：Fork 会分出一个独立的新对话（手机端控制），原对话不受影响；回退 / 编辑会改写当前对话。"
+            else if (activeKind == "waiting") "桌面端刚回退了会话、还没继续：Fork / 回退 / 编辑会从这条消息处派生一个由手机控制的新分支；桌面端原会话不受影响。"
             else "只读镜像会话：Fork 会分出一个独立的新对话（手机端控制），原对话不受影响；回退 / 编辑会改写当前对话。"
             sheet.addView(closeable(text(hint, 11f, color(R.color.extra_muted))), lp(start = 12, top = 6, end = 12, width = -1))
         }
@@ -3659,9 +3662,10 @@ class MainActivity : Activity() {
      * 输入区的状态由服务端 attached 的三个能力位决定：
      *   readonly 只读镜像（无管道）| live 真同步（可发消息，但中断/模式跟随桌面端）| child 手机控制的子进程（全功能）
      */
-    private fun applyComposerState(readonly: Boolean, live: Boolean, writable: Boolean, canInterrupt: Boolean, canSetMode: Boolean) {
+    private fun applyComposerState(readonly: Boolean, live: Boolean, writable: Boolean, canInterrupt: Boolean, canSetMode: Boolean, waiting: Boolean = false) {
         readonlyMode = readonly
         liveMode = live
+        waitingMode = waiting
         writableMode = writable
         canInterruptMode = canInterrupt
         canSetModeMode = canSetMode
@@ -3670,14 +3674,18 @@ class MainActivity : Activity() {
         sendBtn.background = rippleCircle(if (writable) color(R.color.accent) else color(R.color.surface2))
         sendIcon.setColorFilter(if (writable) onAccent() else color(R.color.extra_muted))
         input.hint = when {
+            waiting -> "等待桌面端继续…（桌面端发出下一条消息后自动同步）"
             readonly -> "只读镜像：点右上「⋯」→ Fork 副本后在手机输入"
             live -> "输入消息…（真同步到桌面端原会话）"
             else -> "输入消息…"
         }
         modeBtn.visibility = if (canSetMode) View.VISIBLE else View.GONE
         // 「续接副本」条默认隐藏（没什么用）；只有设置里打开开关才显示（需求 7）
-        roBar.visibility = if ((readonly || live) && showForkButton) View.VISIBLE else View.GONE
-        if (readonly) {
+        roBar.visibility = if ((readonly || live || waiting) && showForkButton) View.VISIBLE else View.GONE
+        if (waiting) {
+            roBarText.text = "等待桌面端继续 · 桌面端发下一条消息后自动同步"
+            roBarBtn.text = "Fork 副本（从这里继续）"
+        } else if (readonly) {
             roBarText.text = "只读镜像 · 桌面端正在使用此会话"
             roBarBtn.text = "在手机续接（副本）"
         } else if (live) {

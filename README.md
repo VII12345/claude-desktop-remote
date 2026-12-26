@@ -96,7 +96,8 @@
   - **复制**：复制全文到剪贴板。
   - 每一轮的切点按 CLI 的 `--resume-session-at` 语义解析：沿 `parentUuid` 向上找最近的 `stop_reason: end_turn` 助手回复；第一条消息之前没有可回退内容（「回退」会提示改用编辑）。**Fork 不会隐藏原对话**；只有**回退 / 编辑**（它们是在原对话的位置上"改写后继续"，同一个会话位置只该有一个后继）才会把被取代的旧**手机**分支从列表隐藏（记在 `overrides.json` 的 `superseded_by`，转录文件仍在磁盘，可恢复显示）；桌面端原会话和转录完全不动。
   - 真同步 / 只读镜像会话上做这些操作 = 在**手机端**分出一个新的手机分支并接管（原会话不受影响，仍留在列表里可随时切回）；在手机自己的分支上操作则是在该分支上继续派生（Fork 同样保留旧分支）。
-- **桌面端 Rewind 同步**：桌面端点「Rewind to here」后 CLI 会换新的 cli 会话 id 并起新进程（`hostSessionId` 不变，记录里写 `priorCliSessionIds` / `rewindEdges` / `pendingRewindTo`）。桥接服务轮询注册表时发现旧进程/旧 cli id 失效 → 按同一 `hostSessionId` 找到新的运行中会话并自动重新附着、广播新的 `attached` + `history`；若新 CLI 还没起（桌面端要等发下一条消息），先按 `rewindEdges.forkPoint` 把手机历史裁成回退后的样子并提示「等待桌面端继续…」，之后自动跟随。桌面端在运行中的进程里原地 Rewind（转录被截断重写）时也会检测文件变小并重建历史。旧 cli id 仍留在列表里时点开会自动跳到该桌面会话当前正在用的 cli 会话。
+- **桌面端 Rewind 同步**：桌面端点「Rewind to here」后 CLI 会换新的 cli 会话 id 并起新进程（`hostSessionId` 不变，记录里写 `priorCliSessionIds` / `rewindEdges` / `pendingRewindTo`）。桥接服务轮询注册表时发现旧进程/旧 cli id 失效 → 按同一 `hostSessionId` 找到新的运行中会话并自动重新附着、广播新的 `attached` + `history`；若新 CLI 还没起（桌面端要等发下一条消息），记录里的 `cliSessionId` 仍停在旧值，新 cli id 只在 `rewindEdges.child` 上 —— 手机端此时点开这条会话（无论点旧 id 还是回退末端的新 id）进入**只读等待态** `waiting`：历史按 `rewindEdges.forkPoint` 裁成回退后的样子、提示「等待桌面端继续…」，不会拉起手机自己的子进程（避免消息写进桌面端看不到的手机分支）；桌面端一发出下一条消息（新 CLI + 转录出现）就自动切到真同步/只读镜像并续上。等待期间桌面端再次 Rewind 会重新按新切点裁剪；也可以在等待态直接「Fork 副本」从切点派生手机分支。桌面端在运行中的进程里原地 Rewind（转录被截断重写）时也会检测文件变小并重建历史。旧 cli id 仍留在列表里时点开会自动跳到该桌面会话回退链末端的 cli 会话（`currentCliOf` 沿 `rewindEdges` 走到底）。
+- **子进程环境隔离**：桥接服务常由桌面端 `SessionStart` hook 拉起，进程环境里带着桌面 CLI 自己的 `CLAUDECODE`、`CLAUDE_PID`、`CLAUDE_EFFORT`、`CLAUDE_CODE_*`（`CLAUDE_CODE_ENTRYPOINT=claude-desktop-3p`、`CLAUDE_CODE_HOST_SESSION_ID`、`CLAUDE_CODE_MESSAGING_SOCKET/TOKEN` 等）。`buildChildEnv()` 在合并 `~/.claude/settings.json` 的 `env` 块之前先清掉这些变量（与 WSL 启动器的做法一致），否则本服务拉起的 `claude -p` 子进程会被 CLI 当成桌面端自己的会话登记（`entrypoint=claude-desktop-3p`），会话列表归属和镜像判断都会认错。
 
 ### 附件上传
 
@@ -147,6 +148,7 @@
 - **Fork 副本**（`--resume <id> --fork-session`） | 从桌面端会话派生的独立副本，桌面端原会话完全不受影响。 | 发送、审批、问答、计划批准、中断、切换模式、切模型/强度/Ultracode、旁聊（全功能）。 |
 | **Fork 行**（从用户消息「从此处 Fork」派生） | 从切点处复制上下文的新独立对话（`claude --resume <源> --resume-session-at <切点> --fork-session --session-id <新 id>`），原对话不受影响、仍在列表里。 | 同 Fork 副本：全功能（含切模型/强度/Ultracode）。 |
 | **历史会话**（`~/.claude/projects` 里已关闭的转录） | 直接 `claude --resume <id>` 续接。 | 全功能。 |
+| **等待桌面端**（桌面端点「Rewind to here」后还没发下一条消息） | 桌面端记录里 `rewindEdges` 的 `parent→child` 已经写入，但 `cliSessionId` 还停在旧值、新 CLI 还没起。手机端打开这条会话进入**只读等待态**（`attached.mode = "waiting"`）：历史按 `rewindEdges.forkPoint` 裁到回退后的位置，输入框禁用；轮询发现桌面端发下一条消息（新 CLI + 新转录）后**自动切到真同步/只读镜像**。也可以点「Fork 副本」或长按消息 Fork / 回退 / 编辑，从回退切点派生一个**手机控制的新分支**（该分支不会同步回桌面端）。 | 只读等待；Fork / 回退 / 编辑（派生手机分支）；旁聊（基于切点之前的上下文）。 |
 | **手机新建 / 手机控制中** | 桥接服务自己拉起的 `claude` CLI 子进程。 | 全功能。 |
 
 ### 桌面端数据同步
@@ -350,7 +352,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
   - 桌面端原会话如果正在运行一个很长的工具调用（如长命令），中断只能中止模型生成，不能强杀正在执行的工具。
   - WSL 里的会话：需要 WSL 处于运行状态且 `wsl.exe` / `node` 可用；WSL 会话要重启一次才会加载新装的 PermissionRequest hook（否则审批只在桌面端弹出，手机端仍可看和发消息）；WSL 里如果只有某些用户装了 hook，以会话所属用户为准。
 - 只读镜像（找不到管道）不解析桌面端正在等待的权限气泡；需要手机审批请用真同步（需 hook）或 Fork 副本。
-- **桌面端 Rewind 同步**：桥接服务通过轮询 `~/.claude/sessions/<pid>.json`、桌面端会话记录（`priorCliSessionIds` / `rewindEdges` / `pendingRewindTo`）以及转录文件大小变化来发现桌面端回退并重新附着/裁剪历史。这套逻辑写了并做了单元级的路径检查（`desktopRecordForCli` / `currentCliOf` 在真实桌面端数据上可用），但**没有在真实桌面端点击 Rewind 做端到端实测**（避免打断正在进行的桌面端会话）；若桌面端在回退后立即退出或长时间不发消息，手机端会停在「等待桌面端继续…」直到超时。桌面端原地 Rewind 如果只是追加新分支而不缩小文件，手机端会看到新内容追加在旧内容之后（历史不清空）。
+- **桌面端 Rewind 同步**：桥接服务通过轮询 `~/.claude/sessions/<pid>.json`、桌面端会话记录（`priorCliSessionIds` / `rewindEdges` / `pendingRewindTo`）以及转录文件大小变化来发现桌面端回退并重新附着/裁剪历史。这套逻辑写了并做了单元级的路径检查（`desktopRecordForCli` / `currentCliOf` / `rewindLeafOf` / `pendingRewindOf` 在真实桌面端数据上可用）；等待态 → 自动跟随、等待态 Fork 副本、镜像等待等路径用合成数据（`remote-work/wait-repro*.mjs`，临时 HOME/LOCALAPPDATA）做过端到端脚本验证，但**没有在真实桌面端点击 Rewind 做端到端实测**（避免打断正在进行的桌面端会话）；若桌面端在回退后立即退出或长时间不发消息，手机端会停在「等待桌面端继续…」直到超时（15 分钟）后退出等待。**注意**：桌面端 Rewind 之后、还没发下一条消息的这段窗口里，不能用手机去 `--resume` 旧 cli id「续接」——旧 id 还是记录里的 `cliSessionId`，续接起来的新进程会把手机消息写进一个只属于手机的转录（桌面端看不到）。这正是本服务进入等待态而不拉起子进程的原因。桌面端原地 Rewind 如果只是追加新分支而不缩小文件，手机端会看到新内容追加在旧内容之后（历史不清空）。
 - 子代理（Task）内部的工具调用不单独展示（转录里 `isSidechain` 的行被跳过）；**历史回放不再只取最近 500 条**：按转录的对话树重放——从最后一条有效消息沿 `parentUuid` 走到根（压缩边界 `compact_boundary` 行改走 `logicalParentUuid`），把与链上消息共享 `message.id` 的并行兄弟行（同一轮的多个内容块）一并纳入，再补上这些行 `tool_use.id` 引用到的工具结果；上限 8000 条事件 / 32 MB（超限时从最旧的开始截）。实测当前长会话（约 10,600 行转录）回放出 3,200–3,300 条事件、9 个用户气泡、1,259 个工具调用（仅 1 个未配对的在跑工具结果），手机端能看到最早一轮起的全部用户消息。事件很多时手机端首次渲染要等几秒（先白屏再一次性铺开，不是丢消息）。转录里的压缩摘要（`isCompactSummary`）不再被当成用户气泡显示。
 - 新会话/续接会话默认以 `default` 权限模式启动，桌面端原来的 `auto` 等模式不会继承（可在手机切换）。
 - 通过 `--resume` 续接一个已关闭的桌面端会话后，桌面端 App 列表里仍会保留旧条目；两者不会自动合并。
