@@ -4173,6 +4173,7 @@ class MainActivity : Activity() {
 
     private fun buildSessionRow(it: JSONObject, depth: Int = 0, hasKids: Boolean = false, expanded: Boolean = true, onToggle: (() -> Unit)? = null): View {
         val sid = it.optString("session_id")
+        val rowName = it.optString("name").ifEmpty { "会话 " + sid.take(8) }
         val owner = it.optString("owner", "history")
         val live = it.optBoolean("live", false)
         val status = it.optString("status", "")
@@ -4190,13 +4191,10 @@ class MainActivity : Activity() {
             setOnClickListener {
                 if (drawerScrim != null) closeDrawer(instant = true)
                 val needLoading = sid != activeSid || screen != "chat"
-                if (needLoading) {
-                    val nm = it.optString("name").ifEmpty { "会话 " + sid.take(8) }
-                    showChatLoading(nm)
-                }
+                if (needLoading) showChatLoading(rowName)
                 if (!send(JSONObject().put("type", "attach_session").put("session_id", sid)) && needLoading) {
                     cancelChatLoading()
-                    android.widget.Toast.makeText(this, "连接已断开，请稍后重试", android.widget.Toast.LENGTH_SHORT).show()
+                    android.widget.Toast.makeText(this@MainActivity, "连接已断开，请稍后重试", android.widget.Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -4371,7 +4369,7 @@ class MainActivity : Activity() {
                 showChatLoading("新建对话")
                 if (!send(JSONObject().put("type", "new_session").put("cwd", cwd).put("effort", defaultEffort).put("model", defaultModel))) {
                     cancelChatLoading()
-                    android.widget.Toast.makeText(this, "连接已断开，请稍后重试", android.widget.Toast.LENGTH_SHORT).show()
+                    android.widget.Toast.makeText(this@MainActivity, "连接已断开，请稍后重试", android.widget.Toast.LENGTH_SHORT).show()
                 }
             }
         }
