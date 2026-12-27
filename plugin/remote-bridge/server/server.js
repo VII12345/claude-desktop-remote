@@ -2101,15 +2101,18 @@ function branchToChild(src, o) {
     : op === 'rewind'
       ? '已回退到这条消息之前；原消息已填回输入框，下一条消息将写入这个新分支（原对话不受影响）'
       : '正在从这条消息处修改并发送（写入手机分支；原对话不受影响）…' });
+  const sendNow = op === 'edit' && !!o.sendText;
+  if (sendNow) busy = true; // 先置位再 spawn，spawnChild 里广播的 status 才是正确的 busy
   spawnChild({ resume: anchor ? (src.resumeSid || src.sid) : undefined, forkAt: anchor || undefined, fork: !!anchor, newSid, cwd, model, permissionMode, effort, root, ultra: !!src.ultracode, baseFile: src.file, baseSid: src.resumeSid || src.sid });
-  if (op === 'edit' && o.sendText) {
-    busy = true;
+  if (sendNow) {
+    turnAnchor = Date.now();
+    emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor });
     const content = buildUserContent(root, newSid, o.sendText, []);
     broadcast({ type: 'user', text: o.sendText, msg_id: pendingAttach.sendUuid });
     rememberMark(pendingAttach.sendUuid, '', o.sendText, false);
     const ok = writeCli({ type: 'user', uuid: pendingAttach.sendUuid, message: { role: 'user', content } });
     broadcast({ type: 'status', state: ok ? 'busy' : 'ready' });
-    if (!ok) { busy = false; broadcast({ type: 'notice', text: '发送失败：Claude 进程未就绪' }); }
+    if (!ok) { busy = false; activityClear(); broadcast({ type: 'notice', text: '发送失败：Claude 进程未就绪' }); }
   } else {
     broadcast({ type: 'status', state: 'ready' });
   }
@@ -2637,8 +2640,8 @@ function spawnChild(opts = {}) {
   stdoutBuf = '';
   childReady = false;
   childContextWindow = null; childContextUsed = null; lastTurnModel = ''; contextCache = { at: 0, data: null };
+  // CLI 在 --input-format stream-json 下要等首条用户消息才会发 system/init，空等阶段不应显示 Starting 或开始计时
   activityClear();
-  emitActivity({ kind: 'thinking', label: 'Starting', since: Date.now() }, true);
   const args = claudeArgs(opts);
   let c;
   if (root.kind === 'wsl') {
@@ -2653,7 +2656,7 @@ function spawnChild(opts = {}) {
     c = spawn(CLAUDE_BIN, args, { cwd, env: buildChildEnv(), shell: IS_WIN, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   }
   child = c;
-  broadcast({ type: 'status', state: 'starting' }, { store: false });
+  broadcast({ type: 'status', state: busy ? 'busy' : 'ready' }, { store: false });
 
   c.stdout.setEncoding('utf8');
   c.stdout.on('data', (chunk) => {
@@ -3979,8 +3982,8 @@ function handleClientMessage(ws, msg) {
         return;
       }
       if (attachMode !== 'child') { sendTo(ws, { type: 'notice', text: '请先在会话列表里选择一个会话' }); return; }
-      if (!child) spawnChild({ resume: sessionInfo.session_id || undefined, cwd: sessionInfo.cwd, model: sessionInfo.model || undefined, permissionMode: sessionInfo.permission_mode || PERMISSION_MODE, effort: sessionInfo.effort || undefined, root: childRoot || winRoot() });
       busy = true;
+      if (!child) spawnChild({ resume: sessionInfo.session_id || undefined, cwd: sessionInfo.cwd, model: sessionInfo.model || undefined, permissionMode: sessionInfo.permission_mode || PERMISSION_MODE, effort: sessionInfo.effort || undefined, root: childRoot || winRoot() });
       turnAnchor = Date.now();
       emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor });
       const content = buildUserContent(childRoot || winRoot(), sessionInfo.session_id, text, attachments);
