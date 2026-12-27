@@ -10,7 +10,7 @@
 - **附件**：输入框左侧「＋」可拍照、选图片（可多选，自动压缩）、选任意文件，图片以 base64 直接作为 image 内容块发给 Claude。
 - **斜杠命令自动补全**：输入框以 `/` 开头时弹出命令面板（按前缀过滤，方向键 / Tab / Enter 选择），命令回显在历史里还原成 `/effort high` 这样的一行用户气泡（App 与网页都支持）。
 - **8 套 Material 3 主题**：默认「Google 深色」，另有 Google 浅色、Material 青翠、石墨蓝、锌灰、午夜蓝、Claude 暖橙、暖橙浅色（网页端 5 套）；界面带 Material 3 动效（按压反馈、淡入/滑入/弹层动画）与 edge-to-edge 系统栏，适配竖屏手机。
-- **桥接服务可装成 Claude Code 插件**（`plugin/`，v0.6.1 自包含：服务端、网页端与 `ws` 依赖都内置在插件里），**随 Claude 桌面端自动启停**（桌面端运行时拉起，桌面端关闭后同步退出），不需要手动开服务。
+- **桥接服务可装成 Claude Code 插件**（`plugin/`，v0.6.2 自包含：服务端、网页端与 `ws` 依赖都内置在插件里），**随 Claude 桌面端自动启停**（桌面端运行时拉起，桌面端关闭后同步退出），不需要手动开服务。
 
 ```
 安卓 App ──WebSocket──▶ 桥接服务 server.js（Windows / Debian / Linux / macOS 均可运行）
@@ -67,7 +67,7 @@
 [Releases](https://github.com/VII12345/claude-remote-control/releases) 页面提供两个资产：
 
 - `ClaudeRemote-demo.apk` — 安卓 App（debug 签名，Android 8.0+，仅用于试用；APK 不入库，只放在 Release 资产里）。
-- `ClaudeRemote-bridge-v0.6.1.zip` — 自包含插件包：`plugin/remote-bridge/` 内置桥接服务、网页端与 `ws` 依赖（无需 `npm install`），外加 `server/` 兼容入口与安装脚本。解压后在该目录运行 `node plugin/install.mjs --port 8787 --token 123456` 即可（见下文「桌面端插件」）。
+- `ClaudeRemote-bridge-v0.6.2.zip` — 自包含插件包：`plugin/remote-bridge/` 内置桥接服务、网页端与 `ws` 依赖（无需 `npm install`），外加 `server/` 兼容入口与安装脚本。解压后在该目录运行 `node plugin/install.mjs --port 8787 --token 123456` 即可（见下文「桌面端插件」）。
 
 仓库是私有的：下载 Release 资产需要登录有权限的 GitHub 账号。
 
@@ -75,17 +75,21 @@
 
 ### 会话列表与左侧抽屉
 
-- 会话按**桌面端侧栏分组**排列：`置顶` → 各手动分组（名字与顺序来自桌面端 `claude_desktop_config.json` 的 `dframe-code-sections` / `dframe-group-scopes`）→ `未分组` → `已归档`（默认折叠，列表右上角归档图标可切换显示）。
+- 会话按**桌面端侧栏分组**排列：`运行中` → `置顶` → 各手动分组（名字与顺序来自桌面端 `claude_desktop_config.json` 的 `dframe-code-sections` / `dframe-group-scopes`）→ `未分组` → `已归档`（默认折叠，列表右上角归档图标可切换显示）。
+- **顶部「运行中」分组**：正在活的（`live` 且未归档）会话单独聚合在最上方，空闲绿点、busy 蓝点（网页端带脉冲动画），组内 busy 排前；它与「置顶」/手动分组并列出现（同一会话照旧留在原分组），只作快捷入口。没有其他分组时不在它后面画分隔线。首屏目录骨架阶段就带这个分组（服务端 `session_dirs` 下发 `running`，`busy` 字段与完整列表的 `status` 同口径）。
+- **首屏目录骨架**：打开 App / 页面先即时渲染目录名（服务端 `session_dirs` 只读分组元数据、不扫 `.jsonl` 转录），秒进之后后台再拉完整 `sessions` 填进各目录；首次打开若有正在运行的会话（`running_session_id`），两端都直接自动进入它，没有就停在列表。`list_sessions {staged: true}` 先回 `session_dirs` 再回 `sessions`。
+- **会话搜索**：列表与抽屉顶部各有搜索框，按会话名 / 项目 / cwd / 环境标签过滤（安卓 `listFilter` / `drawerFilter`，网页 `listFilter` / `drawerFilter`）；搜索时自动带出已归档会话，没命中显示「没有匹配的会话」。
 - **组内按 `savedEnvironment` 分桶**（跟随桌面端 `sessions_group_by`）：服务端给每个会话下发 `folder_group`（`folder_key` / `folder_name` / `folder_kind` / `folder_wsl`）——桌面端记录带 `startedFromEnvironmentId`（或 cwd 命中已保存环境预设 `ccd-session-presets.json`）的归入「已保存环境」桶（标签 = 预设名）；其余按 git 仓库根目录归入文件夹桶（家目录显示 `~`，`scratch-workspaces` 等无目录会话归 `This computer`）。安卓与网页端在「未分组」段内按这个桶再分组，与桌面端侧栏一致。
 - **Fork 父子嵌套**：父行左侧有展开箭头（有 Fork 子行时才出现），子行缩进显示在父行下面（安卓每层 22dp），与桌面端侧栏一致；链式 Fork 按桌面端规则命名 `X (fork)` → `X (fork 2)` → `X (fork 3)`，同一父会话下兄弟不重名。嵌套关系来自服务端下发的 `forked_from`（手机 Fork 分支取 `branches.json` 的 `from` / `resumeSid`，桌面端原生 Fork 记录取 `forkedFromSessionId` / `spawnedFromSid`，`local_` 记录解析到它当前的 cli id）。手机 Fork 分支经 `claude://resume` 导入桌面端后，服务端会给桌面端记录补写 `forkedFromSessionId` 与同款「父标题 (fork)」标题（去掉 `titleSource`，与桌面端原生 Fork 记录同形）；巡检在 watchdog tick 与退出前会重试（桌面端只在启动时读会话记录），桌面端下次启动后这条分支同样嵌在父会话下。
-- 列表/抽屉里的分组标题可点击折叠；每行显示会话名、项目、思考强度、相对时间、运行状态、`WSL · Debian` 等环境标签。
+- 列表/抽屉里的分组标题可点击折叠；每行显示会话名、项目、思考强度、相对时间、运行状态、`WSL · Debian` 等环境标签。抽屉（对话记录）默认全部折叠，只展开「运行中」。
 - 每行的「⋯」菜单：**重命名**（写进转录的 `custom-title` 并覆盖显示名）、**置顶/取消置顶**、**归档/取消归档**、**移动到分组**、**Fork 副本**（在手机/网页续接）、**删除会话**（只在本服务的 `~/.claude-remote/overrides.json` 里记为删除，不改桌面端文件）。
 - 对话页左上角菜单按钮打开抽屉，底部「＋ 新建对话」与列表/设置入口。
 
 ### 对话页
 
 - 顶部：返回抽屉、标题、`环境 · 目录 · 模型 effort` 副标题、连接状态点、右侧「⋯」打开详情面板。
-- 消息区：用户气泡（带附件标签）、思考过程、助手正文、工具调用行、每轮用时/费用。
+- 消息区：用户气泡（带附件标签）、思考过程、助手正文、工具调用行、每轮用时与 token（`输入 X / 输出 Y / 缓存读 Z`，替代原来的费用显示；桌面端会话在转录里一轮有多条 assistant 行且同一 `message.id` 拆成多行并重复带 usage，服务端按回合 + `message.id` 去重累加，每个 id 取最新 usage，`end_turn` 时汇总进 `turn_end`，口径与子进程 `result.usage` 的整轮用量一致）。
+- **对话完成提醒**：任意正在运行的会话（桌面端 / 终端 / 手机子进程）从 busy 转为 idle 或退出时，服务端向在线客户端广播 `session_completed {session_id, name, project, is_error, at}`（5 秒去重、不落历史；已归档 / 已删除的会话不推）。安卓发系统通知（`POST_NOTIFICATIONS` 运行时申请，点击通知带 `pendingOpenSid` 直达该对话；发送失败时保留待打开目标，等重连 `hello` 后再补发 attach），网页端在设置面板里「对话完成提醒」开关控制（页面在后台时弹浏览器通知，开关时申请权限、被拒给出提示）。
 - **活动状态行（思考中 / 正在跑的工具 + 已用时）**：对话底部、输入框上方显示当前正在做的事——左侧 3 个橙色圆点依次脉冲（错开 140ms 循环明暗动画），中间是状态文字，右侧是**本轮已用时**（从本轮用户消息起算、跨步骤累加，和桌面端一致：`52s`、`57s`、`1m 46s`），末尾一个折叠箭头；空闲 / 回合结束 / 切走会话时自动消失。工具标签和桌面端一样转成进行时（`Read rest of …` → `Reading rest of …`，`Connect … and check …` → `Connecting … and checking …`），超过 72 字符按桌面端样式截断成 `… con...`；工具跑完后保持这个工具标签，直到下一步思考真正开始流式输出（约 TTFT 1.3s 后）才切到 `Thinking`。桌面端由转录里的 `call-started` 行给出工具的真实开始时间与描述（无描述时用 `工具名 · 参数摘要`），手机侧定时用本地时钟续算。
 - **计划表（桌面端 pinned task list）**：只读镜像 / 真同步桌面端会话时，安卓与网页在输入框上方显示桌面端那张计划表——标题是 `update_plan` 的 `intro`，下面是步骤清单与完成进度（`4/5`）；已完成显示 ✓、进行中显示脉冲点（加粗）、待办显示虚线空心圆，点标题栏可折叠。计划状态由服务端从转录里的 `mcp__ccd_turn__update_plan` / `mcp__ccd_turn__wrap_up` 调用与成功结果按桌面端 handler 的同一套规则重放得到（`items` 整体替换，最多 12 条；`done` / `start` 用 1 起始序号；`advance` 勾掉当前 `in_progress` 并开始下一个 `pending`；数字非法或 `items` 为空等失败调用不改状态——`items` 非法时桌面端会先清空计划，这里同样清空；裸 `Plan updated.` 表示桌面端进程已丢失计划状态，也清空）；`wrap_up` 成功（桌面端「把清单勾掉」）或一轮正常结束（转录里 `stop_reason: end_turn`，桌面端把进行中的那一步勾掉）时，待办/进行中的步骤在显示上记为已完成，下次 `update_plan` 更新时回到真实状态。实时变化广播 `plan` 事件（`{type:"plan", active, intro, steps:[{content,status}]}`，不进历史回放），新附着 / 断线续接时随 `attached.plan` 下发当前计划（无计划时 `active:false`）；手机自己的子进程会话没有桌面端的 `ccd_turn` 工具，不会出现计划表。
 - **连续工具调用合并成一行**：中间没有正文隔开的一串工具调用（比如一次回复里连跑 30 个 Bash/Edit）收成一个折叠组，只占一行——`N 次工具调用  Bash ×34 · Edit ×6 …`（有失败的调用会标红 `✗ N 处出错`）。点一下展开整组、看到组内每个工具一行；再点某个工具看它的「输入」「输出」（错误输出标红）。设置里「工具调用默认展开」打开后，组内工具默认展开输入/输出。只有单个工具时直接显示那一行，不套组。
@@ -187,7 +191,7 @@
 
 ## 桌面端插件（随桌面端启动自动运行）
 
-`plugin/` 是一个标准的 Claude Code 插件市场：`plugin/.claude-plugin/marketplace.json` + 自包含插件 `remote-bridge`（`plugin/remote-bridge/`，v0.6.1）。插件内置桥接服务 `plugin/remote-bridge/server/server.js`（连同网页端与纯 JS `ws` 依赖都在插件目录里）、`SessionStart` hook 的 `scripts/ensure-server.mjs`，以及幂等注册 PermissionRequest hook 的逻辑。每次 Claude 桌面端 / CLI 开新会话时 `ensure-server.mjs` 运行：
+`plugin/` 是一个标准的 Claude Code 插件市场：`plugin/.claude-plugin/marketplace.json` + 自包含插件 `remote-bridge`（`plugin/remote-bridge/`，v0.6.2）。插件内置桥接服务 `plugin/remote-bridge/server/server.js`（连同网页端与纯 JS `ws` 依赖都在插件目录里）、`SessionStart` hook 的 `scripts/ensure-server.mjs`，以及幂等注册 PermissionRequest hook 的逻辑。每次 Claude 桌面端 / CLI 开新会话时 `ensure-server.mjs` 运行：
 
 - 首次运行自动初始化 `~/.claude-remote/config.json` 并往 `~/.claude/settings.json`（及运行中的 WSL）幂等注册 PermissionRequest HTTP hook；
 - 默认 `followDesktop: true`：只在检测到 Claude 桌面端在运行时才拉起桥接服务（`--follow-desktop`），桌面端关闭后服务同步退出；
@@ -201,7 +205,7 @@
 node plugin/install.mjs --port 8787 --token 123456
 ```
 
-或者从 [Releases](https://github.com/VII12345/claude-remote-control/releases) 下载 `ClaudeRemote-bridge-v0.6.1.zip`，解压后进入解压目录运行同一条命令（包内是自包含插件，不需要 `npm install`）。
+或者从 [Releases](https://github.com/VII12345/claude-remote-control/releases) 下载 `ClaudeRemote-bridge-v0.6.2.zip`，解压后进入解压目录运行同一条命令（包内是自包含插件，不需要 `npm install`）。
 
 安装脚本做三件事（都是幂等的）：
 
@@ -281,9 +285,9 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 
 ### WebSocket 协议速查
 
-客户端 → 服务端：`auth {token, resume_sid?, resume_epoch?, last_seq?, reconnect?, screen?}`、`list_sessions`、`list_projects`、`attach_session {session_id, fork?, resume_sid?, resume_epoch?, last_seq?}`、`fork_session`、`new_session {cwd, model, effort, ultracode, permission_mode, name}`、`user_message {text, attachments?}`、`message_action {op: fork|rewind|edit, message_id, text?}`、`permission_response`、`permission_release`、`interrupt`、`set_permission_mode`、`set_model`、`set_effort`、`set_ultracode`、`get_context_usage`、`get_git {cwd?}`、`list_files {path}`、`read_file {path}`、`sidechat_ask {request_id, question, history}`、`rename_session`、`pin_session`、`archive_session`、`move_session {session_id, group_id}`、`delete_session`、`ping`。
+客户端 → 服务端：`auth {token, resume_sid?, resume_epoch?, last_seq?, reconnect?, screen?}`、`list_sessions {staged?}`、`list_projects`、`attach_session {session_id, fork?, resume_sid?, resume_epoch?, last_seq?}`、`fork_session`、`new_session {cwd, model, effort, ultracode, permission_mode, name}`、`user_message {text, attachments?}`、`message_action {op: fork|rewind|edit, message_id, text?}`、`permission_response`、`permission_release`、`interrupt`、`set_permission_mode`、`set_model`、`set_effort`、`set_ultracode`、`get_context_usage`、`get_git {cwd?}`、`list_files {path}`、`read_file {path}`、`sidechat_ask {request_id, question, history}`、`rename_session`、`pin_session`、`archive_session`、`move_session {session_id, group_id}`、`delete_session`、`ping`。
 
-服务端 → 客户端：`hello {cwd, default_cwd, active, busy, mode, platform, models, efforts, default_effort, default_model}`、`sessions {items, active, sections, groups, sessions_group_by}`（item 带 `forked_from`、`folder_key / folder_name / folder_kind / folder_wsl`）、`projects {items}`、`attached {…, can_change_model, can_change_effort, can_toggle_ultracode, slash_commands, slash_enabled, epoch?, last_seq?, resume?, has_delta?}`、`history {items, epoch, last_seq, has_more, before_seq, remaining}`、`history_delta {session_id, epoch, items, last_seq}`、`history_more {session_id, items, has_more, before_seq, remaining}`、`session`、`status`、`user {text, msg_id?, attachments?}`、`prefill {text}`、`delta`、`tool_use {id, name, summary, input}`、`tool_result {tool_use_id, is_error, preview, truncated, full}`、`permission_request`、`permission_resolved`、`turn_end {…, context_used, context_window}`、`context_usage`、`git`、`files`、`file`、`sidechat_reply`、`activity {active, kind: thinking|text|tool, label, since, elapsed_ms}`、`notice`。
+服务端 → 客户端：`hello {cwd, default_cwd, active, busy, mode, platform, models, efforts, default_effort, default_model}`、`session_dirs {dirs, active, running_session_id, sections, groups, sessions_group_by}`（dirs 项带 `key / name / icon / accent? / running? / busy?`）、`sessions {items, active, sections, groups, sessions_group_by}`（item 带 `forked_from`、`folder_key / folder_name / folder_kind / folder_wsl`、`live / status`）、`session_completed {session_id, name, project, is_error, at}`、`attach_failed`、`plan {active, intro, steps:[{content,status}]}`、`projects {items}`、`attached {…, can_change_model, can_change_effort, can_toggle_ultracode, slash_commands, slash_enabled, epoch?, last_seq?, resume?, has_delta?}`、`history {items, epoch, last_seq, has_more, before_seq, remaining}`、`history_delta {session_id, epoch, items, last_seq}`、`history_more {session_id, items, has_more, before_seq, remaining}`、`session`、`status`、`user {text, msg_id?, attachments?}`、`prefill {text}`、`delta`、`tool_use {id, name, summary, input}`、`tool_result {tool_use_id, is_error, preview, truncated, full}`、`permission_request`、`permission_resolved`、`turn_end {…, context_used, context_window, input_tokens?, output_tokens?, cache_read_tokens?, cache_write_tokens?}`、`context_usage`、`git`、`files`、`file`、`sidechat_reply`、`activity {active, kind: thinking|text|tool, label, since, elapsed_ms}`、`notice`。
 
 **断线重连的增量续接**：服务端给每个转录维护 `epoch`（服务启动 id + 转录代号，`clearTranscript()` 换会话时递增）和事件 `seq`。客户端在 `auth` / `attach_session` 里带 `resume_sid` / `resume_epoch` / `last_seq`：`sid` 与服务端当前活动会话一致、`epoch` 相同、`last_seq` 不旧于 transcript 里最早的事件、且差量不超过历史页上限（220 条 / 1 MB）时，服务端回 `attached {resume: true, has_delta, last_seq}`（有差量时紧跟一条 `history_delta`），只补发错过的事件；任何一条不满足（服务重启、换过会话、差量太大、客户端没带游标）就退回全量 `attached {resume: false}` + `history`。重连时 `auth.reconnect = true` + `screen` 告诉服务端客户端之前在哪个界面：非对话页（列表 / 设置）重连不会被服务端的活动会话强行拉回对话；对话页且服务端活动会话就是本机正在看的会话时，`auth` 阶段直接续接，不再重复发 `attach_session`。
 
@@ -304,7 +308,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 | 分组 | 设置项 |
 | --- | --- |
 | **外观 · 主题** | 安卓 8 套 Material 3 主题磁贴（实时预览 + 即时切换，保存在本机）：**Google 深色**（默认）、**Google 浅色**、**Material 青翠**、**石墨蓝**、**锌灰**、**午夜蓝**、**Claude 暖橙**、**暖橙浅色**。状态栏/导航栏、输入框、气泡、卡片、按钮全部跟着变。 |
-| **对话显示** | **显示思考过程**：`完整` / `折叠` / `隐藏`；**工具调用默认展开**（默认关闭：连续的工具调用合并收成一行，点一下展开整组；组内每个工具再点看输入/输出）；**显示工具结果摘要**；**显示每轮用时与费用**；**显示「续接副本」条**（默认关闭）。开关是胶囊样式（48×24dp，圆形滑块，带滑动动画）。 |
+| **对话显示** | **显示思考过程**：`完整` / `折叠` / `隐藏`；**工具调用默认展开**（默认关闭：连续的工具调用合并收成一行，点一下展开整组；组内每个工具再点看输入/输出）；**显示工具结果摘要**；**显示每轮用时与 token**（回复结束时显示本轮耗时与输入/输出/缓存读 token）；**显示「续接副本」条**（默认关闭）。开关是胶囊样式（48×24dp，圆形滑块，带滑动动画）。 |
 | **主机** | 当前连接地址与服务端平台（Windows / Linux / macOS）、已保存主机列表（连过的自动记住，点按切换，🗑 删除），用于在 Windows 本机和 Debian 主机之间切换。 |
 | **关于** | 版本与真同步/副本的行为说明。 |
 
