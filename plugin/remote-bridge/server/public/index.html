@@ -1164,8 +1164,8 @@ function renderSavedHostsLogin() {
 
 let ws = null, cur = null, attached = false, readonly = false, live = false, waiting = false, writable = true, activeSid = null, defaultCwd = '';
 let lastEventSeq = 0, sessionEpoch = '', pendingFullClear = false;
-let manualClose = false, reconnTimer = 0, reconnDelay = 800, authedOnce = false, currentConn = { url: '', token: '' };
-let S = { items: [], sections: [], groups: [], projects: [], models: [], efforts: ['low','medium','high','xhigh','max'], defaultEffort: 'high', defaultModel: '', sessionsGroupBy: 'savedEnvironment' };
+let manualClose = false, reconnTimer = 0, reconnDelay = 800, authedOnce = false, initialAutoOpenPending = false, sessionsLoaded = false, listDirsOnlyPhase = false, currentConn = { url: '', token: '' };
+let S = { items: [], dirs: [], sections: [], groups: [], projects: [], models: [], efforts: ['low','medium','high','xhigh','max'], defaultEffort: 'high', defaultModel: '', sessionsGroupBy: 'savedEnvironment' };
 let M = { name: '', cwd: '', env: '', model: '', modelName: '', effort: '', ultracode: false, pinned: false, archived: false, project: '', groupId: '', groupName: '', canModel: false, canEffort: false, mode: 'none', busy: false, slash: [], slashEnabled: false };
 let GIT = null, FILES = null, FILEVIEW = null, CTX = null;
 let attachments = [];
@@ -1173,6 +1173,7 @@ let sideHistory = [], sideBusy = false, sideSeq = 0, sideFresh = false;
 let listFilter = '', drawerFilter = '';
 const perms = new Map();
 const collapsed = { list: new Set(), drawer: new Set() };
+const drawerExpanded = new Set();
 let showArchived = false;
 const ic = (name, cls = 'i') => `<svg class="${cls}"><use href="#i-${name}"/></svg>`;
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1516,9 +1517,9 @@ function filterItems(items, q) {
     (x.env || '').toLowerCase().includes(kw)
   );
 }
-function buildGroups(items) {
+function buildGroups(items, includeArchived = showArchived) {
   const pinned = items.filter(x => x.pinned && !x.archived);
-  const archived = items.filter(x => x.archived);
+  const archived = includeArchived ? items.filter(x => x.archived) : [];
   const sections = S.sections.filter(s => s.kind === 'manual' && s.name);
   const src = sections.length ? sections : S.groups;
   const groupedIds = new Set(src.map(s => s.id));
@@ -1543,7 +1544,7 @@ function buildGroups(items) {
       for (const b of [...buckets.values()].sort((a, c) => (order[a.kind] ?? 9) - (order[c.kind] ?? 9) || (a.name < c.name ? -1 : a.name > c.name ? 1 : 0))) out.push({ ...b, items: sort(b.items) });
     } else out.push({ key: 'sessions', name: '未分组', icon: 'clock', items: sort(ungrouped) });
   }
-  if (archived.length && showArchived) out.push({ key: 'archived', name: '已归档', icon: 'archive', items: sort(archived) });
+  if (includeArchived && archived.length) out.push({ key: 'archived', name: '已归档', icon: 'archive', items: sort(archived) });
   return out;
 }
 /** 组内按 fork 父子关系排成树：父行带 chevron，子行缩进；父不在本组时子行按普通行显示。 */
@@ -1608,9 +1609,47 @@ function sessionRow(it, opt) {
   row.onclick = () => { closeDrawer(); sendObj({ type: 'attach_session', session_id: it.session_id }); };
   return row;
 }
-function renderInto(box, collapsedSet, redraw, query) {
+function renderSessionDirs(box, dirs) {
   box.textContent = '';
-  const all = S.items || [];
+  if (!dirs || !dirs.length) {
+    const e = el('div', ''); e.id = 'empty';
+    e.innerHTML = `<div class="empty-ic">${ic('chat')}</div><div>加载中…</div>`;
+    box.appendChild(e); return;
+  }
+  for (const d of dirs) {
+    const isC = collapsed.list.has(d.key);
+    const h = el('div', 'group' + (isC ? ' collapsed' : ''));
+    h.innerHTML = ic('chev-d', 'i chev') + ic(d.icon || 'folder') + `<span>${esc(d.name)}</span><span class="n">…</span>`;
+    if (d.accent) h.style.color = 'var(--accent-bright)';
+    h.onclick = () => { if (isC) collapsed.list.delete(d.key); else collapsed.list.add(d.key); renderSessionDirs(box, dirs); };
+    box.appendChild(h);
+  }
+}
+function openListStaged() {
+  initialAutoOpenPending = false;
+  listDirsOnlyPhase = true;
+  show('#listView');
+  if (sessionsLoaded) renderInto($('#sessions'), collapsed.list, renderSessions, listFilter, { dirsOnly: true });
+  else if (S.dirs.length) renderSessionDirs($('#sessions'), S.dirs);
+  requestAnimationFrame(() => {
+    listDirsOnlyPhase = false;
+    if (!$('#listView').classList.contains('hidden')) {
+      if (sessionsLoaded) renderSessions();
+      sendObj({ type: 'list_sessions', staged: true });
+    }
+  });
+}
+function renderInto(box, collapsedSet, redraw, query, opts) {
+  box.textContent = '';
+  const defaultCollapsed = !!(opts && opts.defaultCollapsed);
+  const expandedSet = opts && opts.expandedSet;
+  const dirsOnly = !!(opts && opts.dirsOnly);
+  const includeArchived = opts && opts.includeArchived !== undefined ? !!opts.includeArchived : showArchived;
+  if (!sessionsLoaded && !defaultCollapsed && S.dirs.length) {
+    renderSessionDirs(box, S.dirs);
+    return;
+  }
+  const all = includeArchived ? (S.items || []) : (S.items || []).filter(x => !x.archived);
   const items = filterItems(all, query);
   if (!items.length) {
     const e = el('div', ''); e.id = 'empty';
@@ -1618,14 +1657,18 @@ function renderInto(box, collapsedSet, redraw, query) {
     box.appendChild(e); return;
   }
   const forceOpen = !!String(query || '').trim();
-  for (const g of buildGroups(items)) {
-    const isC = !forceOpen && collapsedSet.has(g.key);
+  for (const g of buildGroups(items, includeArchived)) {
+    const isC = !forceOpen && (defaultCollapsed ? !expandedSet.has(g.key) : collapsedSet.has(g.key));
     const h = el('div', 'group' + (isC ? ' collapsed' : ''));
-    h.innerHTML = ic('chev-d', 'i chev') + ic(g.icon) + `<span>${esc(g.name)}</span><span class="n">${g.items.length}</span>`;
+    h.innerHTML = ic('chev-d', 'i chev') + ic(g.icon) + `<span>${esc(g.name)}</span><span class="n">${dirsOnly ? '…' : g.items.length}</span>`;
     if (g.accent) h.style.color = 'var(--accent-bright)';
-    h.onclick = () => { if (isC) collapsedSet.delete(g.key); else collapsedSet.add(g.key); redraw(); };
+    h.onclick = () => {
+      if (defaultCollapsed) { if (isC) expandedSet.add(g.key); else expandedSet.delete(g.key); }
+      else { if (isC) collapsedSet.delete(g.key); else collapsedSet.add(g.key); }
+      redraw();
+    };
     box.appendChild(h);
-    if (isC) continue;
+    if (dirsOnly || isC) continue;
     // fork 父子嵌套：父行可展开/收起，子行缩进显示在父行下面
     const rows = threadRows(g.items, collapsedSet, forceOpen);
     rows.forEach((rt, i) => {
@@ -1636,11 +1679,11 @@ function renderInto(box, collapsedSet, redraw, query) {
   }
 }
 function renderSessions() {
-  renderInto($('#sessions'), collapsed.list, renderSessions, listFilter);
-  const d = $('#drawerSessions'); if (d) renderInto(d, collapsed.drawer, renderDrawerList, drawerFilter);
+  if (!listDirsOnlyPhase) renderInto($('#sessions'), collapsed.list, renderSessions, listFilter);
+  renderDrawerList();
 }
 function renderDrawerList() {
-  const d = $('#drawerSessions'); if (d) renderInto(d, collapsed.drawer, renderDrawerList, drawerFilter);
+  const d = $('#drawerSessions'); if (d) renderInto(d, collapsed.drawer, renderDrawerList, drawerFilter, { defaultCollapsed: true, expandedSet: drawerExpanded, includeArchived: false });
 }
 
 function showSessionMenu(it, anchor) {
@@ -1728,7 +1771,7 @@ function openDrawer() {
   wrap.querySelector('#dClose').onclick = closeDrawer;
   wrap.querySelector('#dRefresh').onclick = () => sendObj({ type: 'list_sessions' });
   wrap.querySelector('#dNew').onclick = () => { closeDrawer(); showNewSessionModal(); };
-  wrap.querySelector('#dList').onclick = () => { closeDrawer(); attached = false; perms.clear(); show('#listView'); sendObj({ type: 'list_sessions' }); };
+  wrap.querySelector('#dList').onclick = () => { closeDrawer(); attached = false; perms.clear(); openListStaged(); };
   wrap.querySelector('#dSettings').onclick = () => { closeDrawer(); openSettingsModal(); };
   wrap.querySelector('#drawerSearch').oninput = e => { drawerFilter = e.target.value; renderDrawerList(); };
   renderDrawerList();
@@ -2187,6 +2230,7 @@ function setToolInput(d, input) { if (!input) return; const t = d.querySelector(
 function setToolResult(d, isError, text) { d.classList.toggle('err', !!isError); const r = d.querySelector('.tres'); r.style.display = ''; r.previousElementSibling.style.display = ''; r.textContent = text || ''; }
 
 function applyAttached(ev) {
+  initialAutoOpenPending = false;
   attached = true; readonly = !!ev.readonly; live = !!ev.live; waiting = !!ev.waiting || ev.mode === 'waiting';
   writable = ev.writable != null ? !!ev.writable : !readonly;
   const canInterrupt = ev.can_interrupt != null ? !!ev.can_interrupt : !readonly;
@@ -2250,10 +2294,22 @@ function updateHeader() {
   if (GIT && GIT.ok) $('#chipBranch').querySelector('span').textContent = GIT.branch + (GIT.ahead ? ' ↑' + GIT.ahead : '') + (GIT.behind ? ' ↓' + GIT.behind : '');
 }
 
+function pickRunningSession(items) {
+  let best = null;
+  for (const it of items || []) {
+    if (!it || it.archived || !it.live || !it.session_id) continue;
+    if (!best) { best = it; continue; }
+    const bBusy = best.status === 'busy' ? 1 : 0, cBusy = it.status === 'busy' ? 1 : 0;
+    if (cBusy > bBusy || (cBusy === bBusy && (it.updated_at || 0) > (best.updated_at || 0))) best = it;
+  }
+  return best;
+}
+
 function render(ev, replay) {
   if (!replay && Number(ev.seq) > lastEventSeq) lastEventSeq = Number(ev.seq);
   switch (ev.type) {
-    case 'hello':
+    case 'hello': {
+      const fromLogin = !authedOnce || !$('#login').classList.contains('hidden');
       authedOnce = true; reconnDelay = 800; clearTimeout(reconnTimer);
       $('#reconnBar').classList.add('hidden');
       if ($('#rememberConn') && $('#rememberConn').checked) rememberHost(currentConn.url, currentConn.token);
@@ -2261,16 +2317,55 @@ function render(ev, replay) {
       S.models = ev.models || []; S.efforts = ev.efforts || S.efforts; S.defaultEffort = ev.default_effort || S.defaultEffort; S.defaultModel = ev.default_model || '';
       sendObj({ type: 'list_projects' });
       if (attached && activeSid) {
+        initialAutoOpenPending = false;
         if (ev.active !== activeSid) {
           const req = { type: 'attach_session', session_id: activeSid };
           if (sessionEpoch && $('#msgs').children.length > 0) { req.resume_sid = activeSid; req.resume_epoch = sessionEpoch; req.last_seq = lastEventSeq; }
           sendObj(req);
         }
-      } else show('#listView');
+      } else if (fromLogin) {
+        initialAutoOpenPending = !ev.active;
+      } else {
+        initialAutoOpenPending = false;
+        show('#listView');
+      }
+      break;
+    }
+    case 'session_dirs':
+      S.dirs = ev.dirs || [];
+      if (ev.sections) S.sections = ev.sections;
+      if (ev.groups) S.groups = ev.groups;
+      if (ev.sessions_group_by) S.sessionsGroupBy = ev.sessions_group_by;
+      if (initialAutoOpenPending) {
+        initialAutoOpenPending = false;
+        if (ev.running_session_id) {
+          sendObj({ type: 'attach_session', session_id: ev.running_session_id });
+        } else {
+          show('#listView');
+          renderSessionDirs($('#sessions'), S.dirs);
+        }
+      } else if (!$('#listView').classList.contains('hidden') && !sessionsLoaded) {
+        renderSessionDirs($('#sessions'), S.dirs);
+      }
       break;
     case 'sessions':
+      sessionsLoaded = true;
       S.items = ev.items || []; S.sections = ev.sections || []; S.groups = ev.groups || []; S.sessionsGroupBy = ev.sessions_group_by || 'savedEnvironment';
+      if (initialAutoOpenPending) {
+        initialAutoOpenPending = false;
+        const running = pickRunningSession(S.items);
+        if (running) sendObj({ type: 'attach_session', session_id: running.session_id });
+        else show('#listView');
+      }
       renderSessions();
+      break;
+    case 'session_completed':
+      if (ev.session_id && document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+        const title = ev.is_error ? '对话执行出错' : '对话已完成';
+        const body = (ev.name || ('会话 ' + String(ev.session_id).slice(0, 8))) + (ev.project ? ' · ' + ev.project : '');
+        const n = new Notification(title, { body, tag: 'done-' + ev.session_id });
+        n.onclick = () => { window.focus(); sendObj({ type: 'attach_session', session_id: ev.session_id }); n.close(); };
+      }
       break;
     case 'projects':
       S.projects = ev.items || [];

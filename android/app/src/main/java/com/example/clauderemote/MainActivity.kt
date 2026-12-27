@@ -1,7 +1,13 @@
 package com.example.clauderemote
 
 import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
@@ -63,6 +69,9 @@ class MainActivity : Activity() {
     private var currentToken = ""
     private var screen = "login"          // login | list | chat | settings
     private var activeSid = ""
+    private var initialAutoOpenPending = false
+    private var pendingOpenSid = ""       // 点击系统通知时待跳转的目标会话 ID
+    private var appInForeground = false
     private var activeKind = ""           // mirror | live | waiting | child | none
     private var waitingMode = false       // 桌面端刚 Rewind、还没发下一条消息：只读等待，桌面端继续后自动同步
     private var readonlyMode = false
@@ -93,11 +102,13 @@ class MainActivity : Activity() {
 
     // 会话列表 / 侧栏数据
     private var lastSessionsItems: JSONArray? = null
+    private var lastSessionDirs: JSONArray? = null
+    private var listDirsOnlyPhase = false
     private var lastSections: JSONArray? = null
     private var lastGroups: JSONArray? = null
     private var lastSessionsGroupBy = "savedEnvironment"
     private var projects: JSONArray? = null
-    private var drawerCollapsed = HashSet<String>()
+    private var drawerExpanded = HashSet<String>()   // 对话记录抽屉分组展开状态（默认全部折叠）
     private var listCollapsed = HashSet<String>()
     private var rowCollapsed = HashSet<String>()   // fork 父行展开状态（key = "k:" + sid；不在集合里 = 展开）
     private var showArchived = false
@@ -566,16 +577,92 @@ class MainActivity : Activity() {
         computeSizes()
         setContentView(buildUi())
         applySystemBars()
+        ensureNotificationChannel()
+        requestNotificationPermissionIfNeeded()
         val prefs = getSharedPreferences("conn", Context.MODE_PRIVATE)
         urlEdit.setText(prefs.getString("url", ""))
         tokenEdit.setText(prefs.getString("token", ""))
+        handleNotificationIntent(intent)
         // 上次连接过：直接尝试重连（免去每次打开 App 都手点）
         if (urlEdit.text.isNotEmpty() && tokenEdit.text.isNotEmpty() && intent?.getBooleanExtra("stay_list", false) != true) {
             if (savedInstanceState == null && !wantConnected) {
                 // 仅在首次启动且之前成功连接过时自动连（用共享偏好里的 last_ok 标记）
-                if (getSharedPreferences("conn", MODE_PRIVATE).getBoolean("last_ok", false)) startConnect()
+                if (getSharedPreferences("conn", MODE_PRIVATE).getBoolean("last_ok", false) || pendingOpenSid.isNotEmpty()) startConnect()
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        appInForeground = true
+    }
+
+    override fun onPause() {
+        appInForeground = false
+        super.onPause()
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNotificationIntent(intent)
+    }
+
+    private fun handleNotificationIntent(intent: Intent?) {
+        val sid = intent?.getStringExtra("open_session_id")?.trim().orEmpty()
+        if (sid.isEmpty()) return
+        intent?.removeExtra("open_session_id")
+        pendingOpenSid = sid
+        initialAutoOpenPending = false
+        if (authed) {
+            val target = pendingOpenSid
+            pendingOpenSid = ""
+            send(JSONObject().put("type", "attach_session").put("session_id", target))
+        } else if (!wantConnected && urlEdit.text.isNotEmpty() && tokenEdit.text.isNotEmpty()) {
+            startConnect()
+        }
+    }
+
+    private fun ensureNotificationChannel() {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val ch = NotificationChannel("session_completed", "对话完成提醒", NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "当正在运行的 Claude 会话完成时发送提醒，点击可直达该对话"
+        }
+        nm.createNotificationChannel(ch)
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 4201)
+            }
+        }
+    }
+
+    private fun showSessionCompletedNotification(sid: String, name: String, project: String, isError: Boolean) {
+        if (sid.isEmpty()) return
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        ensureNotificationChannel()
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            action = "com.example.clauderemote.OPEN_SESSION"
+            putExtra("open_session_id", sid)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pi = PendingIntent.getActivity(this, sid.hashCode(), openIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+        val title = if (isError) "对话执行出错" else "对话已完成"
+        val label = name.ifEmpty { "会话 ${sid.take(8)}" }
+        val body = if (project.isNotEmpty()) "$label · $project" else label
+        val notif = Notification.Builder(this, "session_completed")
+            .setSmallIcon(R.drawable.ic_spark)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .setCategory(Notification.CATEGORY_MESSAGE)
+            .setShowWhen(true)
+            .build()
+        nm.notify(sid.hashCode(), notif)
     }
 
     /** 尺寸随屏幕方向重算：竖屏手机下 listW = 屏宽 - 8dp、chatW = 屏宽；宽屏（平板/横屏）仍居中限宽。 */
@@ -1387,40 +1474,46 @@ class MainActivity : Activity() {
 
     private fun renderDrawer() {
         val box = drawerSessions ?: return
-        renderGroupedSessions(box, drawerCollapsed, inDrawer = true)
+        renderGroupedSessions(box, drawerExpanded, inDrawer = true)
     }
 
-    /** 把会话按桌面端分组渲染到 box：置顶 / 桌面端手建分组 / 未分组 / 已归档。 */
-    private fun renderGroupedSessions(box: LinearLayout, collapsed: HashSet<String>, inDrawer: Boolean) {
+    /** 把未归档会话按桌面端分组渲染到对话记录抽屉（默认全部折叠，不加载已归档对话）。 */
+    private fun renderGroupedSessions(box: LinearLayout, expanded: HashSet<String>, inDrawer: Boolean) {
         box.removeAllViews()
         val items = lastSessionsItems
         if (items == null || items.length() == 0) {
             box.addView(text("没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
             return
         }
-        // 按分组归类
+        // 过滤掉已归档对话，仅按分组归类活跃/历史对话
         val all = ArrayList<JSONObject>()
-        for (i in 0 until items.length()) all.add(items.getJSONObject(i))
-        val pinned = all.filter { it.optBoolean("pinned") && !it.optBoolean("archived") }
-        val archived = all.filter { it.optBoolean("archived") }
+        for (i in 0 until items.length()) {
+            val obj = items.getJSONObject(i)
+            if (!obj.optBoolean("archived")) all.add(obj)
+        }
+        if (all.isEmpty()) {
+            box.addView(text("没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
+            return
+        }
+        val pinned = all.filter { it.optBoolean("pinned") }
         val sections = ArrayList<Pair<String, String>>() // (group_id, name)
         val sec = lastSections
         if (sec != null) for (i in 0 until sec.length()) { val s = sec.getJSONObject(i); if (s.optString("kind") == "manual" && s.optString("name").isNotEmpty()) sections.add(s.optString("id") to s.optString("name")) }
         val grp = lastGroups
         if (sections.isEmpty() && grp != null) for (i in 0 until grp.length()) { val g = grp.getJSONObject(i); sections.add(g.optString("id") to g.optString("name")) }
         val groupedIds = sections.map { it.first }.toSet()
-        val ungrouped = all.filter { !it.optBoolean("archived") && !it.optBoolean("pinned") && (it.optString("group_id").isEmpty() || !groupedIds.contains(it.optString("group_id"))) }
+        val ungrouped = all.filter { !it.optBoolean("pinned") && (it.optString("group_id").isEmpty() || !groupedIds.contains(it.optString("group_id"))) }
 
         fun sorted(list: List<JSONObject>): List<JSONObject> = list.sortedWith(compareByDescending<JSONObject> { it.optBoolean("live") }.thenByDescending { it.optLong("updated_at", 0) })
-        fun addGroup(key: String, title: String, iconRes: Int, list: List<JSONObject>, count: Int = list.size, forceCollapsed: Boolean = false) {
-            if (list.isEmpty() && !forceCollapsed) return
-            val isCollapsed = collapsed.contains(key)
+        fun addGroup(key: String, title: String, iconRes: Int, list: List<JSONObject>, count: Int = list.size) {
+            if (list.isEmpty()) return
+            val isCollapsed = !expanded.contains(key)
             val head = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(8), dp(12), dp(8), dp(6))
                 isClickable = true; isFocusable = true
                 background = rippleBg(Color.TRANSPARENT, 8)
-                setOnClickListener { if (isCollapsed) collapsed.remove(key) else collapsed.add(key); if (inDrawer) renderDrawer() else renderSessions(lastSessionsItems) }
+                setOnClickListener { if (isCollapsed) expanded.add(key) else expanded.remove(key); if (inDrawer) renderDrawer() else renderSessions(lastSessionsItems) }
             }
             head.addView(icon(if (isCollapsed) R.drawable.ic_chevron_right else R.drawable.ic_chevron_down, 12, color(R.color.extra_muted)), lp(end = 4, width = 12, height = 12))
             head.addView(icon(iconRes, 13, if (key == "pinned") color(R.color.accent_bright) else color(R.color.muted)), lp(end = 6, width = 13, height = 13))
@@ -1436,7 +1529,7 @@ class MainActivity : Activity() {
 
         addGroup("pinned", "置顶", R.drawable.ic_pin, pinned)
         for ((gid, name) in sections) {
-            val list = all.filter { !it.optBoolean("archived") && !it.optBoolean("pinned") && it.optString("group_id") == gid }
+            val list = all.filter { !it.optBoolean("pinned") && it.optString("group_id") == gid }
             addGroup("g:" + gid, name, R.drawable.ic_folder, list)
         }
         val buckets = folderBuckets(ungrouped)
@@ -1446,7 +1539,6 @@ class MainActivity : Activity() {
         } else {
             addGroup("sessions", if (pinned.isEmpty() && sections.isEmpty()) "会话" else "未分组", R.drawable.ic_clock, ungrouped)
         }
-        if (archived.isNotEmpty()) addGroup("archived", "已归档", R.drawable.ic_archive, archived, forceCollapsed = true)
     }
 
     /** 某个会话的「⋯」操作菜单：重命名 / 置顶 / 归档 / 移动到分组 / Fork / 删除。 */
@@ -2546,8 +2638,17 @@ class MainActivity : Activity() {
     private fun showRowMenu(it: JSONObject) { showSessionMenu(it) }
 
     private fun goToList() {
-        send(JSONObject().put("type", "list_sessions"))
+        initialAutoOpenPending = false
+        listDirsOnlyPhase = true
         showScreen("list")
+        // 第一帧先只渲染目录名让页面立刻展示，下一帧再填充会话并在后台刷新完整列表
+        if (lastSessionsItems != null) renderSessions(lastSessionsItems, dirsOnly = true)
+        else if (lastSessionDirs != null) renderSessionDirs(lastSessionDirs)
+        sessionsBox.post {
+            listDirsOnlyPhase = false
+            if (screen == "list" && lastSessionsItems != null) renderSessions(lastSessionsItems)
+            if (authed) send(JSONObject().put("type", "list_sessions").put("staged", true))
+        }
     }
 
     /** 抽屉里的会话行点击：切到该会话并关闭抽屉（列表主界面直接走 attach）。 */
@@ -2656,6 +2757,24 @@ class MainActivity : Activity() {
         render(ev)
     }
 
+    /** 从会话列表中挑选一个正在运行的会话（优先 busy，其次最近活跃的 live 会话，排除已归档）。 */
+    private fun pickRunningSession(items: JSONArray?): JSONObject? {
+        if (items == null) return null
+        var best: JSONObject? = null
+        for (i in 0 until items.length()) {
+            val it = items.optJSONObject(i) ?: continue
+            if (it.optBoolean("archived") || !it.optBoolean("live")) continue
+            if (it.optString("session_id").isEmpty()) continue
+            if (best == null) { best = it; continue }
+            val bBusy = if (best.optString("status") == "busy") 1 else 0
+            val cBusy = if (it.optString("status") == "busy") 1 else 0
+            if (cBusy > bBusy || (cBusy == bBusy && it.optLong("updated_at", 0L) > best.optLong("updated_at", 0L))) {
+                best = it
+            }
+        }
+        return best
+    }
+
     private fun render(ev: JSONObject) {
         val evSeq = ev.optLong("seq", 0L)
         if (evSeq > lastEventSeq) lastEventSeq = evSeq
@@ -2679,32 +2798,82 @@ class MainActivity : Activity() {
                 // 断线重连后：若服务端当前活动会话就是本机正在看的会话，auth 阶段已自动下发 attached/history_delta，不再重复 attach
                 val activeOnServer = ev.optString("active", "")
                 when {
+                    pendingOpenSid.isNotEmpty() -> {
+                        val target = pendingOpenSid
+                        pendingOpenSid = ""
+                        initialAutoOpenPending = false
+                        send(JSONObject().put("type", "attach_session").put("session_id", target))
+                    }
                     screen == "chat" && activeSid.isNotEmpty() && activeOnServer != activeSid -> {
+                        initialAutoOpenPending = false
                         val req = JSONObject().put("type", "attach_session").put("session_id", activeSid)
                         if (sessionEpoch.isNotEmpty() && msgBox.childCount > 0) {
                             req.put("resume_sid", activeSid).put("resume_epoch", sessionEpoch).put("last_seq", lastEventSeq)
                         }
                         send(req)
                     }
-                    screen == "chat" && activeSid.isNotEmpty() -> { /* 等待服务端自动续接 */ }
-                    screen == "settings" -> renderSettings()
-                    else -> showScreen("list")
+                    screen == "chat" && activeSid.isNotEmpty() -> { initialAutoOpenPending = false /* 等待服务端自动续接 */ }
+                    screen == "settings" -> { initialAutoOpenPending = false; renderSettings() }
+                    screen == "login" -> {
+                        // 首次打开软件：若服务端已有活动会话则等待自动 attached；否则等 sessions 下发后自动加载一个正在跑的会话，没有再进会话列表
+                        initialAutoOpenPending = activeOnServer.isEmpty()
+                    }
+                    else -> { initialAutoOpenPending = false; showScreen("list") }
                 }
                 if (wasReconnect) main.postDelayed({ if (authed) send(JSONObject().put("type", "list_sessions")) }, 300)
+            }
+            "session_dirs" -> {
+                lastSessionDirs = ev.optJSONArray("dirs")
+                ev.optJSONArray("sections")?.let { lastSections = it }
+                ev.optJSONArray("groups")?.let { lastGroups = it }
+                lastSessionsGroupBy = ev.optString("sessions_group_by", lastSessionsGroupBy)
+                if (initialAutoOpenPending) {
+                    initialAutoOpenPending = false
+                    val runningSid = ev.optString("running_session_id", "")
+                    if (runningSid.isNotEmpty()) {
+                        send(JSONObject().put("type", "attach_session").put("session_id", runningSid))
+                    } else {
+                        showScreen("list")
+                        renderSessionDirs(lastSessionDirs)
+                    }
+                } else if (screen == "list" && lastSessionsItems == null) {
+                    renderSessionDirs(lastSessionDirs)
+                }
             }
             "sessions" -> {
                 lastSessionsItems = ev.optJSONArray("items")
                 ev.optJSONArray("sections")?.let { lastSections = it }
                 ev.optJSONArray("groups")?.let { lastGroups = it }
                 lastSessionsGroupBy = ev.optString("sessions_group_by", lastSessionsGroupBy)
-                if (screen == "list") renderSessions(lastSessionsItems)
+                if (initialAutoOpenPending) {
+                    initialAutoOpenPending = false
+                    val running = pickRunningSession(lastSessionsItems)
+                    if (running != null) {
+                        send(JSONObject().put("type", "attach_session").put("session_id", running.optString("session_id")))
+                    } else {
+                        showScreen("list")
+                    }
+                }
+                if (screen == "list" && !listDirsOnlyPhase) renderSessions(lastSessionsItems)
                 if (drawerScrim != null) renderDrawer()
+            }
+            "session_completed" -> {
+                val sid = ev.optString("session_id", "")
+                if (sid.isNotEmpty() && (!appInForeground || screen != "chat" || activeSid != sid)) {
+                    showSessionCompletedNotification(
+                        sid = sid,
+                        name = ev.optString("name", ""),
+                        project = ev.optString("project", ""),
+                        isError = ev.optBoolean("is_error", false),
+                    )
+                }
             }
             "projects" -> {
                 projects = ev.optJSONArray("items")
                 if (overlay != null && screen == "list") { /* 新建会话对话框打开时不需要重绘 */ }
             }
             "attached" -> {
+                initialAutoOpenPending = false
                 val prevSid = activeSid
                 val nextSid = ev.optString("session_id", "")
                 val sameSid = prevSid.isNotEmpty() && prevSid == nextSid
@@ -3766,9 +3935,53 @@ class MainActivity : Activity() {
         else -> R.drawable.ic_clock
     }
 
-    private fun renderSessions(items: JSONArray?) {
+    private fun dirIconRes(iconName: String): Int = when (iconName) {
+        "pin" -> R.drawable.ic_pin
+        "server" -> R.drawable.ic_server
+        "folder" -> R.drawable.ic_folder
+        "archive" -> R.drawable.ic_archive
+        else -> R.drawable.ic_clock
+    }
+
+    /** 首屏轻量目录骨架渲染：先只展示目录名，待后台 sessions 到达后再无缝填充各目录里的会话。 */
+    private fun renderSessionDirs(dirs: JSONArray?) {
         sessionsBox.removeAllViews()
-        if (items == null || items.length() == 0) {
+        if (dirs == null || dirs.length() == 0) {
+            sessionsBox.addView(text("加载中…", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
+            return
+        }
+        for (i in 0 until dirs.length()) {
+            val d = dirs.optJSONObject(i) ?: continue
+            val key = d.optString("key")
+            val title = d.optString("name")
+            if (key.isEmpty() || title.isEmpty()) continue
+            val accent = d.optBoolean("accent", false)
+            val isCollapsed = listCollapsed.contains(key)
+            val gh = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(6), dp(14), dp(6), dp(6))
+                background = rippleBg(Color.TRANSPARENT, 8)
+                isClickable = true; isFocusable = true
+                setOnClickListener { if (isCollapsed) listCollapsed.remove(key) else listCollapsed.add(key); renderSessionDirs(lastSessionDirs) }
+            }
+            gh.addView(icon(if (isCollapsed) R.drawable.ic_chevron_right else R.drawable.ic_chevron_down, 12, color(R.color.extra_muted)), lp(end = 4, width = 12, height = 12))
+            gh.addView(icon(dirIconRes(d.optString("icon")), 14, if (accent) color(R.color.accent_bright) else color(R.color.muted)), lp(end = 6, width = 14, height = 14))
+            gh.addView(closeable(text(title, 13f, color(R.color.muted), medium = true)))
+            gh.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+            gh.addView(closeable(text("…", 12f, color(R.color.extra_muted))))
+            sessionsBox.addView(gh, lp(width = -1))
+        }
+    }
+
+    private fun renderSessions(items: JSONArray?, dirsOnly: Boolean = false) {
+        sessionsBox.removeAllViews()
+        if (items == null) {
+            if (lastSessionDirs != null && lastSessionDirs!!.length() > 0) { renderSessionDirs(lastSessionDirs); return }
+            sessionsBox.addView(text("没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
+            return
+        }
+        if (items.length() == 0) {
             sessionsBox.addView(text("没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
             return
         }
@@ -3797,9 +4010,9 @@ class MainActivity : Activity() {
             gh.addView(icon(iconRes, 14, if (accent) color(R.color.accent_bright) else color(R.color.muted)), lp(end = 6, width = 14, height = 14))
             gh.addView(closeable(text(title, 13f, color(R.color.muted), medium = true)))
             gh.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-            gh.addView(closeable(text("$count", 12f, color(R.color.extra_muted))))
+            gh.addView(closeable(text(if (dirsOnly) "…" else "$count", 12f, color(R.color.extra_muted))))
             sessionsBox.addView(gh, lp(width = -1))
-            if (isCollapsed) return
+            if (dirsOnly || isCollapsed) return
             var animIdx = 0
             for (rt in threadRows(sorted(list))) {
                 val r = buildSessionRow(rt.item, rt.depth, rt.hasKids, rt.expanded) { if (rowCollapsed.contains(rt.toggleKey)) rowCollapsed.remove(rt.toggleKey) else rowCollapsed.add(rt.toggleKey); renderSessions(lastSessionsItems) }

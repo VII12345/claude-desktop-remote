@@ -1186,6 +1186,107 @@ function listProjects() {
   return { type: 'projects', items };
 }
 
+/** 轻量目录骨架：仅读取桌面端分组/预设目录/当前运行中会话与轻量元数据，不扫描 .jsonl 历史转录，供首屏秒出目录名。 */
+function sessionDirsPayload() {
+  const prefs = desktopPrefs();
+  const secInfo = sectionsInfo();
+  const dirs = [];
+  const added = new Set();
+  const pushDir = (d) => {
+    if (!d || !d.key || added.has(d.key)) return;
+    added.add(d.key);
+    dirs.push(d);
+  };
+
+  // 快速找出当前正在运行的会话（供首次打开软件时直接进入）
+  let runningSid = null;
+  let runningBestBusy = -1;
+  let runningBestAt = -1;
+  const lives = listLiveSessions();
+  for (const s of lives) {
+    const ov = overrideOf(s.sessionId);
+    const rec = desktopRecordForCli(s.sessionId);
+    const isArchived = ov.archived != null ? !!ov.archived : !!(rec && rec.isArchived);
+    if (isArchived || ov.deleted) continue;
+    const isBusy = s.status === 'busy' ? 1 : 0;
+    const at = s.updatedAt || s.startedAt || 0;
+    if (isBusy > runningBestBusy || (isBusy === runningBestBusy && at > runningBestAt)) {
+      runningSid = s.sessionId;
+      runningBestBusy = isBusy;
+      runningBestAt = at;
+    }
+  }
+  if (!runningSid && attachMode !== 'none' && attachMode !== 'waiting' && sessionInfo.session_id) {
+    runningSid = sessionInfo.session_id;
+  }
+
+  const store = desktopStore();
+  const hasPinned = (prefs.pinnedOrder && prefs.pinnedOrder.length > 0) ||
+    store.records.some((r) => {
+      const cli = r.cli ? (rewindLeafOf(r) || r.cli) : '';
+      const ov = overrideOf(cli || r.id);
+      if (ov.deleted) return false;
+      const arch = ov.archived != null ? !!ov.archived : !!r.isArchived;
+      const pin = ov.pinned != null ? !!ov.pinned : !!r.isStarred;
+      return pin && !arch;
+    });
+  if (hasPinned) pushDir({ key: 'pinned', name: '置顶', icon: 'pin', accent: true });
+
+  const manualSections = secInfo.sections.filter((s) => s.kind === 'manual' && s.name);
+  const srcGroups = manualSections.length ? manualSections : (secInfo.groups || []);
+  const groupedIds = new Set(srcGroups.map((g) => g.id));
+  for (const g of srcGroups) {
+    pushDir({ key: 'g:' + g.id, name: g.name, icon: 'folder' });
+  }
+
+  if (secInfo.sessions_group_by === 'savedEnvironment') {
+    const buckets = new Map();
+    const addBucket = (fg) => {
+      const fk = fg.kind + ':' + fg.id;
+      if (!buckets.has(fk)) {
+        buckets.set(fk, {
+          key: 'f:' + fk,
+          name: fg.name,
+          icon: fg.kind === 'none' ? 'clock' : fg.kind === 'env' ? 'server' : 'folder',
+          kind: fg.kind,
+        });
+      }
+    };
+    for (const p of desktopPresets()) {
+      addBucket({ kind: 'env', id: p.id, name: p.name || baseNameOf(p.cwd) || p.id.slice(0, 8), wsl: !!p.wslDistro });
+    }
+    for (const s of lives) {
+      const envLabel = s._root && s._root.kind === 'wsl' ? ('WSL · ' + s._root.distro) : '';
+      addBucket(folderGroupInfo(desktopRecordForCli(s.sessionId), s.cwd, envLabel));
+    }
+    for (const r of store.records) {
+      const cli = r.cli ? (rewindLeafOf(r) || r.cli) : '';
+      const ov = overrideOf(cli || r.id);
+      if (ov.deleted) continue;
+      const arch = ov.archived != null ? !!ov.archived : !!r.isArchived;
+      const pin = ov.pinned != null ? !!ov.pinned : !!r.isStarred;
+      let gid = (prefs.assignments && prefs.assignments['code:' + r.id]) || '';
+      if (ov.group_id) gid = ov.group_id === '__none' ? '' : ov.group_id;
+      if (arch || pin || (gid && groupedIds.has(gid))) continue;
+      addBucket(folderGroupInfo(r, r.cwd || r.originCwd, r.distro ? ('WSL · ' + r.distro) : ''));
+    }
+    const order = { env: 0, folder: 1, none: 2 };
+    for (const b of [...buckets.values()].sort((a, c) => (order[a.kind] ?? 9) - (order[c.kind] ?? 9) || (a.name < c.name ? -1 : a.name > c.name ? 1 : 0))) {
+      pushDir({ key: b.key, name: b.name, icon: b.icon });
+    }
+  } else {
+    pushDir({ key: 'sessions', name: '未分组', icon: 'clock' });
+  }
+
+  return {
+    type: 'session_dirs',
+    dirs,
+    active: attachMode !== 'none' ? sessionInfo.session_id : null,
+    running_session_id: runningSid,
+    ...secInfo,
+  };
+}
+
 function sessionsPayload() {
   return { type: 'sessions', items: buildSessions(), active: attachMode !== 'none' ? sessionInfo.session_id : null, ...sectionsInfo() };
 }
@@ -1451,16 +1552,44 @@ function loadHistoryByAncestry(file) {
 // =====================================================================
 // 镜像模式：跟随桌面端正在运行的会话（只读）
 // =====================================================================
+const recentCompletedNotifs = new Map(); // sid -> timestamp
+function emitSessionCompleted(sid, name, project, isError = false) {
+  if (!sid) return;
+  const now = Date.now();
+  const prev = recentCompletedNotifs.get(sid) || 0;
+  if (now - prev < 5000) return;
+  recentCompletedNotifs.set(sid, now);
+  if (recentCompletedNotifs.size > 60) {
+    for (const [k, t] of recentCompletedNotifs) if (now - t > 60000) recentCompletedNotifs.delete(k);
+  }
+  const dm = desktopMetaFor(sid);
+  const title = name || (dm && dm.title) || (sid === sessionInfo.session_id ? sessionInfo.name : '') || ('会话 ' + String(sid).slice(0, 8));
+  const proj = project || (dm && dm.project) || (sid === sessionInfo.session_id ? baseNameOf(sessionInfo.cwd) : '') || '';
+  broadcast({
+    type: 'session_completed',
+    session_id: sid,
+    name: title,
+    project: proj,
+    is_error: !!isError,
+    at: now,
+  }, { store: false });
+}
+
 function applyDesktopStatus(s) {
   if (!mirror) return;
   let changed = false;
   const state = s.status === 'busy' ? 'busy' : 'ready';
-  if (state !== mirror.lastStatus) {
+  const prevStatus = mirror.lastStatus;
+  if (state !== prevStatus) {
     mirror.lastStatus = state;
     busy = state === 'busy';
     broadcast({ type: 'status', state });
-    if (!busy) { runningTools.clear(); callStarted.clear(); emitActivity(null); }
-    else if (!activity) {
+    if (!busy) {
+      runningTools.clear(); callStarted.clear(); emitActivity(null);
+      if (prevStatus === 'busy') {
+        emitSessionCompleted(mirror.sessionId, s.name || sessionInfo.name, baseNameOf(s.cwd || sessionInfo.cwd), false);
+      }
+    } else if (!activity) {
       // 注册表里的 statusUpdatedAt / promptedAt 只在桌面端状态切换时才刷新（长轮次中途压缩续跑时会停留在旧值），
       // 不可信；这里在刚变为 busy 时从当前时刻起算，随后转录里的 user / api-request 行会把起点校回消息时间。
       turnAnchor = Date.now();
@@ -2852,6 +2981,9 @@ function onCliMessage(m) {
         context_used: used, context_window: win,
       });
       broadcast({ type: 'status', state: 'ready' });
+      if (sessionInfo.session_id) {
+        emitSessionCompleted(sessionInfo.session_id, sessionInfo.name, baseNameOf(sessionInfo.cwd), !!m.is_error);
+      }
       broadcast(sessionsPayload(), { store: false });
       // 手机端新建 / Fork / 回退 / 编辑产生的会话，首轮落盘后自动经 claude://resume?session=<uuid> 导入桌面端侧栏
       if (attachMode === 'child' && !m.is_error && sessionInfo.session_id && (!childRoot || childRoot.kind === 'win')) {
@@ -3711,8 +3843,16 @@ const LIVE_HINT_MODE = '真同步模式下，权限模式由桌面端原会话�
 function handleClientMessage(ws, msg) {
   if (!msg || typeof msg !== 'object') return;
   switch (msg.type) {
+    case 'list_session_dirs':
+      sendTo(ws, sessionDirsPayload());
+      break;
     case 'list_sessions':
-      sendTo(ws, sessionsPayload());
+      if (msg.staged) {
+        sendTo(ws, sessionDirsPayload());
+        setImmediate(() => { if (ws.readyState === 1) sendTo(ws, sessionsPayload()); });
+      } else {
+        sendTo(ws, sessionsPayload());
+      }
       break;
     case 'attach_session': {
       const fopts = {};
@@ -4082,11 +4222,13 @@ wss.on('connection', (ws, req) => {
         log('客户端已认证, 当前在线', clients.size);
         const mi = modelsInfo();
         sendTo(ws, { type: 'hello', cwd: CWD, default_cwd: CWD, active: attachMode !== 'none' ? sessionInfo.session_id : null, busy, mode: attachMode, platform: process.platform, models: mi.models, efforts: mi.efforts, default_effort: mi.default_effort, default_model: mi.default_model });
-        sendTo(ws, sessionsPayload());
+        sendTo(ws, sessionDirsPayload());
         const skipAutoAttach = !!(msg.reconnect && typeof msg.screen === 'string' && msg.screen && msg.screen !== 'chat');
         if (attachMode !== 'none' && !skipAutoAttach) { // 服务端已有活动会话（重连或另一台设备正在使用）→ 直接进入或增量续接
           sendAttachedTo(ws, msg);
         }
+        // 后台再扫描并下发完整会话列表，避免阻塞首屏目录展示或秒进运行中会话
+        setImmediate(() => { if (ws.readyState === 1) sendTo(ws, sessionsPayload()); });
       } else {
         sendTo(ws, { type: 'auth_failed' });
         ws.close(4003, 'bad token');
@@ -4098,6 +4240,25 @@ wss.on('connection', (ws, req) => {
   ws.on('close', () => { clearTimeout(authTimer); clients.delete(ws); if (clients.size === 0) { releaseHookPendings('手机已断开'); killSideChild(); } });
   ws.on('error', () => { clearTimeout(authTimer); clients.delete(ws); if (clients.size === 0) { releaseHookPendings('手机已断开'); killSideChild(); } });
 });
+
+// 监听所有桌面端/终端活跃会话的状态：任意正在跑的会话从 busy 变为 idle（或退出）时，向在线客户端推送完成提醒
+let trackedBusySessions = new Map();
+setInterval(() => {
+  if (clients.size === 0) { trackedBusySessions.clear(); return; }
+  try {
+    const lives = listLiveSessions();
+    const nowBusy = new Map();
+    for (const s of lives) {
+      if (s.status === 'busy') nowBusy.set(s.sessionId, { name: s.name || '', cwd: s.cwd || '' });
+    }
+    for (const [sid, info] of trackedBusySessions) {
+      if (!nowBusy.has(sid)) {
+        emitSessionCompleted(sid, info.name, baseNameOf(info.cwd), false);
+      }
+    }
+    trackedBusySessions = nowBusy;
+  } catch {}
+}, 3000);
 
 function lanAddresses() {
   const out = [];
