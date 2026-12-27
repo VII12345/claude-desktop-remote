@@ -8,8 +8,9 @@
 - **底部信息胶囊**：项目 · 位置（本地 / WSL · Debian）· 当前分支 · 模型（点开可切模型 / 思考强度 / Ultracode）· 上下文用量百分比。
 - **新建对话可选项目**：列出最近的项目（带是否运行、WSL 标记、会话数），点一下填进目录。
 - **附件**：输入框左侧「＋」可拍照、选图片（可多选，自动压缩）、选任意文件，图片以 base64 直接作为 image 内容块发给 Claude。
+- **斜杠命令自动补全**：输入框以 `/` 开头时弹出命令面板（按前缀过滤，方向键 / Tab / Enter 选择），命令回显在历史里还原成 `/effort high` 这样的一行用户气泡（App 与网页都支持）。
 - **8 套 Material 3 主题**：默认「Google 深色」，另有 Google 浅色、Material 青翠、石墨蓝、锌灰、午夜蓝、Claude 暖橙、暖橙浅色（网页端 5 套）；界面带 Material 3 动效（按压反馈、淡入/滑入/弹层动画）与 edge-to-edge 系统栏，适配竖屏手机。
-- **桥接服务可装成 Claude Code 插件**（`plugin/`，v0.6.0 自包含：服务端、网页端与 `ws` 依赖都内置在插件里），**随 Claude 桌面端自动启停**（桌面端运行时拉起，桌面端关闭后同步退出），不需要手动开服务。
+- **桥接服务可装成 Claude Code 插件**（`plugin/`，v0.6.1 自包含：服务端、网页端与 `ws` 依赖都内置在插件里），**随 Claude 桌面端自动启停**（桌面端运行时拉起，桌面端关闭后同步退出），不需要手动开服务。
 
 ```
 安卓 App ──WebSocket──▶ 桥接服务 server.js（Windows / Debian / Linux / macOS 均可运行）
@@ -67,7 +68,7 @@
 [Releases](https://github.com/VII12345/claude-remote-control/releases) 页面提供两个资产：
 
 - `ClaudeRemote-demo.apk` — 安卓 App（debug 签名，Android 8.0+，仅用于试用），与 `dist/ClaudeRemote-demo.apk` 相同。
-- `ClaudeRemote-bridge-v0.6.0.zip` — 自包含插件包：`plugin/remote-bridge/` 内置桥接服务、网页端与 `ws` 依赖（无需 `npm install`），外加 `server/` 兼容入口与安装脚本。解压后在该目录运行 `node plugin/install.mjs --port 8787 --token 123456` 即可（见下文「桌面端插件」）。
+- `ClaudeRemote-bridge-v0.6.1.zip` — 自包含插件包：`plugin/remote-bridge/` 内置桥接服务、网页端与 `ws` 依赖（无需 `npm install`），外加 `server/` 兼容入口与安装脚本。解压后在该目录运行 `node plugin/install.mjs --port 8787 --token 123456` 即可（见下文「桌面端插件」）。
 
 仓库是私有的：下载 Release 资产需要登录有权限的 GitHub 账号。
 
@@ -76,6 +77,8 @@
 ### 会话列表与左侧抽屉
 
 - 会话按**桌面端侧栏分组**排列：`置顶` → 各手动分组（名字与顺序来自桌面端 `claude_desktop_config.json` 的 `dframe-code-sections` / `dframe-group-scopes`）→ `未分组` → `已归档`（默认折叠，列表右上角归档图标可切换显示）。
+- **组内按 `savedEnvironment` 分桶**（跟随桌面端 `sessions_group_by`）：服务端给每个会话下发 `folder_group`（`folder_key` / `folder_name` / `folder_kind` / `folder_wsl`）——桌面端记录带 `startedFromEnvironmentId`（或 cwd 命中已保存环境预设 `ccd-session-presets.json`）的归入「已保存环境」桶（标签 = 预设名）；其余按 git 仓库根目录归入文件夹桶（家目录显示 `~`，`scratch-workspaces` 等无目录会话归 `This computer`）。安卓与网页端在「未分组」段内按这个桶再分组，与桌面端侧栏一致。
+- **Fork 父子嵌套**：父行左侧有展开箭头（有 Fork 子行时才出现），子行缩进显示在父行下面（安卓每层 22dp），与桌面端侧栏一致；链式 Fork 按桌面端规则命名 `X (fork)` → `X (fork 2)` → `X (fork 3)`，同一父会话下兄弟不重名。嵌套关系来自服务端下发的 `forked_from`（手机 Fork 分支取 `branches.json` 的 `from` / `resumeSid`，桌面端原生 Fork 记录取 `forkedFromSessionId` / `spawnedFromSid`，`local_` 记录解析到它当前的 cli id）。手机 Fork 分支经 `claude://resume` 导入桌面端后，服务端会给桌面端记录补写 `forkedFromSessionId` 与同款「父标题 (fork)」标题（去掉 `titleSource`，与桌面端原生 Fork 记录同形）；巡检在 watchdog tick 与退出前会重试（桌面端只在启动时读会话记录），桌面端下次启动后这条分支同样嵌在父会话下。
 - 列表/抽屉里的分组标题可点击折叠；每行显示会话名、项目、思考强度、相对时间、运行状态、`WSL · Debian` 等环境标签。
 - 每行的「⋯」菜单：**重命名**（写进转录的 `custom-title` 并覆盖显示名）、**置顶/取消置顶**、**归档/取消归档**、**移动到分组**、**Fork 副本**（在手机/网页续接）、**删除会话**（只在本服务的 `~/.claude-remote/overrides.json` 里记为删除，不改桌面端文件）。
 - 对话页左上角菜单按钮打开抽屉，底部「＋ 新建对话」与列表/设置入口。
@@ -88,6 +91,7 @@
 - **连续工具调用合并成一行**：中间没有正文隔开的一串工具调用（比如一次回复里连跑 30 个 Bash/Edit）收成一个折叠组，只占一行——`N 次工具调用  Bash ×34 · Edit ×6 …`（有失败的调用会标红 `✗ N 处出错`）。点一下展开整组、看到组内每个工具一行；再点某个工具看它的「输入」「输出」（错误输出标红）。设置里「工具调用默认展开」打开后，组内工具默认展开输入/输出。只有单个工具时直接显示那一行，不套组。
 - **Markdown 渲染**：助手正文按 Markdown 显示——`#` 标题（分级放大加粗）、`**粗体**`、`*斜体*`、`~~删除线~~`、`` `行内代码` ``（等宽 + 底色）、``` 围栏代码块 ```（整行宽底色带、等宽、圆角）、有序/无序/任务列表（`- [ ]` / `- [x]`）、`>` 引用、`---` 分隔线、`|` 表格（表头加粗）、`[文字](url)` 链接（http(s) 用浏览器打开，本地路径点击复制到剪贴板）、裸 URL 自动识别。流式输出时实时渲染（节流重绘，回合结束再补一次完整渲染）。旁聊回答同样渲染。
 - 底部输入区：输入框（多行自适应）、`＋` 附件菜单、审批模式下拉（`default / auto / acceptEdits / plan / dontAsk / bypassPermissions`）、中断按钮、发送按钮。
+- **斜杠命令自动补全（`/`）**：输入框内容以 `/` 开头且还在输命令名（`/` + 字母数字及 `_:.-`，还没输入参数）时，输入框上方弹出命令面板——按前缀过滤、最多 12 项，每项显示命令名与中文说明（如 `/effort` → 调整思考强度），方向键上下选择，`Tab` / `Enter` / 点击填入 `/命令名 ` 并留在输入框等参数。命令表由服务端在 `attached` / `session` 里下发（`slash_commands` / `slash_enabled`）：手机子进程会话（续接副本 / Fork / 新会话）用 CLI `init` 每轮上报的真实命令表（`slash_commands` + `terminal_slash_commands`），没上报时退回内置常用命令表；真同步（可输入）下仍显示面板，但标注「斜杠命令不会在原会话执行」，只读镜像 / 等待态不显示面板。历史里的命令回显（转录中的 `<command-name>` / `<command-args>`）还原成 `/effort high` 这样一行用户气泡。
 - 输入框下方 **chips**：`项目`（打开文件面板）、`位置`（本地 / WSL · Debian，打开操作面板）、`分支`（打开 Git 面板）、`模型 effort`（弹出模型/思考强度/Ultracode 菜单）、`上下文 N%`（打开上下文面板）。上下文为实时值时显示 `N%`，估算值时带 `≈`。
 - **续接副本**条默认隐藏：只读镜像 / 真同步时不再占用输入框上方，可在 **设置 → 对话显示 → 显示「续接副本」条** 打开；Fork 入口在「⋯」面板与行菜单里。
 - **用户消息长按操作（Fork / 回退 / 编辑 / 复制）**：长按任意用户气泡弹出底部面板（网页端为悬停快捷按钮 + 右键 / 长按菜单）：
@@ -183,7 +187,7 @@
 
 ## 桌面端插件（随桌面端启动自动运行）
 
-`plugin/` 是一个标准的 Claude Code 插件市场：`plugin/.claude-plugin/marketplace.json` + 自包含插件 `remote-bridge`（`plugin/remote-bridge/`，v0.6.0）。插件内置桥接服务 `plugin/remote-bridge/server/server.js`（连同网页端与纯 JS `ws` 依赖都在插件目录里）、`SessionStart` hook 的 `scripts/ensure-server.mjs`，以及幂等注册 PermissionRequest hook 的逻辑。每次 Claude 桌面端 / CLI 开新会话时 `ensure-server.mjs` 运行：
+`plugin/` 是一个标准的 Claude Code 插件市场：`plugin/.claude-plugin/marketplace.json` + 自包含插件 `remote-bridge`（`plugin/remote-bridge/`，v0.6.1）。插件内置桥接服务 `plugin/remote-bridge/server/server.js`（连同网页端与纯 JS `ws` 依赖都在插件目录里）、`SessionStart` hook 的 `scripts/ensure-server.mjs`，以及幂等注册 PermissionRequest hook 的逻辑。每次 Claude 桌面端 / CLI 开新会话时 `ensure-server.mjs` 运行：
 
 - 首次运行自动初始化 `~/.claude-remote/config.json` 并往 `~/.claude/settings.json`（及运行中的 WSL）幂等注册 PermissionRequest HTTP hook；
 - 默认 `followDesktop: true`：只在检测到 Claude 桌面端在运行时才拉起桥接服务（`--follow-desktop`），桌面端关闭后服务同步退出；
@@ -197,7 +201,7 @@
 node plugin/install.mjs --port 8787 --token 123456
 ```
 
-或者从 [Releases](https://github.com/VII12345/claude-remote-control/releases) 下载 `ClaudeRemote-bridge-v0.6.0.zip`，解压后进入解压目录运行同一条命令（包内是自包含插件，不需要 `npm install`）。
+或者从 [Releases](https://github.com/VII12345/claude-remote-control/releases) 下载 `ClaudeRemote-bridge-v0.6.1.zip`，解压后进入解压目录运行同一条命令（包内是自包含插件，不需要 `npm install`）。
 
 安装脚本做三件事（都是幂等的）：
 
@@ -277,9 +281,11 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 
 ### WebSocket 协议速查
 
-客户端 → 服务端：`auth`、`list_sessions`、`list_projects`、`attach_session`、`fork_session`、`new_session {cwd, model, effort, ultracode, permission_mode, name}`、`user_message {text, attachments?}`、`message_action {op: fork|rewind|edit, message_id, text?}`、`permission_response`、`permission_release`、`interrupt`、`set_permission_mode`、`set_model`、`set_effort`、`set_ultracode`、`get_context_usage`、`get_git {cwd?}`、`list_files {path}`、`read_file {path}`、`sidechat_ask {request_id, question, history}`、`rename_session`、`pin_session`、`archive_session`、`move_session {session_id, group_id}`、`delete_session`、`ping`。
+客户端 → 服务端：`auth {token, resume_sid?, resume_epoch?, last_seq?, reconnect?, screen?}`、`list_sessions`、`list_projects`、`attach_session {session_id, fork?, resume_sid?, resume_epoch?, last_seq?}`、`fork_session`、`new_session {cwd, model, effort, ultracode, permission_mode, name}`、`user_message {text, attachments?}`、`message_action {op: fork|rewind|edit, message_id, text?}`、`permission_response`、`permission_release`、`interrupt`、`set_permission_mode`、`set_model`、`set_effort`、`set_ultracode`、`get_context_usage`、`get_git {cwd?}`、`list_files {path}`、`read_file {path}`、`sidechat_ask {request_id, question, history}`、`rename_session`、`pin_session`、`archive_session`、`move_session {session_id, group_id}`、`delete_session`、`ping`。
 
-服务端 → 客户端：`hello {cwd, default_cwd, active, busy, mode, platform, models, efforts, default_effort, default_model}`、`sessions {items, active, sections, groups}`、`projects {items}`、`attached {…, can_change_model, can_change_effort, can_toggle_ultracode}`、`history {items}`、`session`、`status`、`user {text, msg_id?, attachments?}`、`prefill {text}`、`delta`、`tool_use {id, name, summary, input}`、`tool_result {tool_use_id, is_error, preview, truncated, full}`、`permission_request`、`permission_resolved`、`turn_end {…, context_used, context_window}`、`context_usage`、`git`、`files`、`file`、`sidechat_reply`、`activity {active, kind: thinking|text|tool, label, since, elapsed_ms}`、`notice`。
+服务端 → 客户端：`hello {cwd, default_cwd, active, busy, mode, platform, models, efforts, default_effort, default_model}`、`sessions {items, active, sections, groups, sessions_group_by}`（item 带 `forked_from`、`folder_key / folder_name / folder_kind / folder_wsl`）、`projects {items}`、`attached {…, can_change_model, can_change_effort, can_toggle_ultracode, slash_commands, slash_enabled, epoch?, last_seq?, resume?, has_delta?}`、`history {items, epoch, last_seq, has_more, before_seq, remaining}`、`history_delta {session_id, epoch, items, last_seq}`、`history_more {session_id, items, has_more, before_seq, remaining}`、`session`、`status`、`user {text, msg_id?, attachments?}`、`prefill {text}`、`delta`、`tool_use {id, name, summary, input}`、`tool_result {tool_use_id, is_error, preview, truncated, full}`、`permission_request`、`permission_resolved`、`turn_end {…, context_used, context_window}`、`context_usage`、`git`、`files`、`file`、`sidechat_reply`、`activity {active, kind: thinking|text|tool, label, since, elapsed_ms}`、`notice`。
+
+**断线重连的增量续接**：服务端给每个转录维护 `epoch`（服务启动 id + 转录代号，`clearTranscript()` 换会话时递增）和事件 `seq`。客户端在 `auth` / `attach_session` 里带 `resume_sid` / `resume_epoch` / `last_seq`：`sid` 与服务端当前活动会话一致、`epoch` 相同、`last_seq` 不旧于 transcript 里最早的事件、且差量不超过历史页上限（220 条 / 1 MB）时，服务端回 `attached {resume: true, has_delta, last_seq}`（有差量时紧跟一条 `history_delta`），只补发错过的事件；任何一条不满足（服务重启、换过会话、差量太大、客户端没带游标）就退回全量 `attached {resume: false}` + `history`。重连时 `auth.reconnect = true` + `screen` 告诉服务端客户端之前在哪个界面：非对话页（列表 / 设置）重连不会被服务端的活动会话强行拉回对话；对话页且服务端活动会话就是本机正在看的会话时，`auth` 阶段直接续接，不再重复发 `attach_session`。
 
 ## 第二步：安卓端连接
 
@@ -291,7 +297,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
    - 普通工具：`允许` / `始终允许`（把本次 `permission_suggestions` 一并交给 CLI，后续同类操作不再询问）/ `拒绝`；真同步时多一个 `桌面端处理`（把这次审批交还桌面端原生弹窗）
    - `AskUserQuestion`：多问题用标签页切换，逐题点选选项或填写“其他回答”，再「提交回答」
    - `ExitPlanMode`：展示计划全文，`批准并开始执行` 后自动切到 `acceptEdits`
-6. 断线后 App 自动重连（0.5s 起、最长 2s 间隔），并自动回到原来的会话。
+6. 断线后 App 自动重连（0.5s 起、最长 2s 间隔），并自动回到原来的会话；重连走**增量续接**：在 `auth` / `attach_session` 里带 `resume_sid` / `resume_epoch` / `last_seq`，服务端 `epoch` 一致且差量在上限内时只补发 `history_delta`（错过的事件），否则退回全量 `attached` + `history`；同会话全量重载时先保留当前画面，等新 `history` 到达时再一次性替换（网络抖动不白屏），重连期间也不重复清空已有的 git / 上下文 chips。
 
 ### 设置界面（列表右上角 / 抽屉底部 ⚙）
 
@@ -368,6 +374,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
   - 桌面端原会话如果正在运行一个很长的工具调用（如长命令），中断只能中止模型生成，不能强杀正在执行的工具。
   - WSL 里的会话：需要 WSL 处于运行状态且 `wsl.exe` / `node` 可用；WSL 会话要重启一次才会加载新装的 PermissionRequest hook（否则审批只在桌面端弹出，手机端仍可看和发消息）；WSL 里如果只有某些用户装了 hook，以会话所属用户为准。
 - 只读镜像（找不到管道）不解析桌面端正在等待的权限气泡；需要手机审批请用真同步（需 hook）或 Fork 副本。
+- **斜杠命令**只在手机拉起的子进程会话（续接副本 / Fork / 新会话）里执行：cc-msg 管道只能注入普通用户消息，真同步下输入 `/` 仍会弹出补全面板作参考，但 `/compact`、`/model` 等命令不会在原会话里执行（要改模型 / 强度请用「Fork 并切换」或到桌面端操作）；只读镜像 / 等待态不弹出面板。
 - **桌面端 Rewind 同步**：桥接服务通过轮询 `~/.claude/sessions/<pid>.json`、桌面端会话记录（`priorCliSessionIds` / `rewindEdges` / `pendingRewindTo`）以及转录文件大小变化来发现桌面端回退并重新附着/裁剪历史。这套逻辑写了并做了单元级的路径检查（`desktopRecordForCli` / `currentCliOf` / `rewindLeafOf` / `pendingRewindOf` 在真实桌面端数据上可用）；等待态 → 自动跟随、等待态 Fork 副本、镜像等待等路径用合成数据（`remote-work/wait-repro*.mjs`，临时 HOME/LOCALAPPDATA）做过端到端脚本验证，但**没有在真实桌面端点击 Rewind 做端到端实测**（避免打断正在进行的桌面端会话）；若桌面端在回退后立即退出或长时间不发消息，手机端会停在「等待桌面端继续…」直到超时（15 分钟）后退出等待。**注意**：桌面端 Rewind 之后、还没发下一条消息的这段窗口里，不能用手机去 `--resume` 旧 cli id「续接」——旧 id 还是记录里的 `cliSessionId`，续接起来的新进程会把手机消息写进一个只属于手机的转录（桌面端看不到）。这正是本服务进入等待态而不拉起子进程的原因。桌面端原地 Rewind 如果只是追加新分支而不缩小文件，手机端会看到新内容追加在旧内容之后（历史不清空）。
 - 子代理（Task）内部的工具调用不单独展示（转录里 `isSidechain` 的行被跳过）；**历史回放不再只取最近 500 条**：按转录的对话树重放——从最后一条有效消息沿 `parentUuid` 走到根（压缩边界 `compact_boundary` 行改走 `logicalParentUuid`），把与链上消息共享 `message.id` 的并行兄弟行（同一轮的多个内容块）一并纳入，再补上这些行 `tool_use.id` 引用到的工具结果；上限 8000 条事件 / 32 MB（超限时从最旧的开始截）。实测当前长会话（约 10,600 行转录）回放出 3,200–3,300 条事件、9 个用户气泡、1,259 个工具调用（仅 1 个未配对的在跑工具结果），手机端能看到最早一轮起的全部用户消息。事件很多时手机端首次渲染要等几秒（先白屏再一次性铺开，不是丢消息）。转录里的压缩摘要（`isCompactSummary`）不再被当成用户气泡显示。
 - 新会话/续接会话默认以 `default` 权限模式启动，桌面端原来的 `auto` 等模式不会继承（可在手机切换）。

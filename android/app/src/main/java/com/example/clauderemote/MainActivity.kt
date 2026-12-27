@@ -4320,7 +4320,7 @@ class MainActivity : Activity() {
         // ---- 关于 ----
         body.addView(settingsCard("关于") { card ->
             val ab = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(12), dp(12), dp(12)) }
-            ab.addView(closeable(text("Claude 远程 v0.6.0", 15f, color(R.color.text), medium = true)))
+            ab.addView(closeable(text("Claude 远程 v0.6.1", 15f, color(R.color.text), medium = true)))
             ab.addView(closeable(text("手机端 → 桥接服务（server.js）→ Claude Code / Claude 桌面端。真同步：消息、审批、中断直接作用于桌面端原会话；续接副本由手机完全控制。", 12f, color(R.color.muted))), lp(top = 4))
             card.addView(ab, lp(width = -1))
         }, lp(bottom = 8, width = -1))
