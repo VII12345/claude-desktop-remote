@@ -91,10 +91,20 @@ class MainActivity : Activity() {
     private var lastSessionsItems: JSONArray? = null
     private var lastSections: JSONArray? = null
     private var lastGroups: JSONArray? = null
+    private var lastSessionsGroupBy = "savedEnvironment"
     private var projects: JSONArray? = null
     private var drawerCollapsed = HashSet<String>()
     private var listCollapsed = HashSet<String>()
+    private var rowCollapsed = HashSet<String>()   // fork 父行展开状态（key = "k:" + sid；不在集合里 = 展开）
     private var showArchived = false
+
+    // 斜杠命令（/）自动补全：会话 attached/session 里下发的命令表；slashEnabled = 当前会话由手机子进程控制（会执行 / 命令）
+    private var slashCommands: List<Pair<String, String>> = emptyList()
+    private var slashEnabled = false
+    private var slashPanel: LinearLayout? = null
+    private var slashItems: List<Pair<String, String>> = emptyList()
+    private var slashSel = 0
+    private var slashSuppressWatcher = false
 
     // 模型 / 思考强度 / 上下文等会话元信息
     private var models: JSONArray? = null
@@ -1092,6 +1102,14 @@ class MainActivity : Activity() {
         }
         footer.addView(attachScroll, LinearLayout.LayoutParams(-1, -2))
 
+        // / 斜杠命令补全列表（输入以 / 开头时显示在输入框上方）
+        slashPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(0, 0, 0, dp(8))
+        }
+        footer.addView(slashPanel, LinearLayout.LayoutParams(-1, -2))
+
         cbox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10), dp(12), dp(10), dp(8))
@@ -1114,6 +1132,25 @@ class MainActivity : Activity() {
             tintInput(this)
         }
         cbox.addView(input, LinearLayout.LayoutParams(-1, -2))
+        // 斜杠命令补全：输入内容以 / 开头时刷新列表；回车键在面板打开时先用于补全选中项
+        input.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (!slashSuppressWatcher) renderSlashPanel()
+            }
+        })
+        input.setOnKeyListener { _, keyCode, ev ->
+            if (ev.action == android.view.KeyEvent.ACTION_DOWN && slashPanelOpen()) {
+                val n = slashItems.size
+                when (keyCode) {
+                    android.view.KeyEvent.KEYCODE_DPAD_DOWN -> { slashSel = (slashSel + 1) % n; renderSlashPanel(); return@setOnKeyListener true }
+                    android.view.KeyEvent.KEYCODE_DPAD_UP -> { slashSel = (slashSel + n - 1) % n; renderSlashPanel(); return@setOnKeyListener true }
+                    android.view.KeyEvent.KEYCODE_ENTER, android.view.KeyEvent.KEYCODE_NUMPAD_ENTER -> { pickSlash(slashSel); return@setOnKeyListener true }
+                }
+            }
+            false
+        }
 
         val toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1386,7 +1423,9 @@ class MainActivity : Activity() {
             head.addView(closeable(text("$count", 12f, color(R.color.extra_muted))))
             box.addView(head, lp(width = -1))
             if (isCollapsed) return
-            for (it in sorted(list)) box.addView(buildSessionRow(it), lp(width = -1))
+            for (rt in threadRows(sorted(list))) {
+                box.addView(buildSessionRow(rt.item, rt.depth, rt.hasKids, rt.expanded) { if (rowCollapsed.contains(rt.toggleKey)) rowCollapsed.remove(rt.toggleKey) else rowCollapsed.add(rt.toggleKey); if (inDrawer) renderDrawer() else renderSessions(lastSessionsItems) }, lp(width = -1))
+            }
         }
 
         addGroup("pinned", "置顶", R.drawable.ic_pin, pinned)
@@ -1394,7 +1433,13 @@ class MainActivity : Activity() {
             val list = all.filter { !it.optBoolean("archived") && !it.optBoolean("pinned") && it.optString("group_id") == gid }
             addGroup("g:" + gid, name, R.drawable.ic_folder, list)
         }
-        addGroup("sessions", if (pinned.isEmpty() && sections.isEmpty()) "会话" else "未分组", R.drawable.ic_clock, ungrouped)
+        val buckets = folderBuckets(ungrouped)
+        if (buckets != null) {
+            if (buckets.size <= 1 && buckets[0].key.startsWith("none:")) addGroup("sessions", if (pinned.isEmpty() && sections.isEmpty()) "会话" else "未分组", R.drawable.ic_clock, ungrouped)
+            else for (b in buckets) addGroup("f:" + b.key, b.name, bucketIcon(b.key), b.list)
+        } else {
+            addGroup("sessions", if (pinned.isEmpty() && sections.isEmpty()) "会话" else "未分组", R.drawable.ic_clock, ungrouped)
+        }
         if (archived.isNotEmpty()) addGroup("archived", "已归档", R.drawable.ic_archive, archived, forceCollapsed = true)
     }
 
@@ -2403,9 +2448,73 @@ class MainActivity : Activity() {
         input.setText("")
         attachments.clear()
         renderAttachments()
+        hideSlashPanel()
         val msg = JSONObject().put("type", "user_message").put("text", t)
         if (att.length() > 0) msg.put("attachments", att)
         send(msg)
+    }
+
+    // ---------------------------------------------------------------- 斜杠命令（/）自动补全
+    /** 当前输入是不是「正在敲命令名」：以 / 开头、还没输入参数（没有空格/换行）。返回小写前缀；否则 null。 */
+    private fun slashQuery(): String? {
+        val v = input.text.toString()
+        if (!v.startsWith("/") || v.contains('\n')) return null
+        val m = Regex("^/([A-Za-z0-9_:.\\-]*)$").matchEntire(v) ?: return null
+        return m.groupValues[1].lowercase()
+    }
+    private fun slashPanelOpen(): Boolean = slashPanel?.visibility == View.VISIBLE && slashItems.isNotEmpty()
+    private fun hideSlashPanel() {
+        slashItems = emptyList(); slashSel = 0
+        slashPanel?.visibility = View.GONE
+        slashPanel?.removeAllViews()
+    }
+    /** 按输入内容刷新补全列表：命令名匹配当前前缀，最多 12 条；点击补全为「/命令 」并留在输入框等参数。 */
+    private fun renderSlashPanel() {
+        val panel = slashPanel ?: return
+        val q = slashQuery()
+        if (q == null || !writableMode || slashCommands.isEmpty()) { hideSlashPanel(); return }
+        val items = slashCommands.filter { it.first.lowercase().startsWith(q) }.take(12)
+        if (items.isEmpty()) { hideSlashPanel(); return }
+        slashItems = items
+        if (slashSel >= items.size) slashSel = 0
+        panel.removeAllViews()
+        panel.background = rounded(color(R.color.panel), 18, dp(1), color(R.color.border_accent))
+        panel.setPadding(dp(6), dp(6), dp(6), dp(6))
+        items.forEachIndexed { idx, (name, desc) ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(9), dp(10), dp(9))
+                background = rippleBg(if (idx == slashSel) color(R.color.surface2) else Color.TRANSPARENT, 10)
+                isClickable = true; isFocusable = true
+                setOnClickListener { pickSlash(idx) }
+            }
+            row.addView(closeable(text("/$name", 13.5f, color(R.color.text), medium = true)))
+            if (desc.isNotEmpty()) row.addView(closeable(text(desc, 12f, color(R.color.muted)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }), LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(8) })
+            panel.addView(row, LinearLayout.LayoutParams(-1, dp(38)))
+        }
+        if (!slashEnabled) {
+            panel.addView(closeable(text("真同步 / 只读模式下斜杠命令不会在原会话执行；Fork 副本或续接副本后可在这里使用", 11.5f, color(R.color.extra_muted)).apply { setPadding(dp(10), dp(4), dp(10), dp(4)) }), lp(width = -1))
+        }
+        panel.visibility = View.VISIBLE
+    }
+    private fun pickSlash(i: Int) {
+        val c = slashItems.getOrNull(i) ?: return
+        slashSuppressWatcher = true
+        input.setText("/" + c.first + " ")
+        input.setSelection(input.text.length)
+        slashSuppressWatcher = false
+        hideSlashPanel()
+        input.requestFocus()
+    }
+    private fun parseSlashCommands(arr: JSONArray?): List<Pair<String, String>> {
+        if (arr == null) return emptyList()
+        val out = ArrayList<Pair<String, String>>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val n = o.optString("name", "")
+            if (n.isNotEmpty()) out.add(n to o.optString("desc", ""))
+        }
+        return out
     }
 
     /** 点会话行的「⋯」：在列表里直接弹出操作菜单。 */
@@ -2550,6 +2659,7 @@ class MainActivity : Activity() {
                 lastSessionsItems = ev.optJSONArray("items")
                 ev.optJSONArray("sections")?.let { lastSections = it }
                 ev.optJSONArray("groups")?.let { lastGroups = it }
+                lastSessionsGroupBy = ev.optString("sessions_group_by", lastSessionsGroupBy)
                 if (screen == "list") renderSessions(lastSessionsItems)
                 if (drawerScrim != null) renderDrawer()
             }
@@ -2589,6 +2699,9 @@ class MainActivity : Activity() {
                 sessionGroupName = ev.optString("group_name", "")
                 currentGroupId = ev.optString("group_id", "")
                 sessionName = ""; sessionModel = ""; sessionModelName = ""; sessionEnv = ""; sessionCwd = ""
+                slashCommands = parseSlashCommands(ev.optJSONArray("slash_commands"))
+                slashEnabled = ev.optBoolean("slash_enabled", false)
+                hideSlashPanel()
                 applySessionMeta(ev.optString("name", ""), ev.optString("cwd", ""), ev.optString("model", ""), ev.optString("env", ""), ev.optString("model_name", ""))
                 if (sessionProject.isEmpty()) sessionProject = shortCwd(sessionCwd).substringAfterLast('/')
                 chipFolder?.text = sessionProject
@@ -2600,6 +2713,7 @@ class MainActivity : Activity() {
                     canSetMode = if (ev.has("can_set_mode")) ev.optBoolean("can_set_mode") else !ev.optBoolean("readonly", false),
                     waiting = ev.optBoolean("waiting", false) || activeKind == "waiting",
                 )
+                renderSlashPanel()
                 updateBusyUi(st)
                 val pending = ev.optJSONArray("pending")
                 if (pending != null) for (i in 0 until pending.length()) renderPermission(pending.getJSONObject(i))
@@ -2681,6 +2795,11 @@ class MainActivity : Activity() {
                 serverMode = pm.ifEmpty { "default" }
                 modeIndex = modes.indexOf(serverMode).coerceAtLeast(0)
                 updateModeLabel(serverMode)
+                if (ev.has("slash_commands")) {
+                    slashCommands = parseSlashCommands(ev.optJSONArray("slash_commands"))
+                    slashEnabled = ev.optBoolean("slash_enabled", false)
+                    renderSlashPanel()
+                }
             }
             "status" -> {
                 val st = ev.optString("state")
@@ -3511,6 +3630,53 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- 会话列表（按桌面端分组）
     /** 主列表：置顶 / 桌面端手建分组 / 未分组 / 已归档（归档默认折叠，顶栏按钮打开）。 */
+    /** 一组会话里按 fork 父子关系排成树：父行带展开箭头，子行缩进；父不在本组时子行按普通行显示。 */
+    private data class ThreadRow(val item: JSONObject, val depth: Int, val hasKids: Boolean, val expanded: Boolean, val toggleKey: String)
+    private fun threadRows(list: List<JSONObject>): List<ThreadRow> {
+        val ids = list.map { it.optString("session_id") }.toSet()
+        val children = HashMap<String, ArrayList<JSONObject>>()
+        for (x in list) {
+            val p = x.optString("forked_from", "")
+            if (p.isNotEmpty() && p != x.optString("session_id") && ids.contains(p)) children.getOrPut(p) { ArrayList() }.add(x)
+        }
+        val out = ArrayList<ThreadRow>()
+        fun walk(x: JSONObject, depth: Int) {
+            val kids = children[x.optString("session_id")] ?: emptyList()
+            val key = "k:" + x.optString("session_id")
+            val isC = kids.isNotEmpty() && rowCollapsed.contains(key)
+            out.add(ThreadRow(x, depth, kids.isNotEmpty(), kids.isNotEmpty() && !isC, key))
+            if (!isC) for (k in kids) walk(k, depth + 1)
+        }
+        for (x in list) {
+            val p = x.optString("forked_from", "")
+            if (p.isEmpty() || p == x.optString("session_id") || !ids.contains(p)) walk(x, 0)
+        }
+        return out
+    }
+
+    /** 把未归入手建分组的会话按桌面端 savedEnvironment 规则分桶（已保存环境 / 文件夹 / This computer）；不适用时返回 null 走「未分组」。 */
+    private data class FolderBucket(val key: String, val name: String, val list: List<JSONObject>)
+    private fun folderBuckets(list: List<JSONObject>): List<FolderBucket>? {
+        if (lastSessionsGroupBy != "savedEnvironment") return null
+        if (list.none { it.optString("folder_key").isNotEmpty() }) return null
+        val buckets = LinkedHashMap<String, FolderBucket>()
+        for (x in list) {
+            val fk = x.optString("folder_key", "none:default")
+            val fn = x.optString("folder_name", "This computer")
+            val cur = buckets[fk]
+            if (cur == null) buckets[fk] = FolderBucket(fk, fn, arrayListOf(x))
+            else (cur.list as ArrayList<JSONObject>).add(x)
+        }
+        val order = mapOf("env" to 0, "folder" to 1, "none" to 2)
+        return buckets.values.sortedWith(compareBy<FolderBucket> { order[it.key.substringBefore(':')] ?: 9 }.thenBy { it.name.lowercase() })
+    }
+
+    private fun bucketIcon(key: String): Int = when {
+        key.startsWith("env:") -> R.drawable.ic_server
+        key.startsWith("folder:") -> R.drawable.ic_folder
+        else -> R.drawable.ic_clock
+    }
+
     private fun renderSessions(items: JSONArray?) {
         sessionsBox.removeAllViews()
         if (items == null || items.length() == 0) {
@@ -3546,8 +3712,8 @@ class MainActivity : Activity() {
             sessionsBox.addView(gh, lp(width = -1))
             if (isCollapsed) return
             var animIdx = 0
-            for (it in sorted(list)) {
-                val r = buildSessionRow(it)
+            for (rt in threadRows(sorted(list))) {
+                val r = buildSessionRow(rt.item, rt.depth, rt.hasKids, rt.expanded) { if (rowCollapsed.contains(rt.toggleKey)) rowCollapsed.remove(rt.toggleKey) else rowCollapsed.add(rt.toggleKey); renderSessions(lastSessionsItems) }
                 sessionsBox.addView(r, lp(bottom = 4, width = -1))
                 if (animIdx < 12) fadeIn(r, 10f, delay = animIdx * 24L)
                 animIdx++
@@ -3558,12 +3724,17 @@ class MainActivity : Activity() {
             val list = all.filter { !it.optBoolean("archived") && !it.optBoolean("pinned") && it.optString("group_id") == gid }
             addGroup("g:" + gid, name, R.drawable.ic_folder, list)
         }
-        addGroup("sessions", "未分组", R.drawable.ic_clock, ungrouped)
+        val buckets = folderBuckets(ungrouped)
+        if (buckets != null) {
+            for (b in buckets) addGroup("f:" + b.key, b.name, bucketIcon(b.key), b.list)
+        } else {
+            addGroup("sessions", "未分组", R.drawable.ic_clock, ungrouped)
+        }
         if (archived.isNotEmpty() && showArchived) addGroup("archived", "已归档", R.drawable.ic_archive, archived, forceCollapsed = false)
         // 归档保持折叠，只有点顶栏归档按钮才展开（showArchived=true 时默认展开）
     }
 
-    private fun buildSessionRow(it: JSONObject): View {
+    private fun buildSessionRow(it: JSONObject, depth: Int = 0, hasKids: Boolean = false, expanded: Boolean = true, onToggle: (() -> Unit)? = null): View {
         val sid = it.optString("session_id")
         val owner = it.optString("owner", "history")
         val live = it.optBoolean("live", false)
@@ -3574,13 +3745,25 @@ class MainActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(12), dp(6), dp(12))
+            // fork 子行：左侧缩进让到父行展开箭头（26dp+2dp）之后，再按层级每层缩进 22dp，和桌面端侧栏的层级一致
+            val indentDp = if (depth > 0) 12 + 28 + depth * 22 else 12
+            setPadding(dp(indentDp), dp(12), dp(6), dp(12))
             background = if (isActive) rippleBg(tintAlpha(color(R.color.accent), 34), 18, dp(1), tintAlpha(color(R.color.accent), 90)) else rippleBg(color(R.color.panel), 18, dp(1), color(R.color.border))
             isClickable = true; isFocusable = true
             setOnClickListener {
                 if (drawerScrim != null) closeDrawer(instant = true)
                 send(JSONObject().put("type", "attach_session").put("session_id", sid))
             }
+        }
+        // 父行左侧的展开箭头（有 fork 子行才显示）
+        if (hasKids) {
+            val chev = FrameLayout(this).apply {
+                background = rippleCircle(Color.TRANSPARENT)
+                isClickable = true; isFocusable = true
+                setOnClickListener { onToggle?.invoke() }
+                addView(icon(if (expanded) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right, 14, color(R.color.muted)), FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER))
+            }
+            row.addView(chev, lp(end = 2, width = 26, height = 26))
         }
         // M3 圆角方形图标 + 在线角标
         val glyph = FrameLayout(this)

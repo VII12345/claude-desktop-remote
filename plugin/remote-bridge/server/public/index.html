@@ -342,6 +342,19 @@ try {
   }
   .sess:hover { background: var(--surface1); border-color: var(--border); }
   .sess.active { background: var(--accent-soft); border-color: var(--border-accent); }
+  /* fork 父子层级：父行左侧的展开箭头 + 子行缩进（与桌面端侧栏一致） */
+  .sess > .chev {
+    flex: none; width: 22px; height: 22px; margin-left: -4px; padding: 0; border: none; background: transparent;
+    color: var(--muted); display: grid; place-items: center; cursor: pointer; border-radius: 6px;
+  }
+  .sess > .chev:hover { background: var(--surface2); color: var(--fg); }
+  .sess > .chev svg { width: 13px; height: 13px; transition: transform .16s ease; }
+  .sess > .chev.collapsed svg { transform: rotate(-90deg); }
+  .sess.child { position: relative; }
+  .sess.child::before {
+    content: ""; position: absolute; left: 26px; top: 8px; bottom: 8px; width: 2px;
+    background: var(--border); border-radius: 2px;
+  }
   .sess .glyph {
     width: 36px; height: 36px; border-radius: 11px; background: var(--surface2); border: 1px solid var(--border);
     color: var(--muted); display: grid; place-items: center; flex: none; position: relative;
@@ -674,6 +687,18 @@ try {
     box-shadow: var(--shadow-md), var(--inner-hi); transition: border-color .16s, box-shadow .16s;
   }
   .cbox:focus-within { border-color: var(--border-focus); box-shadow: 0 0 0 3px var(--accent-ring), var(--shadow-md); }
+  /* / 斜杠命令补全面板（在输入框上方） */
+  #slashPanel {
+    display: flex; flex-direction: column; gap: 2px; max-height: 240px; overflow-y: auto;
+    background: var(--surface1); border: 1px solid var(--border-accent); border-radius: 14px;
+    padding: 5px; margin-bottom: 8px; box-shadow: var(--shadow-md, 0 6px 20px rgba(0,0,0,.28)); animation: rise .14s ease-out both;
+  }
+  #slashPanel.hidden { display: none; }
+  #slashPanel .sl-item { display: flex; align-items: baseline; gap: 8px; padding: 7px 10px; border-radius: 10px; cursor: pointer; }
+  #slashPanel .sl-item:hover, #slashPanel .sl-item.sel { background: var(--hover); }
+  #slashPanel .sl-name { font-weight: 600; font-size: 13.5px; color: var(--fg); white-space: nowrap; }
+  #slashPanel .sl-desc { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; min-width: 0; }
+  #slashPanel .sl-hint { font-size: 11.5px; color: var(--extra); padding: 4px 10px 2px; }
   .cbox textarea {
     width: 100%; resize: none; background: transparent; color: var(--fg); border: none; outline: none;
     font: inherit; font-size: var(--fs-msg); line-height: 1.48; min-height: 24px; max-height: 170px; padding: 0 4px;
@@ -1025,6 +1050,7 @@ try {
     <div id="composer">
       <div id="actbar" class="hidden"><span class="adots"><i></i><i></i><i></i></span><span id="actLabel"></span><span id="actElapsed"></span></div>
       <div id="attRow" class="hidden"></div>
+      <div id="slashPanel" class="hidden"></div>
       <div class="cbox">
         <textarea id="in" rows="1" placeholder="输入消息…（Enter 发送，Shift+Enter 换行）"></textarea>
         <div class="crow">
@@ -1138,8 +1164,8 @@ function renderSavedHostsLogin() {
 
 let ws = null, cur = null, attached = false, readonly = false, live = false, waiting = false, writable = true, activeSid = null, defaultCwd = '';
 let manualClose = false, reconnTimer = 0, reconnDelay = 800, authedOnce = false, currentConn = { url: '', token: '' };
-let S = { items: [], sections: [], groups: [], projects: [], models: [], efforts: ['low','medium','high','xhigh','max'], defaultEffort: 'high', defaultModel: '' };
-let M = { name: '', cwd: '', env: '', model: '', modelName: '', effort: '', ultracode: false, pinned: false, archived: false, project: '', groupId: '', groupName: '', canModel: false, canEffort: false, mode: 'none', busy: false };
+let S = { items: [], sections: [], groups: [], projects: [], models: [], efforts: ['low','medium','high','xhigh','max'], defaultEffort: 'high', defaultModel: '', sessionsGroupBy: 'savedEnvironment' };
+let M = { name: '', cwd: '', env: '', model: '', modelName: '', effort: '', ultracode: false, pinned: false, archived: false, project: '', groupId: '', groupName: '', canModel: false, canEffort: false, mode: 'none', busy: false, slash: [], slashEnabled: false };
 let GIT = null, FILES = null, FILEVIEW = null, CTX = null;
 let attachments = [];
 let sideHistory = [], sideBusy = false, sideSeq = 0, sideFresh = false;
@@ -1503,13 +1529,60 @@ function buildGroups(items) {
     const l = items.filter(x => !x.archived && !x.pinned && x.group_id === s.id);
     if (l.length) out.push({ key: 'g:' + s.id, name: s.name, icon: 'folder', items: sort(l) });
   }
-  if (ungrouped.length) out.push({ key: 'sessions', name: '未分组', icon: 'clock', items: sort(ungrouped) });
+  if (ungrouped.length) {
+    // 桌面端 sessions 区的 groupBy 是 savedEnvironment：按已保存环境 / 文件夹 / This computer 再分桶
+    if (S.sessionsGroupBy === 'savedEnvironment' && ungrouped.some(x => x.folder_key)) {
+      const buckets = new Map();
+      for (const x of ungrouped) {
+        const fk = x.folder_key || 'none:default', fn = x.folder_name || 'This computer', fkind = x.folder_kind || 'none';
+        if (!buckets.has(fk)) buckets.set(fk, { key: 'f:' + fk, name: fn, icon: fkind === 'none' ? 'clock' : fkind === 'env' ? 'server' : 'folder', kind: fkind, wsl: !!x.folder_wsl, items: [] });
+        buckets.get(fk).items.push(x);
+      }
+      const order = { env: 0, folder: 1, none: 2 };
+      for (const b of [...buckets.values()].sort((a, c) => (order[a.kind] ?? 9) - (order[c.kind] ?? 9) || (a.name < c.name ? -1 : a.name > c.name ? 1 : 0))) out.push({ ...b, items: sort(b.items) });
+    } else out.push({ key: 'sessions', name: '未分组', icon: 'clock', items: sort(ungrouped) });
+  }
   if (archived.length && showArchived) out.push({ key: 'archived', name: '已归档', icon: 'archive', items: sort(archived) });
   return out;
 }
-function sessionRow(it) {
+/** 组内按 fork 父子关系排成树：父行带 chevron，子行缩进；父不在本组时子行按普通行显示。 */
+function threadRows(list, collapsedSet, forceOpen) {
+  const ids = new Set(list.map(x => x.session_id));
+  const children = new Map();
+  for (const x of list) {
+    const p = x.forked_from && x.forked_from !== x.session_id && ids.has(x.forked_from) ? x.forked_from : '';
+    if (p) { if (!children.has(p)) children.set(p, []); children.get(p).push(x); }
+  }
+  const rows = [];
+  const walk = (it, depth) => {
+    const kids = children.get(it.session_id) || [];
+    const key = 'k:' + it.session_id;
+    const isC = kids.length > 0 && !forceOpen && collapsedSet.has(key);
+    rows.push({ item: it, depth, hasKids: kids.length > 0, expanded: kids.length > 0 && !isC, toggleKey: key });
+    if (!isC) for (const k of kids) walk(k, depth + 1);
+  };
+  for (const x of list) {
+    const p = x.forked_from && x.forked_from !== x.session_id && ids.has(x.forked_from) ? x.forked_from : '';
+    if (!p) walk(x, 0);
+  }
+  return rows;
+}
+function sessionRow(it, opt) {
+  const depth = (opt && opt.depth) || 0;
+  const hasKids = !!(opt && opt.hasKids);
+  const isExpanded = !!(opt && opt.expanded);
   const isLive = !!it.live, busy = it.status === 'busy', isRemote = it.owner === 'remote';
-  const row = el('div', 'sess' + (activeSid && activeSid === it.session_id ? ' active' : ''));
+  const row = el('div', 'sess' + (activeSid && activeSid === it.session_id ? ' active' : '') + (depth > 0 ? ' child' : ''));
+  if (depth > 0) row.style.paddingLeft = (10 + depth * 22) + 'px';
+  row.dataset.sid = it.session_id;
+  row.dataset.parentSid = it.forked_from || '';
+  if (hasKids) {
+    const chev = el('button', 'chev' + (isExpanded ? '' : ' collapsed'));
+    chev.type = 'button'; chev.title = isExpanded ? '收起 Fork 副本' : '展开 Fork 副本';
+    chev.innerHTML = ic('chev-d');
+    chev.onclick = e => { e.stopPropagation(); if (opt && opt.onToggle) opt.onToggle(); };
+    row.appendChild(chev);
+  }
   const glyph = el('div', 'glyph' + (busy ? ' busy' : isRemote ? ' remote' : ''));
   glyph.innerHTML = ic(isRemote || it.owner === 'desktop' ? 'spark' : isLive ? 'terminal' : 'clock');
   if (isLive) glyph.appendChild(el('span', 'badge' + (busy ? ' busy' : '')));
@@ -1552,7 +1625,13 @@ function renderInto(box, collapsedSet, redraw, query) {
     h.onclick = () => { if (isC) collapsedSet.delete(g.key); else collapsedSet.add(g.key); redraw(); };
     box.appendChild(h);
     if (isC) continue;
-    g.items.forEach((it, i) => { const r = sessionRow(it); r.style.animationDelay = Math.min(i * 14, 140) + 'ms'; box.appendChild(r); });
+    // fork 父子嵌套：父行可展开/收起，子行缩进显示在父行下面
+    const rows = threadRows(g.items, collapsedSet, forceOpen);
+    rows.forEach((rt, i) => {
+      const r = sessionRow(rt.item, { depth: rt.depth, hasKids: rt.hasKids, expanded: rt.expanded, onToggle: () => { if (collapsedSet.has(rt.toggleKey)) collapsedSet.delete(rt.toggleKey); else collapsedSet.add(rt.toggleKey); redraw(); } });
+      r.style.animationDelay = Math.min(i * 14, 140) + 'ms';
+      box.appendChild(r);
+    });
   }
 }
 function renderSessions() {
@@ -2120,7 +2199,9 @@ function applyAttached(ev) {
     name: ev.name || '', cwd: ev.cwd || '', env: ev.env || '', model: ev.model || '', modelName: ev.model_name || '', effort: ev.effort || '', ultracode: !!ev.ultracode,
     pinned: !!ev.pinned, archived: !!ev.archived, project: ev.project || '', groupId: ev.group_id || '', groupName: ev.group_name || '',
     canModel: !!ev.can_change_model, canEffort: !!ev.can_change_effort, canUltra: ev.can_toggle_ultracode != null ? !!ev.can_toggle_ultracode : !!ev.can_change_effort, mode: ev.mode || 'none', busy: !!ev.busy,
+    slash: Array.isArray(ev.slash_commands) ? ev.slash_commands : [], slashEnabled: !!ev.slash_enabled,
   };
+  hideSlashPanel();
   GIT = null; FILES = null; FILEVIEW = null; CTX = null;
   $('#msgs').textContent = ''; perms.clear(); nearBottom = true;
   updateActivity(null);
@@ -2162,7 +2243,7 @@ function render(ev, replay) {
       else show('#listView');
       break;
     case 'sessions':
-      S.items = ev.items || []; S.sections = ev.sections || []; S.groups = ev.groups || [];
+      S.items = ev.items || []; S.sections = ev.sections || []; S.groups = ev.groups || []; S.sessionsGroupBy = ev.sessions_group_by || 'savedEnvironment';
       renderSessions();
       break;
     case 'projects':
@@ -2207,6 +2288,7 @@ function render(ev, replay) {
       if (ev.hasOwnProperty('effort')) M.effort = ev.effort || '';
       if (ev.hasOwnProperty('ultracode')) M.ultracode = !!ev.ultracode;
       if (ev.permission_mode) $('#mode').value = ev.permission_mode;
+      if (Array.isArray(ev.slash_commands)) { M.slash = ev.slash_commands; M.slashEnabled = !!ev.slash_enabled; renderSlashPanel(); }
       updateHeader();
       break;
     case 'status':
@@ -2393,15 +2475,60 @@ $('#listSearchClear').onclick = () => { listFilter = ''; $('#listSearch').value 
 
 function send() {
   const t = $('#in').value.trim(); if ((!t && !attachments.length) || !ws || ws.readyState !== 1) return;
+  if (t.startsWith('/') && slashEnabledNow()) {
+    // 斜杠命令直接送出：CLI 子进程会执行（cmd 后的参数一起作为一条 user 消息）
+    hideSlashPanel();
+  }
   if (!writable) { sys(waiting ? '等待桌面端继续：桌面端发出下一条消息后自动同步；或点右上「⋯」→ Fork 副本 后在网页输入' : '当前会话只读：点右上「⋯」→ Fork 副本 后在网页输入'); return; }
   const msg = { type: 'user_message', text: t };
   if (attachments.length) msg.attachments = attachments.map(a => ({ kind: a.kind, name: a.name, mime: a.mime, data: a.data }));
   sendObj(msg); $('#in').value = ''; attachments = []; renderAttachments(); autoGrow();
 }
 function autoGrow() { const t = $('#in'); t.style.height = 'auto'; t.style.height = Math.min(170, t.scrollHeight) + 'px'; }
+/* ---- 斜杠命令自动补全：输入以 / 开头时在输入框上方列出 CLI 命令，方向键/点击选择，Tab 或 Enter 补全后再按 Enter 发送 ---- */
+let slashSel = 0, slashItems = [];
+function slashEnabledNow() { return !!(M && M.slashEnabled && !waiting && !readonly); }
+function hideSlashPanel() { const p = $('#slashPanel'); if (p) { p.classList.add('hidden'); p.textContent = ''; } slashItems = []; slashSel = 0; }
+function slashQuery() {
+  const v = $('#in').value;
+  if (!v.startsWith('/') || v.includes('\n')) return '';
+  // 只补全命令名本身（还没输入参数的空格前）
+  const m = v.match(/^\/([A-Za-z0-9_:.-]*)$/);
+  if (!m) return null;
+  return m[1].toLowerCase();
+}
+function renderSlashPanel() {
+  const p = $('#slashPanel'); if (!p) return;
+  const q = slashQuery();
+  if (q === null || !writable || !M.slash || !M.slash.length) { hideSlashPanel(); return; }
+  slashItems = M.slash.filter(c => c.name.toLowerCase().startsWith(q)).slice(0, 12);
+  if (!slashItems.length) { hideSlashPanel(); return; }
+  if (slashSel >= slashItems.length) slashSel = 0;
+  p.textContent = '';
+  slashItems.forEach((c, i) => {
+    const r = el('div', 'sl-item' + (i === slashSel ? ' sel' : ''));
+    r.innerHTML = `<span class="sl-name">/${esc(c.name)}</span><span class="sl-desc">${esc(c.desc || '')}</span>`;
+    r.onmousedown = e => { e.preventDefault(); pickSlash(i); };
+    p.appendChild(r);
+  });
+  if (!M.slashEnabled) { const h = el('div', 'sl-hint', '真同步 / 只读模式下斜杠命令不会在原会话执行；点「Fork 副本」或续接副本后可在这里使用'); p.appendChild(h); }
+  p.classList.remove('hidden');
+}
+function pickSlash(i) {
+  const c = slashItems[i]; if (!c) return;
+  $('#in').value = '/' + c.name + ' '; autoGrow(); hideSlashPanel(); $('#in').focus();
+}
 $('#send').onclick = send;
-$('#in').oninput = autoGrow;
-$('#in').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } };
+$('#in').oninput = () => { autoGrow(); renderSlashPanel(); };
+$('#in').onkeydown = e => {
+  if (e.isComposing) return;
+  const panelOpen = slashItems.length && !$('#slashPanel').classList.contains('hidden');
+  if (panelOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+    e.preventDefault(); slashSel = (slashSel + (e.key === 'ArrowDown' ? 1 : -1) + slashItems.length) % slashItems.length; renderSlashPanel(); return;
+  }
+  if (panelOpen && e.key === 'Tab') { e.preventDefault(); pickSlash(slashSel); return; }
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); return; }
+};
 $('#mode').onchange = e => sendObj({ type: 'set_permission_mode', mode: e.target.value });
 $('#int').onclick = () => sendObj({ type: 'interrupt' });
 document.addEventListener('keydown', e => {
