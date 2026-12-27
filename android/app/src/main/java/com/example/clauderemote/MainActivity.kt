@@ -109,6 +109,7 @@ class MainActivity : Activity() {
     private var lastSessionsGroupBy = "savedEnvironment"
     private var projects: JSONArray? = null
     private var drawerExpanded = HashSet<String>()   // 对话记录抽屉分组展开状态（默认全部折叠）
+    private var drawerRunningCollapsed = false       // 对话记录抽屉顶部「运行中」栏折叠状态（默认展开）
     private var listCollapsed = HashSet<String>()
     private var rowCollapsed = HashSet<String>()   // fork 父行展开状态（key = "k:" + sid；不在集合里 = 展开）
     private var showArchived = false
@@ -1647,6 +1648,7 @@ class MainActivity : Activity() {
             box.addView(text(if (hasQuery) "没有匹配的会话" else "没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
             return
         }
+        val running = all.filter { it.optBoolean("live") && !it.optBoolean("archived") }
         val pinned = all.filter { it.optBoolean("pinned") && !it.optBoolean("archived") }
         val archived = if (hasQuery) all.filter { it.optBoolean("archived") } else emptyList()
         val sections = ArrayList<Pair<String, String>>() // (group_id, name)
@@ -1658,6 +1660,7 @@ class MainActivity : Activity() {
         val ungrouped = all.filter { !it.optBoolean("archived") && !it.optBoolean("pinned") && (it.optString("group_id").isEmpty() || !groupedIds.contains(it.optString("group_id"))) }
 
         fun sorted(list: List<JSONObject>): List<JSONObject> = list.sortedWith(compareByDescending<JSONObject> { it.optBoolean("live") }.thenByDescending { it.optLong("updated_at", 0) })
+        fun sortedRunning(list: List<JSONObject>): List<JSONObject> = list.sortedWith(compareByDescending<JSONObject> { it.optString("status") == "busy" }.thenByDescending { it.optLong("updated_at", 0) })
         fun addGroup(key: String, title: String, iconRes: Int, list: List<JSONObject>, count: Int = list.size) {
             if (list.isEmpty()) return
             val isCollapsed = !hasQuery && !expanded.contains(key)
@@ -1680,6 +1683,32 @@ class MainActivity : Activity() {
             }
         }
 
+        var runningSeparatorIdx = -1
+        if (running.isNotEmpty()) {
+            val isCollapsed = !hasQuery && drawerRunningCollapsed
+            val hasBusy = running.any { it.optString("status") == "busy" }
+            val head = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(10), dp(8), dp(6))
+                isClickable = true; isFocusable = true
+                background = rippleBg(Color.TRANSPARENT, 8)
+                setOnClickListener { drawerRunningCollapsed = !drawerRunningCollapsed; if (inDrawer) renderDrawer() else renderSessions(lastSessionsItems) }
+            }
+            head.addView(icon(if (isCollapsed) R.drawable.ic_chevron_right else R.drawable.ic_chevron_down, 12, color(R.color.dot_running)), lp(end = 6, width = 12, height = 12))
+            head.addView(View(this).apply { background = oval(if (hasBusy) color(R.color.dot_running) else color(R.color.dot_success)) }, lp(end = 6, width = 8, height = 8))
+            head.addView(closeable(text("运行中", 13f, color(R.color.dot_running), medium = true)))
+            head.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+            head.addView(closeable(text("${running.size}", 12f, color(R.color.dot_running), medium = true)))
+            box.addView(head, lp(width = -1))
+            if (!isCollapsed) {
+                for (rt in threadRows(sortedRunning(running))) {
+                    box.addView(buildSessionRow(rt.item, rt.depth, rt.hasKids, rt.expanded) { if (rowCollapsed.contains(rt.toggleKey)) rowCollapsed.remove(rt.toggleKey) else rowCollapsed.add(rt.toggleKey); if (inDrawer) renderDrawer() else renderSessions(lastSessionsItems) }, lp(bottom = 4, width = -1))
+                }
+            }
+            box.addView(divider(), lp(start = 6, end = 6, top = 6, bottom = 2, width = -1, height = 1))
+            runningSeparatorIdx = box.childCount - 1
+        }
+
         addGroup("pinned", "置顶", R.drawable.ic_pin, pinned)
         for ((gid, name) in sections) {
             val list = all.filter { !it.optBoolean("archived") && !it.optBoolean("pinned") && it.optString("group_id") == gid }
@@ -1693,6 +1722,8 @@ class MainActivity : Activity() {
             addGroup("sessions", if (pinned.isEmpty() && sections.isEmpty()) "会话" else "未分组", R.drawable.ic_clock, ungrouped)
         }
         if (archived.isNotEmpty()) addGroup("archived", "已归档", R.drawable.ic_archive, archived)
+        // 「运行中」后面没有其他分组时不画分隔线（与 Web 端 gIdx < groups.length - 1 一致）
+        if (runningSeparatorIdx == box.childCount - 1) box.removeViewAt(runningSeparatorIdx)
     }
 
     /** 某个会话的「⋯」操作菜单：重命名 / 置顶 / 归档 / 移动到分组 / Fork / 删除。 */
@@ -4113,6 +4144,7 @@ class MainActivity : Activity() {
     }
 
     private fun dirIconRes(iconName: String): Int = when (iconName) {
+        "spark" -> R.drawable.ic_spark
         "pin" -> R.drawable.ic_pin
         "server" -> R.drawable.ic_server
         "folder" -> R.drawable.ic_folder
@@ -4133,6 +4165,8 @@ class MainActivity : Activity() {
             val title = d.optString("name")
             if (key.isEmpty() || title.isEmpty()) continue
             val accent = d.optBoolean("accent", false)
+            val isRunning = d.optBoolean("running", false)
+            val isBusy = isRunning && d.optBoolean("busy", false)
             val isCollapsed = listCollapsed.contains(key)
             val gh = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -4142,11 +4176,15 @@ class MainActivity : Activity() {
                 isClickable = true; isFocusable = true
                 setOnClickListener { if (isCollapsed) listCollapsed.remove(key) else listCollapsed.add(key); renderSessionDirs(lastSessionDirs) }
             }
-            gh.addView(icon(if (isCollapsed) R.drawable.ic_chevron_right else R.drawable.ic_chevron_down, 12, color(R.color.extra_muted)), lp(end = 4, width = 12, height = 12))
-            gh.addView(icon(dirIconRes(d.optString("icon")), 14, if (accent) color(R.color.accent_bright) else color(R.color.muted)), lp(end = 6, width = 14, height = 14))
-            gh.addView(closeable(text(title, 13f, color(R.color.muted), medium = true)))
+            gh.addView(icon(if (isCollapsed) R.drawable.ic_chevron_right else R.drawable.ic_chevron_down, 12, if (isRunning) color(R.color.dot_running) else color(R.color.extra_muted)), lp(end = if (isRunning) 6 else 4, width = 12, height = 12))
+            if (isRunning) {
+                gh.addView(View(this).apply { background = oval(color(if (isBusy) R.color.dot_running else R.color.dot_success)) }, lp(end = 6, width = 8, height = 8))
+            } else {
+                gh.addView(icon(dirIconRes(d.optString("icon")), 14, if (accent) color(R.color.accent_bright) else color(R.color.muted)), lp(end = 6, width = 14, height = 14))
+            }
+            gh.addView(closeable(text(title, 13f, if (isRunning) color(R.color.dot_running) else color(R.color.muted), medium = true)))
             gh.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-            gh.addView(closeable(text("…", 12f, color(R.color.extra_muted))))
+            gh.addView(closeable(text("…", 12f, if (isRunning) color(R.color.dot_running) else color(R.color.extra_muted))))
             sessionsBox.addView(gh, lp(width = -1))
         }
     }
@@ -4171,6 +4209,7 @@ class MainActivity : Activity() {
             sessionsBox.addView(text(if (hasQuery) "没有匹配的会话" else "没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
             return
         }
+        val running = all.filter { it.optBoolean("live") && !it.optBoolean("archived") }
         val pinned = all.filter { it.optBoolean("pinned") && !it.optBoolean("archived") }
         val archived = all.filter { it.optBoolean("archived") }
         val sections = ArrayList<Pair<String, String>>()
@@ -4179,6 +4218,7 @@ class MainActivity : Activity() {
         val groupedIds = sections.map { it.first }.toSet()
         val ungrouped = all.filter { !it.optBoolean("archived") && !it.optBoolean("pinned") && (it.optString("group_id").isEmpty() || !groupedIds.contains(it.optString("group_id"))) }
         fun sorted(list: List<JSONObject>) = list.sortedWith(compareByDescending<JSONObject> { it.optBoolean("live") }.thenByDescending { it.optLong("updated_at", 0) })
+        fun sortedRunning(list: List<JSONObject>) = list.sortedWith(compareByDescending<JSONObject> { it.optString("status") == "busy" }.thenByDescending { it.optLong("updated_at", 0) })
         fun addGroup(key: String, title: String, iconRes: Int, list: List<JSONObject>, count: Int = list.size, forceCollapsed: Boolean = false, accent: Boolean = false) {
             if (list.isEmpty() && !forceCollapsed) return
             val isCollapsed = !hasQuery && listCollapsed.contains(key)
@@ -4205,6 +4245,36 @@ class MainActivity : Activity() {
                 animIdx++
             }
         }
+        var runningSeparatorIdx = -1
+        if (running.isNotEmpty()) {
+            val isCollapsed = !hasQuery && listCollapsed.contains("running")
+            val hasBusy = running.any { it.optString("status") == "busy" }
+            val gh = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(6), dp(10), dp(6), dp(6))
+                background = rippleBg(Color.TRANSPARENT, 8)
+                isClickable = true; isFocusable = true
+                setOnClickListener { if (isCollapsed) listCollapsed.remove("running") else listCollapsed.add("running"); renderSessions(lastSessionsItems) }
+            }
+            gh.addView(icon(if (isCollapsed) R.drawable.ic_chevron_right else R.drawable.ic_chevron_down, 12, color(R.color.dot_running)), lp(end = 6, width = 12, height = 12))
+            gh.addView(View(this).apply { background = oval(if (hasBusy) color(R.color.dot_running) else color(R.color.dot_success)) }, lp(end = 6, width = 8, height = 8))
+            gh.addView(closeable(text("运行中", 13f, color(R.color.dot_running), medium = true)))
+            gh.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+            gh.addView(closeable(text(if (dirsOnly) "…" else "${running.size}", 12f, color(R.color.dot_running), medium = true)))
+            sessionsBox.addView(gh, lp(width = -1))
+            if (!dirsOnly && !isCollapsed) {
+                var animIdx = 0
+                for (rt in threadRows(sortedRunning(running))) {
+                    val r = buildSessionRow(rt.item, rt.depth, rt.hasKids, rt.expanded) { if (rowCollapsed.contains(rt.toggleKey)) rowCollapsed.remove(rt.toggleKey) else rowCollapsed.add(rt.toggleKey); renderSessions(lastSessionsItems) }
+                    sessionsBox.addView(r, lp(bottom = 4, width = -1))
+                    if (animIdx < 12) fadeIn(r, 10f, delay = animIdx * 24L)
+                    animIdx++
+                }
+            }
+            sessionsBox.addView(divider(), lp(start = 6, end = 6, top = 6, bottom = 2, width = -1, height = 1))
+            runningSeparatorIdx = sessionsBox.childCount - 1
+        }
         addGroup("pinned", "置顶", R.drawable.ic_pin, pinned, accent = true)
         for ((gid, name) in sections) {
             val list = all.filter { !it.optBoolean("archived") && !it.optBoolean("pinned") && it.optString("group_id") == gid }
@@ -4218,6 +4288,7 @@ class MainActivity : Activity() {
         }
         if (archived.isNotEmpty() && includeArchived) addGroup("archived", "已归档", R.drawable.ic_archive, archived, forceCollapsed = false)
         // 归档平时折叠隐藏，点顶栏归档按钮或输入搜索词时自动显示
+        if (runningSeparatorIdx == sessionsBox.childCount - 1) sessionsBox.removeViewAt(runningSeparatorIdx)
     }
 
     private fun buildSessionRow(it: JSONObject, depth: Int = 0, hasKids: Boolean = false, expanded: Boolean = true, onToggle: (() -> Unit)? = null): View {

@@ -1230,6 +1230,12 @@ function sessionDirsPayload() {
       const pin = ov.pinned != null ? !!ov.pinned : !!r.isStarred;
       return pin && !arch;
     });
+  if (runningSid) {
+    // 与 buildSessions 的 status 口径一致：当前附着的会话以服务端 busy 为准，其余以桌面端注册表 status 为准
+    const attached = attachMode !== 'none' && attachMode !== 'waiting' && runningSid === sessionInfo.session_id;
+    const runningBusy = attached ? busy : runningBestBusy === 1;
+    pushDir({ key: 'running', name: '运行中', icon: 'spark', running: true, busy: runningBusy });
+  }
   if (hasPinned) pushDir({ key: 'pinned', name: '置顶', icon: 'pin', accent: true });
 
   const manualSections = secInfo.sections.filter((s) => s.kind === 'manual' && s.name);

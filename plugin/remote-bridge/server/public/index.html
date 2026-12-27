@@ -335,6 +335,18 @@ try {
     background: var(--surface2); border: 1px solid var(--border); border-radius: 999px;
     padding: 1px 7px; font-variant-numeric: tabular-nums;
   }
+  .group.running { color: var(--dot-run); }
+  .group.running:hover { color: var(--dot-run); }
+  .group.running .run-dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--dot-ok); flex: none;
+  }
+  .group.running.busy .run-dot {
+    background: var(--dot-run); animation: pulse 1.2s ease-in-out infinite;
+  }
+  .group.running .n {
+    color: var(--dot-run); background: var(--accent-soft); border-color: var(--border-accent);
+  }
+  .run-sep { height: 1px; background: var(--border); margin: 8px 6px 2px; opacity: .7; }
   .sess {
     display: flex; align-items: center; gap: 12px; padding: 10px 8px 10px 10px;
     border-radius: 13px; border: 1px solid transparent; cursor: pointer;
@@ -1635,6 +1647,7 @@ function filterItems(items, q) {
   );
 }
 function buildGroups(items, includeArchived = showArchived) {
+  const running = items.filter(x => x.live && !x.archived);
   const pinned = items.filter(x => x.pinned && !x.archived);
   const archived = includeArchived ? items.filter(x => x.archived) : [];
   const sections = S.sections.filter(s => s.kind === 'manual' && s.name);
@@ -1643,6 +1656,8 @@ function buildGroups(items, includeArchived = showArchived) {
   const ungrouped = items.filter(x => !x.archived && !x.pinned && (!x.group_id || !groupedIds.has(x.group_id)));
   const out = [];
   const sort = l => l.slice().sort((a, b) => (Number(b.live) - Number(a.live)) || ((b.updated_at || 0) - (a.updated_at || 0)));
+  const sortRunning = l => l.slice().sort((a, b) => (Number(b.status === 'busy') - Number(a.status === 'busy')) || ((b.updated_at || 0) - (a.updated_at || 0)));
+  if (running.length) out.push({ key: 'running', name: '运行中', icon: 'spark', running: true, hasBusy: running.some(x => x.status === 'busy'), items: sortRunning(running) });
   if (pinned.length) out.push({ key: 'pinned', name: '置顶', icon: 'pin', accent: true, items: sort(pinned) });
   for (const s of src) {
     const l = items.filter(x => !x.archived && !x.pinned && x.group_id === s.id);
@@ -1743,8 +1758,9 @@ function renderSessionDirs(box, dirs) {
   }
   for (const d of dirs) {
     const isC = collapsed.list.has(d.key);
-    const h = el('div', 'group' + (isC ? ' collapsed' : ''));
-    h.innerHTML = ic('chev-d', 'i chev') + ic(d.icon || 'folder') + `<span>${esc(d.name)}</span><span class="n">…</span>`;
+    const h = el('div', 'group' + (d.running ? ' running' + (d.busy ? ' busy' : '') : '') + (isC ? ' collapsed' : ''));
+    const lead = d.running ? '<span class="run-dot"></span>' : ic(d.icon || 'folder');
+    h.innerHTML = ic('chev-d', 'i chev') + lead + `<span>${esc(d.name)}</span><span class="n">…</span>`;
     if (d.accent) h.style.color = 'var(--accent-bright)';
     h.onclick = () => { if (isC) collapsed.list.delete(d.key); else collapsed.list.add(d.key); renderSessionDirs(box, dirs); };
     box.appendChild(h);
@@ -1784,26 +1800,31 @@ function renderInto(box, collapsedSet, redraw, query, opts) {
     box.appendChild(e); return;
   }
   const forceOpen = hasQuery;
-  for (const g of buildGroups(items, includeArchived)) {
-    const isC = !forceOpen && (defaultCollapsed ? !expandedSet.has(g.key) : collapsedSet.has(g.key));
-    const h = el('div', 'group' + (isC ? ' collapsed' : ''));
-    h.innerHTML = ic('chev-d', 'i chev') + ic(g.icon) + `<span>${esc(g.name)}</span><span class="n">${dirsOnly ? '…' : g.items.length}</span>`;
+  const groups = buildGroups(items, includeArchived);
+  groups.forEach((g, gIdx) => {
+    const openByDefault = !defaultCollapsed || !!g.running;
+    const isC = !forceOpen && (openByDefault ? collapsedSet.has(g.key) : !expandedSet.has(g.key));
+    const h = el('div', 'group' + (g.running ? ' running' + (g.hasBusy ? ' busy' : '') : '') + (isC ? ' collapsed' : ''));
+    const lead = g.running ? '<span class="run-dot"></span>' : ic(g.icon);
+    h.innerHTML = ic('chev-d', 'i chev') + lead + `<span>${esc(g.name)}</span><span class="n">${dirsOnly ? '…' : g.items.length}</span>`;
     if (g.accent) h.style.color = 'var(--accent-bright)';
     h.onclick = () => {
-      if (defaultCollapsed) { if (isC) expandedSet.add(g.key); else expandedSet.delete(g.key); }
-      else { if (isC) collapsedSet.delete(g.key); else collapsedSet.add(g.key); }
+      if (openByDefault) { if (isC) collapsedSet.delete(g.key); else collapsedSet.add(g.key); }
+      else { if (isC) expandedSet.add(g.key); else expandedSet.delete(g.key); }
       redraw();
     };
     box.appendChild(h);
-    if (dirsOnly || isC) continue;
-    // fork 父子嵌套：父行可展开/收起，子行缩进显示在父行下面
-    const rows = threadRows(g.items, collapsedSet, forceOpen);
-    rows.forEach((rt, i) => {
-      const r = sessionRow(rt.item, { depth: rt.depth, hasKids: rt.hasKids, expanded: rt.expanded, onToggle: () => { if (collapsedSet.has(rt.toggleKey)) collapsedSet.delete(rt.toggleKey); else collapsedSet.add(rt.toggleKey); redraw(); } });
-      r.style.animationDelay = Math.min(i * 14, 140) + 'ms';
-      box.appendChild(r);
-    });
-  }
+    if (!dirsOnly && !isC) {
+      // fork 父子嵌套：父行可展开/收起，子行缩进显示在父行下面
+      const rows = threadRows(g.items, collapsedSet, forceOpen);
+      rows.forEach((rt, i) => {
+        const r = sessionRow(rt.item, { depth: rt.depth, hasKids: rt.hasKids, expanded: rt.expanded, onToggle: () => { if (collapsedSet.has(rt.toggleKey)) collapsedSet.delete(rt.toggleKey); else collapsedSet.add(rt.toggleKey); redraw(); } });
+        r.style.animationDelay = Math.min(i * 14, 140) + 'ms';
+        box.appendChild(r);
+      });
+    }
+    if (g.running && gIdx < groups.length - 1) box.appendChild(el('div', 'run-sep'));
+  });
 }
 function renderSessions() {
   if (!listDirsOnlyPhase) renderInto($('#sessions'), collapsed.list, renderSessions, listFilter);
