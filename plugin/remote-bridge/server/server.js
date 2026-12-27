@@ -299,7 +299,7 @@ let transcriptBytes = 0;
 const SERVER_BOOT_ID = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
 let transcriptGen = 0;
 function transcriptEpoch() { return SERVER_BOOT_ID + ':' + transcriptGen; }
-function clearTranscript() { transcript = []; seq = 0; transcriptBytes = 0; transcriptGen++; }
+function clearTranscript() { transcript = []; seq = 0; transcriptBytes = 0; transcriptGen++; resetTurnPlan(); }
 function evSize(ev, n) { if (Object.prototype.hasOwnProperty.call(ev, '_sz')) ev._sz = n; else Object.defineProperty(ev, '_sz', { value: n, writable: true, enumerable: false }); }
 function evStartSeq(ev, n) { if (Object.prototype.hasOwnProperty.call(ev, '_startSeq')) ev._startSeq = n; else Object.defineProperty(ev, '_startSeq', { value: n, writable: true, enumerable: false }); }
 function trimTranscript() {
@@ -1362,6 +1362,112 @@ function addDesktopTurnUsage(id, u) {
   });
 }
 
+// ---------- 计划表（桌面端 pinned task list，由 mcp__ccd_turn__update_plan / wrap_up 维护） ----------
+// 桌面端把计划存在 CLI 进程内存里（转录里只有工具调用和结果）：这里按转录顺序重放 update_plan 的输入 + 成功结果，
+// 规则与桌面端 handler 一致：items 整体替换（最多 12 条、空内容跳过）；done/start 用 1 起始序号；advance 完成当前
+// in_progress 并启动下一个 pending；失败的调用不改状态（items 非法时桌面端会先把计划清空）。结果文本 "Plan shown/updated"
+// 是权威确认；裸 "Plan updated." 表示桌面端此刻没有计划（如进程重启后状态丢失），这里同样清空。
+const PLAN_MAX_STEPS = 12;
+const PLAN_TOOL_RE = /^mcp__ccd_(?:turn|tool)__update_plan$/;
+const WRAP_TOOL_RE = /^mcp__ccd_(?:turn|tool)__wrap_up$/;
+let turnPlan = null;                 // null | { intro, steps: [{content, status}], checked: ''|'current'|'all' }
+const pendingPlanCalls = new Map();  // tool_use_id -> { kind: 'plan'|'wrap' }
+function resetTurnPlan() { turnPlan = null; pendingPlanCalls.clear(); }
+function planCheckedStatus(s) {
+  if (!turnPlan) return s;
+  if (turnPlan.checked === 'all') return 'completed';
+  if (turnPlan.checked === 'current' && s === 'in_progress') return 'completed';
+  return s;
+}
+function planEvent() {
+  if (!turnPlan || !turnPlan.steps || !turnPlan.steps.length) return { type: 'plan', active: false };
+  return {
+    type: 'plan', active: true, intro: turnPlan.intro || '',
+    steps: turnPlan.steps.map((s) => ({ content: s.content, status: planCheckedStatus(s.status) })),
+  };
+}
+function planToolUse(name, id, input) {
+  if (!id) return;
+  const n = String(name || '');
+  const kind = PLAN_TOOL_RE.test(n) ? 'plan' : WRAP_TOOL_RE.test(n) ? 'wrap' : '';
+  if (!kind) return;
+  if (pendingPlanCalls.size > 200) pendingPlanCalls.clear();
+  pendingPlanCalls.set(id, { kind, input: input && typeof input === 'object' ? input : {} });
+}
+/** 规范化 items：与桌面端 he() 一致——content 必须是有效字符串（去空白后非空，超长截到 160），status 只认 completed/in_progress。 */
+function normalizePlanItems(items) {
+  const out = [];
+  for (const it of items) {
+    if (!it || typeof it !== 'object') continue;
+    if (typeof it.content !== 'string') continue;
+    const content = it.content.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 160);
+    if (!content) continue;
+    out.push({ content, status: it.status === 'completed' || it.status === 'in_progress' ? it.status : 'pending' });
+    if (out.length >= PLAN_MAX_STEPS) break;
+  }
+  return out;
+}
+function planStepNumber(v, len) { return typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= len; }
+/** 与桌面端 ra() 一致：done / start / advance 作用在状态序列上，返回新的 steps。 */
+function applyPlanMove(steps, input) {
+  const st = steps.map((s) => s.status);
+  if (Array.isArray(input.done)) for (const v of input.done) if (planStepNumber(v, st.length)) st[v - 1] = 'completed';
+  if (planStepNumber(input.start, st.length)) st[input.start - 1] = 'in_progress';
+  if (input.advance === true || input.advance === 'true') {
+    const cur = st.indexOf('in_progress');
+    if (cur >= 0) st[cur] = 'completed';
+    const next = st.indexOf('pending', cur + 1);
+    const r = next >= 0 ? next : st.indexOf('pending');
+    if (r >= 0) st[r] = 'in_progress';
+  }
+  return steps.map((s, i) => ({ content: s.content, status: st[i] }));
+}
+/** 工具结果落地：成功返回要广播的 plan 事件，否则 null。 */
+function planToolResult(id, text, isError) {
+  const pend = id && pendingPlanCalls.get(id);
+  if (!pend) return null;
+  pendingPlanCalls.delete(id);
+  const res = String(text || '');
+  if (pend.kind === 'wrap') {
+    if (isError || /^Not shown|^PreToolUse:|<tool_use_error>/i.test(res)) return null;
+    if (!turnPlan || !turnPlan.steps || turnPlan.checked === 'all') return null;
+    if (!turnPlan.steps.some((s) => s.status !== 'completed')) return null;
+    turnPlan.checked = 'all'; // wrap_up 收尾：桌面端把清单勾掉
+    return planEvent();
+  }
+  const input = pend.input;
+  if (/^Plan shown \(/.test(res)) {
+    const steps = normalizePlanItems(Array.isArray(input.items) ? input.items : []);
+    if (!steps.length) return null;
+    const intro = typeof input.intro === 'string' ? input.intro.replace(/\s+/g, ' ').trim().slice(0, 300) : '';
+    turnPlan = { intro, steps, checked: '' };
+    return planEvent();
+  }
+  if (/^Plan updated[:.]/.test(res)) {
+    if (/^Plan updated\.(?:\s|$)/.test(res)) { // 裸 "Plan updated."：桌面端没有 steps，清空
+      if (!turnPlan) return null;
+      turnPlan = null;
+      return planEvent();
+    }
+    if (!/^Plan updated: /.test(res) || !turnPlan || !turnPlan.steps) return null;
+    turnPlan = { intro: turnPlan.intro, steps: applyPlanMove(turnPlan.steps, input), checked: '' };
+    return planEvent();
+  }
+  if (input.items !== undefined && (/^items needs at least one step/.test(res) || /is turned off right now; write it as text instead/.test(res))) {
+    if (!turnPlan) return null; // 桌面端在校验 items 之前就清空了 steps
+    turnPlan = null;
+    return planEvent();
+  }
+  return null;
+}
+/** 一轮正常结束（end_turn / 子进程 result）：桌面端会把还在 in_progress 的那一步勾掉。 */
+function endTurnPlan() {
+  if (!turnPlan || !turnPlan.steps || turnPlan.checked) return null;
+  if (!turnPlan.steps.some((s) => s.status === 'in_progress')) return null;
+  turnPlan.checked = 'current';
+  return planEvent();
+}
+
 /** 把桌面端转录的一行转换成手机端事件（可能 0 个或多个）。 */
 function convertDesktopLine(j) {
   const out = [];
@@ -1408,6 +1514,8 @@ function convertDesktopLine(j) {
             }
             const text = flattenToolResult(b.content);
             out.push({ type: 'tool_result', tool_use_id: b.tool_use_id, is_error: !!b.is_error, preview: text.slice(0, 500), truncated: text.length > 500, full: text.slice(0, 4000) });
+            const pev = planToolResult(b.tool_use_id, text, !!b.is_error);
+            if (pev) out.push(pev);
           } else if (b.type === 'text' && humanOrigin) {
             const echo = commandEchoText(b.text || '');
             humanText += echo || stripSystemReminders(b.text || '');
@@ -1432,6 +1540,7 @@ function convertDesktopLine(j) {
               if (typeof mm === 'string' && mm) mirror.modeSwitches.set(b.id, mm);
             }
             const desc = (b.input && typeof b.input === 'object' && typeof b.input.description === 'string') ? b.input.description.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+            planToolUse(b.name, b.id, b.input);
             out.push({ type: 'tool_use', id: b.id, name: b.name, summary: summarizeInput(b.name, b.input), input: toolInputText(b.input), desc });
           }
         }
@@ -1451,6 +1560,8 @@ function convertDesktopLine(j) {
           cache_read_tokens: has ? acc.crTok : null,
           cache_write_tokens: has ? acc.cwTok : null,
         });
+        const pev = endTurnPlan();
+        if (pev) out.push(pev);
       }
       if (m.model && m.model !== '<synthetic>' && m.model !== sessionInfo.model) {
         sessionInfo.model = m.model;
@@ -1517,7 +1628,7 @@ function loadHistoryFromTranscript(file) {
     const l = line.trim();
     if (!l) continue;
     let j; try { j = JSON.parse(l); } catch { continue; }
-    for (const ev of convertDesktopLine(j)) { noteUserEvent(ev); record(ev); }
+    for (const ev of convertDesktopLine(j)) { if (ev.type === 'plan') continue; noteUserEvent(ev); record(ev); }
   }
 }
 
@@ -1585,7 +1696,7 @@ function loadHistoryByAncestry(file) {
   for (const j of ti.lines) {
     if (!j || j.isSidechain || typeof j.uuid !== 'string' || !j.uuid || !keep.has(j.uuid)) continue;
     const since = tsOfLine(j);
-    for (const ev of convertDesktopLine(j)) { noteUserEvent(ev); record(ev); trackLiveEvent(ev, since, true); n++; }
+    for (const ev of convertDesktopLine(j)) { if (ev.type === 'plan') continue; noteUserEvent(ev); record(ev); trackLiveEvent(ev, since, true); n++; }
   }
   return n;
 }
@@ -1719,7 +1830,7 @@ function loadHistoryAtCut(file, cut) {
   let n = 0;
   for (const j of kept) {
     const since = tsOfLine(j);
-    for (const ev of convertDesktopLine(j)) { noteUserEvent(ev); record(ev); trackLiveEvent(ev, since, true); n++; }
+    for (const ev of convertDesktopLine(j)) { if (ev.type === 'plan') continue; noteUserEvent(ev); record(ev); trackLiveEvent(ev, since, true); n++; }
   }
   return n;
 }
@@ -1769,6 +1880,7 @@ function applyTranscriptLine(j, silent) {
   }
   const q = !!silent;
   for (const ev of convertDesktopLine(j)) {
+    if (ev.type === 'plan') { if (!silent) broadcast(ev, { store: false }); continue; } // 计划表不进历史（attached.plan 给当前状态）
     noteUserEvent(ev);
     if (q) record(ev); else broadcast(ev);
     trackLiveEvent(ev, tsOfLine(j), q);
@@ -1787,7 +1899,7 @@ function rebuildMirrorHistory(m) {
     if (j.type === 'api-request') { const t = tsOfLine(j); if (!turnAnchor) turnAnchor = t; if (!runningTools.size) emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor }, true); continue; }
     if (j.isSidechain || typeof j.uuid !== 'string' || !j.uuid || !keep.has(j.uuid)) continue;
     const since = tsOfLine(j);
-    for (const ev of convertDesktopLine(j)) { noteUserEvent(ev); record(ev); trackLiveEvent(ev, since, true); }
+    for (const ev of convertDesktopLine(j)) { if (ev.type === 'plan') continue; noteUserEvent(ev); record(ev); trackLiveEvent(ev, since, true); }
   }
   for (const id of [...callStarted.keys()]) if (!runningTools.has(id)) callStarted.delete(id);
   return true;
@@ -2911,6 +3023,7 @@ function onCliMessage(m) {
       }
       for (const block of content) {
         if (block && block.type === 'tool_use') {
+          planToolUse(block.name, block.id, block.input);
           broadcast({ type: 'tool_use', id: block.id, name: block.name, summary: summarizeInput(block.name, block.input), input: toolInputText(block.input) });
           const desc = (block.input && typeof block.input === 'object' && typeof block.input.description === 'string') ? block.input.description : '';
           activityToolStart(block.id, block.name, block.input, desc, now);
@@ -2933,6 +3046,8 @@ function onCliMessage(m) {
           if (block && block.type === 'tool_result') {
             const text = flattenToolResult(block.content);
             broadcast({ type: 'tool_result', tool_use_id: block.tool_use_id, is_error: !!block.is_error, preview: text.slice(0, 500), truncated: text.length > 500, full: text.slice(0, 4000) });
+            const pev = planToolResult(block.tool_use_id, text, !!block.is_error);
+            if (pev) broadcast(pev, { store: false });
             activityToolEnd(block.tool_use_id, Date.now());
           }
         }
@@ -3035,6 +3150,7 @@ function onCliMessage(m) {
         num_turns: typeof m.num_turns === 'number' ? m.num_turns : null,
         context_used: used, context_window: win,
       });
+      if (!m.is_error) { const pev = endTurnPlan(); if (pev) broadcast(pev, { store: false }); }
       broadcast({ type: 'status', state: 'ready' });
       if (sessionInfo.session_id) {
         emitSessionCompleted(sessionInfo.session_id, sessionInfo.name, baseNameOf(sessionInfo.cwd), !!m.is_error);
@@ -3094,6 +3210,7 @@ function attachedPayload() {
     hook_installed: hookInstalled(mirror && mirror.root),
     cwd: sessionInfo.cwd, model: sessionInfo.model, model_name: displayModelName(sessionInfo.model), name: sessionInfo.name, env: sessionInfo.env || '',
     busy, permission_mode: sessionInfo.permission_mode,
+    plan: planEvent(), // 当前计划表（桌面端 pinned task list）；无计划时 active:false
     effort: sessionInfo.effort || '', ultracode: !!sessionInfo.ultracode,
     // / 斜杠命令自动补全：child 会话用 CLI init 带来的真实列表；其余模式给内置常用命令（只有 child 会执行）
     slash_commands: slashCommandsFor(sessionInfo), slash_enabled: attachMode === 'child',
@@ -4283,7 +4400,8 @@ wss.on('connection', (ws, req) => {
         authed = true; clearTimeout(authTimer); clients.add(ws);
         log('客户端已认证, 当前在线', clients.size);
         const mi = modelsInfo();
-        sendTo(ws, { type: 'hello', cwd: CWD, default_cwd: CWD, active: attachMode !== 'none' ? sessionInfo.session_id : null, busy, mode: attachMode, platform: process.platform, models: mi.models, efforts: mi.efforts, default_effort: mi.default_effort, default_model: mi.default_model });
+        // active 用空串而不是 null：安卓 org.json 的 optString 会把 JSON null 读成字符串 "null"（truthy），导致登录页误以为服务端已有活动会话、不再自动打开会话
+        sendTo(ws, { type: 'hello', cwd: CWD, default_cwd: CWD, active: attachMode !== 'none' ? sessionInfo.session_id : '', busy, mode: attachMode, platform: process.platform, models: mi.models, efforts: mi.efforts, default_effort: mi.default_effort, default_model: mi.default_model });
         sendTo(ws, sessionDirsPayload());
         const skipAutoAttach = !!(msg.reconnect && typeof msg.screen === 'string' && msg.screen && msg.screen !== 'chat');
         if (attachMode !== 'none' && !skipAutoAttach) { // 服务端已有活动会话（重连或另一台设备正在使用）→ 直接进入或增量续接

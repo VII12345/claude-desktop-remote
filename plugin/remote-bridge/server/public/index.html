@@ -579,6 +579,35 @@ try {
   .turnmeta svg { width: 13px; height: 13px; color: var(--accent-bright); opacity: .75; }
   .turnmeta::after { content: ""; flex: 1; height: 1px; background: linear-gradient(90deg, var(--border), transparent); margin-left: 4px; }
 
+  /* 计划表（桌面端 pinned task list）：贴在输入框上方，跟随 update_plan / wrap_up / 回合结束更新 */
+  #planCard {
+    margin: 0 4px 8px; border-radius: 16px; background: var(--surface1);
+    border: 1px solid var(--border); box-shadow: var(--shadow-sm); overflow: hidden;
+    animation: fadeIn .18s ease-out;
+  }
+  #planCard.hidden { display: none; }
+  #planHead {
+    display: flex; align-items: center; gap: 7px; width: 100%; padding: 8px 11px;
+    background: transparent; border: none; color: var(--fg); font: inherit; cursor: pointer; text-align: left;
+  }
+  #planHead .pico { width: 14px; height: 14px; color: var(--accent-bright); flex: none; }
+  #planTitle { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #planCount { flex: none; font-size: 11.5px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; padding: 1px 7px; border-radius: 999px; background: var(--surface2); }
+  #planCard.done #planCount { color: var(--ok); background: var(--ok-soft); }
+  #planHead .pchev { width: 13px; height: 13px; color: var(--extra); flex: none; transition: transform .16s; }
+  #planCard.collapsed #planHead .pchev { transform: rotate(-90deg); }
+  #planSteps { padding: 0 11px 9px; display: flex; flex-direction: column; gap: 4px; max-height: 34vh; overflow-y: auto; }
+  #planCard.collapsed #planSteps { display: none; }
+  .pstep { display: flex; align-items: flex-start; gap: 7px; font-size: 12.5px; line-height: 1.4; color: var(--muted); }
+  .pstep .pmark { width: 14px; height: 14px; flex: none; margin-top: 1px; display: grid; place-items: center; }
+  .pstep .pmark svg { width: 13px; height: 13px; }
+  .pstep .ptext { min-width: 0; overflow-wrap: anywhere; }
+  .pstep.completed { color: var(--extra); }
+  .pstep.completed .pmark { color: var(--ok); }
+  .pstep.in_progress { color: var(--fg); font-weight: 600; }
+  .pstep.in_progress .pmark::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent-bright); animation: pulse 1.2s ease-in-out infinite; }
+  .pstep.pending .pmark::before { content: ""; width: 9px; height: 9px; border-radius: 50%; border: 1.5px dashed var(--extra); }
+
   /* 活动状态行 */
   #actbar {
     display: inline-flex; align-items: center; gap: 8px; margin: 0 4px 7px; padding: 6px 12px;
@@ -1053,6 +1082,15 @@ try {
       <button id="scrollDownBtn" class="hidden" type="button"><svg class="i"><use href="#i-down"/></svg><span>回到底部</span></button>
     </div>
     <div id="composer">
+      <div id="planCard" class="hidden">
+        <button id="planHead" type="button" aria-expanded="true">
+          <svg class="i pico"><use href="#i-list"/></svg>
+          <span id="planTitle"></span>
+          <span id="planCount"></span>
+          <svg class="i pchev"><use href="#i-chev-d"/></svg>
+        </button>
+        <div id="planSteps"></div>
+      </div>
       <div id="actbar" class="hidden"><span class="adots"><i></i><i></i><i></i></span><span id="actLabel"></span><span id="actElapsed"></span></div>
       <div id="attRow" class="hidden"></div>
       <div id="slashPanel" class="hidden"></div>
@@ -1322,6 +1360,7 @@ function setChatLoading(on, title) {
     $('#meta').textContent = '正在加载对话…';
     endStream(); toolEls.clear(); lastToolKey = ''; toolGroup = null;
     $('#msgs').textContent = ''; perms.clear(); nearBottom = true;
+    applyPlan(null);
     if (el) el.classList.remove('hidden');
   } else if (el) {
     el.classList.add('hidden');
@@ -1335,6 +1374,36 @@ function setStatus(state) {
   if (st) st.textContent = busy ? '运行中' : state === 'ready' ? '已连接' : '离线';
 }
 let act = { on: false, base: 0, at: 0, timer: 0 };
+let PLAN = null, planOpen = true; // 计划表（桌面端 pinned task list）；planOpen = 折叠开关
+function applyPlan(ev) {
+  const card = $('#planCard'); if (!card) return;
+  const steps = ev && ev.active && Array.isArray(ev.steps) ? ev.steps.filter(s => s && typeof s.content === 'string') : [];
+  if (!steps.length) { PLAN = null; card.classList.add('hidden'); return; }
+  PLAN = { intro: typeof ev.intro === 'string' ? ev.intro : '', steps };
+  const done = steps.filter(s => s.status === 'completed').length;
+  const all = done === steps.length;
+  card.classList.remove('hidden');
+  card.classList.toggle('done', all);
+  card.classList.toggle('collapsed', !planOpen);
+  $('#planHead').setAttribute('aria-expanded', planOpen ? 'true' : 'false');
+  $('#planTitle').textContent = PLAN.intro || '计划';
+  $('#planCount').textContent = done + '/' + steps.length;
+  const box = $('#planSteps'); box.textContent = '';
+  for (const s of steps) {
+    const st = s.status === 'completed' || s.status === 'in_progress' ? s.status : 'pending';
+    const row = el('div', 'pstep ' + st);
+    const mark = el('span', 'pmark');
+    if (st === 'completed') mark.innerHTML = ic('check');
+    row.appendChild(mark);
+    row.appendChild(el('span', 'ptext', s.content));
+    box.appendChild(row);
+  }
+}
+$('#planHead').addEventListener('click', () => {
+  planOpen = !planOpen;
+  $('#planCard').classList.toggle('collapsed', !planOpen);
+  $('#planHead').setAttribute('aria-expanded', planOpen ? 'true' : 'false');
+});
 function fmtElapsed(ms) { const s = Math.max(0, Math.floor(ms / 1000)); return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's'; }
 function actPaint() { if (!act.on) return; $('#actElapsed').textContent = fmtElapsed(act.base + (performance.now() - act.at)); }
 function updateActivity(ev) {
@@ -2317,6 +2386,7 @@ function applyAttached(ev) {
     slash: Array.isArray(ev.slash_commands) ? ev.slash_commands : [], slashEnabled: !!ev.slash_enabled,
   };
   hideSlashPanel();
+  applyPlan(ev.plan); // 服务端随 attached 下发当前计划表（无计划时 active:false）
   if (isResume) {
     pendingFullClear = false;
     setChatLoading(false);
@@ -2619,6 +2689,7 @@ function render(ev, replay) {
       break;
     }
     case 'activity': updateActivity(ev); break;
+    case 'plan': applyPlan(ev); break;
     case 'attach_failed': setChatLoading(false); break;
     case 'notice': sys(ev.text); break;
     case 'auth_failed':

@@ -187,6 +187,14 @@ class MainActivity : Activity() {
             main.postDelayed(this, 1000L)
         }
     }
+    // 计划表（桌面端 pinned task list）：贴在活动状态行上方，随 plan 事件 / attached.plan 更新
+    private var planCard: LinearLayout? = null
+    private var planStepsBox: LinearLayout? = null
+    private var planTitle: TextView? = null
+    private var planCount: TextView? = null
+    private var planChev: ImageView? = null
+    private var planOpen = true
+    private var planPulse: android.animation.ObjectAnimator? = null
     // 历史批量回放期间暂停逐条自动滚动与入场动画，回放结束后滚一次
     private var bulkReplay = false
     private var msgTargetBox: LinearLayout? = null
@@ -1159,6 +1167,43 @@ class MainActivity : Activity() {
             setPadding(dp(8), dp(4), dp(8), dp(10))
         }
 
+        // 计划表（桌面端 pinned task list）：intro 标题 + 完成进度 + 步骤清单，点标题栏折叠
+        planCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(color(R.color.panel), 18, dp(1), color(R.color.border))
+            elevation = dpf(1f)
+            visibility = View.GONE
+        }
+        val planHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(10), dp(8))
+            background = rippleBg(Color.TRANSPARENT, 18)
+            isClickable = true; isFocusable = true
+            setOnClickListener {
+                planOpen = !planOpen
+                planStepsBox?.visibility = if (planOpen) View.VISIBLE else View.GONE
+                planChev?.animate()?.rotation(if (planOpen) 0f else 270f)?.setDuration(180)?.setInterpolator(m3Standard)?.start()
+            }
+        }
+        planHead.addView(icon(R.drawable.ic_list, 14, color(R.color.accent_bright)), lp(end = 7, width = 14, height = 14))
+        planTitle = closeable(text("计划", 12.5f, color(R.color.text), medium = true)).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        planHead.addView(planTitle, LinearLayout.LayoutParams(0, -2, 1f))
+        planCount = closeable(text("", 11.5f, color(R.color.muted), medium = true).apply {
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            background = rounded(color(R.color.surface2), 999)
+        })
+        planHead.addView(planCount, lp(start = 8, width = -2))
+        planChev = icon(R.drawable.ic_chevron_down, 13, color(R.color.extra_muted))
+        planHead.addView(planChev, lp(start = 6, width = 13, height = 13))
+        planCard!!.addView(planHead, lp(width = -1))
+        planStepsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, dp(12), dp(9))
+        }
+        planCard!!.addView(planStepsBox, lp(width = -1))
+        footer.addView(planCard, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+
         // M3 胶囊活动状态条：Thinking / 工具执行 + Google 风格三点波浪跳动动画
         activityRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1502,6 +1547,7 @@ class MainActivity : Activity() {
         if (::titleText.isInitialized) titleText.text = title.ifEmpty { "加载中…" }
         if (::meta.isInitialized) meta.text = "正在加载对话…"
         clearMessages()
+        hidePlan() // 切会话加载期间先收起上一个会话的计划表，新会话的 attached.plan 到达后再显示
         val lv = chatLoadingView ?: return
         lv.animate().cancel()
         lv.alpha = 0f
@@ -2911,7 +2957,8 @@ class MainActivity : Activity() {
                 updateBusyUi(st)
                 send(JSONObject().put("type", "list_projects"))
                 // 断线重连后：若服务端当前活动会话就是本机正在看的会话，auth 阶段已自动下发 attached/history_delta，不再重复 attach
-                val activeOnServer = ev.optString("active", "")
+                // 注意：org.json 的 optString 会把 JSON null 读成字符串 "null"，服务端没有活动会话时 hello.active 是 null，必须用 isNull 判断
+                val activeOnServer = if (ev.isNull("active")) "" else ev.optString("active", "")
                 when {
                     pendingOpenSid.isNotEmpty() -> {
                         val target = pendingOpenSid
@@ -3040,6 +3087,7 @@ class MainActivity : Activity() {
                 slashCommands = parseSlashCommands(ev.optJSONArray("slash_commands"))
                 slashEnabled = ev.optBoolean("slash_enabled", false)
                 hideSlashPanel()
+                applyPlan(ev.optJSONObject("plan")) // 服务端随 attached 下发当前计划表（无计划时 active:false）
                 applySessionMeta(ev.optString("name", ""), ev.optString("cwd", ""), ev.optString("model", ""), ev.optString("env", ""), ev.optString("model_name", ""))
                 if (sessionProject.isEmpty()) sessionProject = shortCwd(sessionCwd).substringAfterLast('/')
                 chipFolder?.text = sessionProject
@@ -3216,6 +3264,7 @@ class MainActivity : Activity() {
                 updateSideChatAnswer(rid)
             }
             "activity" -> handleActivity(ev)
+            "plan" -> applyPlan(ev)
             "notice" -> addSystem(ev.optString("text"))
         }
     }
@@ -5048,5 +5097,87 @@ class MainActivity : Activity() {
         }
         // 颜色：思考/正文用 muted，工具执行用 warn（橙色脉冲点）
         activityLabel?.setTextColor(if (kind == "tool") color(R.color.text) else color(R.color.muted))
+    }
+
+    // ---------------------------------------------------------------- 计划表（桌面端 pinned task list）
+    private fun hidePlan() {
+        try { planPulse?.cancel() } catch (_: Exception) {}
+        planPulse = null
+        val card = planCard ?: return
+        card.animate().cancel()
+        card.visibility = View.GONE
+        card.alpha = 1f
+        card.translationY = 0f
+    }
+
+    private fun applyPlan(ev: JSONObject?) {
+        val card = planCard ?: return
+        val arr = if (ev != null && ev.optBoolean("active", false)) ev.optJSONArray("steps") else null
+        if (arr == null || arr.length() == 0) { hidePlan(); return }
+        val steps = ArrayList<Pair<String, String>>() // content to status
+        for (i in 0 until arr.length()) {
+            val s = arr.optJSONObject(i) ?: continue
+            val content = s.optString("content", "")
+            if (content.isEmpty()) continue
+            val st = s.optString("status", "pending").let { if (it == "completed" || it == "in_progress") it else "pending" }
+            steps.add(content to st)
+        }
+        if (steps.isEmpty()) { hidePlan(); return }
+        val done = steps.count { it.second == "completed" }
+        val allDone = done == steps.size
+        planTitle?.text = ev?.optString("intro", "")?.ifEmpty { "计划" } ?: "计划"
+        planCount?.text = "$done/${steps.size}"
+        planCount?.setTextColor(if (allDone) color(R.color.ok) else color(R.color.muted))
+        planCount?.background = rounded(if (allDone) tintAlpha(color(R.color.ok), 40) else color(R.color.surface2), 999)
+        try { planPulse?.cancel() } catch (_: Exception) {}
+        planPulse = null
+        val box = planStepsBox ?: return
+        box.removeAllViews()
+        for ((idx, s) in steps.withIndex()) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.TOP
+            }
+            val mark = FrameLayout(this)
+            when (s.second) {
+                "completed" -> mark.addView(icon(R.drawable.ic_check, 13, color(R.color.ok)), FrameLayout.LayoutParams(dp(13), dp(13), Gravity.CENTER))
+                "in_progress" -> {
+                    val dot = View(this).apply { background = oval(color(R.color.accent_bright)) }
+                    mark.addView(dot, FrameLayout.LayoutParams(dp(7), dp(7), Gravity.CENTER))
+                    planPulse = android.animation.ObjectAnimator.ofFloat(dot, "alpha", 1f, 0.3f).apply {
+                        duration = 620L
+                        repeatCount = android.animation.ValueAnimator.INFINITE
+                        repeatMode = android.animation.ValueAnimator.REVERSE
+                        start()
+                    }
+                }
+                else -> {
+                    // 待办：虚线空心圆（与桌面端 pinned 计划表的 dashed 待办图标一致）
+                    val ring = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.TRANSPARENT)
+                        setStroke(maxOf(1, dpf(1.3f).toInt()), color(R.color.extra_muted), dpf(2f), dpf(2f))
+                    }
+                    val dot = View(this).apply { background = ring }
+                    mark.addView(dot, FrameLayout.LayoutParams(dp(9), dp(9), Gravity.CENTER))
+                }
+            }
+            row.addView(mark, lp(top = 1, end = 7, width = 14, height = 14))
+            val tv = text(
+                s.first, 12.5f,
+                if (s.second == "completed") color(R.color.extra_muted) else if (s.second == "in_progress") color(R.color.text) else color(R.color.muted),
+                medium = s.second == "in_progress",
+            )
+            tv.setLineSpacing(dpf(1.5f), 1f)
+            row.addView(tv, LinearLayout.LayoutParams(0, -2, 1f))
+            box.addView(row, lp(top = if (idx == 0) 0 else 4, width = -1))
+        }
+        box.visibility = if (planOpen) View.VISIBLE else View.GONE
+        planChev?.rotation = if (planOpen) 0f else 270f
+        if (card.visibility != View.VISIBLE) {
+            card.animate().cancel()
+            card.visibility = View.VISIBLE
+            fadeIn(card, 6f)
+        }
     }
 }
