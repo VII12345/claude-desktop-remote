@@ -1,6 +1,6 @@
 {
   "name": "remote-bridge",
-  "version": "0.4.0",
-  "description": "Claude 远程控制桥接：随桌面端会话自动启动桥接服务，把手机 App 同步到桌面端原会话（消息 / 审批 / 问答 / 计划 / 中断）",
+  "version": "0.6.0",
+  "description": "Claude 远程控制自包含插件：内置桥接服务与网页端，随 Claude 桌面端自动启停，无需额外代码仓库",
   "author": { "name": "remote-bridge" }
 }

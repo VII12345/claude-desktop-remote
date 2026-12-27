@@ -44,9 +44,11 @@ function writeConfig() {
   const port = Number(arg('port', process.env.CLAUDE_REMOTE_PORT || prev.port || 8787));
   const token = String(arg('token', process.env.CLAUDE_REMOTE_TOKEN || prev.token || Math.floor(100000 + Math.random() * 900000)));
   const cwd = arg('cwd', process.env.CLAUDE_REMOTE_CWD || prev.cwd || REPO);
-  const cfg = { ...prev, port, token, cwd, serverDir: path.join(REPO, 'server') };
+  const followDesktop = argv.includes('--no-follow-desktop') ? false : true;
+  const cfg = { ...prev, port, token, cwd, followDesktop };
+  delete cfg.serverDir; // 服务端已内置在插件目录内，不再依赖外部代码仓库路径
   writeJson(CONF_FILE, cfg);
-  log('配置已写入', CONF_FILE, '→ 端口', port, '目录', cwd);
+  log('配置已写入', CONF_FILE, '→ 端口', port, '目录', cwd, followDesktop ? '（随桌面端自动启停）' : '');
   return cfg;
 }
 
@@ -70,9 +72,13 @@ function installPlugin() {
   let r = runClaude(['plugin', 'marketplace', 'add', PLUGIN_DIR]);
   if (r.err) { log('无法运行 claude 命令：', r.err.message); return false; }
   if (r.code !== 0 && !/already|exists|已/i.test(r.out)) log('marketplace add:', r.out.split('\n').slice(-2).join(' | '));
+  // 若已安装旧版，先更新 marketplace 索引再重装，确保插件缓存刷新到最新版本
+  if (pluginInstalled()) {
+    runClaude(['plugin', 'marketplace', 'update', MARKETPLACE_NAME]);
+    runClaude(['plugin', 'uninstall', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`]);
+  }
   r = runClaude(['plugin', 'install', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`, '-y']);
   if (r.code !== 0) {
-    // 已安装时再 install 可能报错；用 list 确认
     if (pluginInstalled()) { log('插件已安装并启用'); return true; }
     log('plugin install 失败:', r.out.split('\n').slice(-3).join(' | '));
     return false;

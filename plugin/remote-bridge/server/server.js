@@ -1,0 +1,3822 @@
+#!/usr/bin/env node
+// Claude 远程桥接服务（Windows / Linux 均可运行）
+// 把本机的 Claude 会话通过 WebSocket 暴露给手机 App / 浏览器：
+//   - 会话列表：运行中的会话（桌面端/终端）+ 历史会话（可直接续接控制）+ 本服务拉起的新会话
+//   - 运行中的会话：真同步模式——跟随转录文件看输出，并通过会话的消息管道（cc-msg）把手机消息注入原会话
+//     （管道不可用时退化为只读镜像；“续接副本”用 --resume --fork-session 派生副本）
+//   - 已关闭的历史会话：直接 --resume 续接，支持发送消息、权限审批、问答、计划批准、中断、切换审批模式
+// 用法: node server.js [--port 8787] [--token 123456] [--cwd <新会话默认目录>] [--model <模型>] [--permission-mode default] [--session <会话ID>] [--claude <claude可执行文件>]
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import crypto from 'node:crypto';
+import { spawn, spawnSync, execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { WebSocketServer } from './vendor/ws/wrapper.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const IS_WIN = process.platform === 'win32';
+
+// ---------- 参数 ----------
+const argv = process.argv.slice(2);
+function arg(name, def) {
+  const i = argv.indexOf('--' + name);
+  return i >= 0 && argv[i + 1] ? argv[i + 1] : def;
+}
+const PORT = Number(arg('port', process.env.PORT || 8787));
+const CWD_ARG = arg('cwd', '');
+let CWD = path.resolve(CWD_ARG || process.cwd()); // 新会话默认目录
+const TOKEN = arg('token', String(Math.floor(100000 + Math.random() * 900000)));
+const MODEL = arg('model', '');
+const NEW_SESSION_MODEL = MODEL || 'claude-fable-5[1m]'; // 与桌面端新建会话时使用的模型一致
+const PERMISSION_MODE = arg('permission-mode', 'default');
+const PERMISSION_MODES = ['default', 'auto', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions']; // 与桌面端模式列表一致
+const SESSION_ARG = arg('session', ''); // 启动后自动附着的会话 ID（可选）
+const FOLLOW_DESKTOP = argv.includes('--follow-desktop'); // 随桌面端生命周期：桌面端关闭后自动退出
+const SCRIPT_MTIME = (() => { try { return Math.round(fs.statSync(__filename).mtimeMs); } catch { return 0; } })();
+const CLAUDE_BIN = resolveClaudeBin(arg('claude', process.env.CLAUDE_BIN || 'claude')); // claude 可执行文件（Linux 上不在 PATH 时用 --claude 指定）
+
+/** 解析 claude 可执行文件：显式给了路径就直接用；否则依次在 PATH 和常见安装位置（~/.local/bin、/usr/local/bin 等）里找。 */
+function resolveClaudeBin(bin) {
+  if (path.isAbsolute(bin) || bin.includes('/') || bin.includes('\\')) return bin;
+  if (IS_WIN) return bin; // Windows 下 spawn 走 shell，'claude' 由 shell 从 PATH 解析（claude.cmd）
+  const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  dirs.push(path.join(os.homedir(), '.local', 'bin'), '/usr/local/bin', '/usr/bin', path.join(os.homedir(), '.npm-global', 'bin'));
+  for (const d of dirs) {
+    const p = path.join(d, bin);
+    try { fs.accessSync(p, fs.constants.X_OK); return p; } catch {}
+  }
+  return bin; // 交给 spawn 去报错
+}
+
+// ---------- 子进程环境：以 ~/.claude/settings.json 的 env 块为准（API 环境的关键） ----------
+function buildChildEnv() {
+  const env = { ...process.env };
+  // 本服务常由桌面端插件（SessionStart hook）拉起，继承了桌面 CLI 的进程内变量；子进程带着它们会被当成桌面端自己的会话登记
+  // （entrypoint=claude-desktop-3p、共用桌面会话 id），会话列表的归属和镜像判断都会认错。先清掉，再由 settings.json 的 env 块补回合法配置。
+  for (const k of Object.keys(env)) {
+    if (k === 'CLAUDECODE' || k === 'CLAUDE_PID' || k === 'CLAUDE_EFFORT' || /^CLAUDE_CODE_/.test(k)) delete env[k];
+  }
+  try {
+    const s = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.claude', 'settings.json'), 'utf8'));
+    if (s && s.env && typeof s.env === 'object') Object.assign(env, s.env);
+  } catch { /* 没有 settings.json 就用当前环境变量 */ }
+  // 桌面端 Code 侧栏的 CLI 会话发现（listCliSessions）会过滤掉隐藏入口的转录：sdk-cli（-p 子进程默认）和
+  // claude-desktop-3p（从桌面转录 fork 出来会继承的）都不列，手机端发起的会话因此永远不会出现在桌面端。
+  // 统一标成 terminal（普通终端 CLI 入口，不在隐藏表里），桌面端才会把这些转录列成 CLI 会话；fork 出的子转录也会带这个标记。
+  env.CLAUDE_CODE_ENTRYPOINT = 'terminal';
+  return env;
+}
+
+// ---------- 全局状态 ----------
+const clients = new Set();          // 已认证的 ws 客户端
+let transcript = [];                // 发给客户端的精简事件序列（用于回放）
+let seq = 0;
+let attachMode = 'none';            // 'none' | 'mirror'（只读镜像）| 'live'（真同步：镜像 + 消息管道注入原会话）| 'child'（本服务自己的 CLI 子进程，可写）
+let sessionInfo = { session_id: null, cwd: CWD, model: null, name: '', permission_mode: '' };
+let busy = false;
+const pendingPermissions = new Map(); // request_id -> { tool_name, input, description, suggestions }
+const pendingControl = new Map();     // request_id -> { subtype, mode? }
+
+// 子进程（attachMode === 'child'）
+let child = null;
+let childRoot = null;               // 子进程运行在哪个根：Windows 本机（winRoot）或某个 WSL 发行版
+let childReady = false;
+let stdoutBuf = '';
+let spawnSeq = 0;                   // 每次启动/杀死子进程递增，用来忽略旧进程的迟到事件
+let childContextWindow = null;      // 最近一次 result.modelUsage 给出的上下文窗口大小
+let childContextUsed = null;        // 最近一次 result.usage 估算的上下文占用
+let lastTurnModel = '';             // 最近一次 assistant 消息里报告的实际模型
+let contextCache = { at: 0, data: null }; // get_context_usage 的结果缓存（做完一轮后失效）
+
+// 旁聊常驻子进程（真同步/只读/历史会话用）：--resume 源会话 --fork-session --no-session-persistence，
+// 不写入转录、不进会话列表；靠 CLI 的 side_question 控制请求连续问答（客户端把旁聊历史一起带上来）。
+let sideChild = null;
+let sideChildFresh = false;          // 当前常驻旁聊子进程是否为「新对话」（未 resume 主会话）
+let sideSpawnSeq = 0;
+let sideBuf = '';
+const sidePending = new Map();      // request_id -> { ws, clientReq, question, timer }
+
+// 活动状态（手机/网页底部状态行：正在做什么 + 已用时）
+// 对齐桌面端：已用时按「本轮」（用户发出消息起）算，同一轮里换步骤不归零（52s / 57s / 1m46s 是整轮用时）；
+// 工具描述转成进行时（"Read rest of …" → "Reading rest of …"），超过 72 字符按桌面端样式截断成 "...".
+let activity = null;                // null | { kind: 'thinking'|'text'|'tool', label, since }
+let turnAnchor = 0;                 // 本轮起点（用户消息时间）；0 = 当前没有进行中的轮次
+const runningTools = new Map();     // toolUseId -> { name, label, since }（正在执行、还没返回结果的工具调用）
+let thinkTimer = null;              // 新请求开始后延迟切到 Thinking 的定时器（桌面端等思考真正开始流式输出时才从工具标签切走）
+const THINK_SWITCH_MS = 1300;
+function turnSince(fallback) { return turnAnchor || fallback || Date.now(); }
+function cancelThinkTimer() { if (thinkTimer) { clearTimeout(thinkTimer); thinkTimer = null; } }
+function scheduleThinking() {
+  cancelThinkTimer();
+  thinkTimer = setTimeout(() => {
+    thinkTimer = null;
+    if (runningTools.size) return;
+    emitActivity({ kind: 'thinking', label: 'Thinking', since: turnSince() });
+  }, THINK_SWITCH_MS);
+  if (thinkTimer.unref) thinkTimer.unref();
+}
+
+// ---- 桌面端式工具描述：动词转进行时 ----
+const VERB_GERUND = {
+  be: 'being', have: 'having', do: 'doing', go: 'going', see: 'seeing', agree: 'agreeing', free: 'freeing', die: 'dying', lie: 'lying', tie: 'tying',
+  run: 'running', get: 'getting', set: 'setting', put: 'putting', cut: 'cutting', hit: 'hitting', sit: 'sitting', let: 'letting', begin: 'beginning', forget: 'forgetting',
+  stop: 'stopping', drop: 'dropping', crop: 'cropping', tap: 'tapping', map: 'mapping', pop: 'popping', pin: 'pinning', spin: 'spinning', win: 'winning', ban: 'banning',
+  plan: 'planning', scan: 'scanning', ship: 'shipping', skip: 'skipping', slip: 'slipping', snap: 'snapping', spot: 'spotting', step: 'stepping', swap: 'swapping', strip: 'stripping',
+  trim: 'trimming', grab: 'grabbing', drag: 'dragging', tag: 'tagging', log: 'logging', dig: 'digging', fit: 'fitting', sum: 'summing', zip: 'zipping', chat: 'chatting',
+  quit: 'quitting', shop: 'shopping', shut: 'shutting', swim: 'swimming', jog: 'jogging', nod: 'nodding', pat: 'patting', pet: 'petting', plug: 'plugging', prop: 'propping',
+  rub: 'rubbing', sip: 'sipping', slam: 'slamming', slim: 'slimming', snip: 'snipping', sob: 'sobbing', stab: 'stabbing', stem: 'stemming', stir: 'stirring',
+  strap: 'strapping', stub: 'stubbing', sun: 'sunning', tan: 'tanning', tip: 'tipping', top: 'topping', trap: 'trapping', trek: 'trekking', trip: 'tripping', trot: 'trotting',
+  tug: 'tugging', wag: 'wagging', wed: 'wedding', wet: 'wetting', whip: 'whipping', wrap: 'wrapping', zap: 'zapping', commit: 'committing', submit: 'submitting', admit: 'admitting',
+  omit: 'omitting', permit: 'permitting', emit: 'emitting', transmit: 'transmitting', format: 'formatting', occur: 'occurring', prefer: 'preferring', refer: 'referring', transfer: 'transferring',
+  control: 'controlling', patrol: 'patrolling', compel: 'compelling', excel: 'excelling', expel: 'expelling', propel: 'propelling', rebel: 'rebelling', regret: 'regretting', forbid: 'forbidding',
+  equip: 'equipping', label: 'labeling', travel: 'traveling', cancel: 'canceling', model: 'modeling', signal: 'signaling', total: 'totaling', fuel: 'fueling', dial: 'dialing',
+  focus: 'focusing', panic: 'panicking', mimic: 'mimicking', picnic: 'picnicking', traffic: 'trafficking', program: 'programming', debug: 'debugging', unplug: 'unplugging', embed: 'embedding',
+  redo: 'redoing', undo: 'undoing', outdo: 'outdoing', overrun: 'overrunning', rerun: 'rerunning', outrun: 'outrunning', reset: 'resetting', preset: 'presetting', offset: 'offsetting',
+  upset: 'upsetting', input: 'inputting', output: 'outputting', refit: 'refitting', retrofit: 'retrofitting', skim: 'skimming', dim: 'dimming', cram: 'cramming', jam: 'jamming', ram: 'ramming',
+  backup: 'backing up', checkout: 'checking out', split: 'splitting', blur: 'blurring', unzip: 'unzipping', unwrap: 'unwrapping', infer: 'inferring', plot: 'plotting',
+  screenshot: 'screenshotting', snapshot: 'snapshotting', upsert: 'upserting', scroll: 'scrolling',
+};
+const VERBS = new Set((
+  'check inspect read find measure list locate crop show zoom search verify analyze create look dump wait commit compare build generate rebuild sample review compute ' +
+  'separate split scan confirm view test tap dismiss stage copy grep inventory backup sanitize remove trace upload extract upscale print start survey open type restart ' +
+  'get install retry make run probe apply expire diff delete push compile load drive kill amend download switch stop update connect see clear fill rotate emulate count capture ' +
+  'match query attach back dry-run syntax-check re-analyze re-scan re-verify re-check force-push fast-forward ' +
+  'add edit write move rename enable disable configure launch close send sync watch fix refactor debug parse validate ensure assert collect gather report summarize explain ' +
+  'describe try use call invoke execute spawn terminate pause resume scroll swipe click press record play save export import convert resize compress blur mask redact clean tidy ' +
+  'format lint bundle package deploy publish release tag branch merge rebase stash clone fetch pull checkout reset revert restore archive unarchive pin unpin mute unmute mark ' +
+  'highlight select deselect toggle expand collapse hide reveal adjust tune tweak optimize simplify double-check cross-check copy paste cut sort filter append insert replace ' +
+  'strip trim pad wrap join encode decode hash encrypt decrypt sign mock stub seed migrate rollback snapshot zip unzip tar dump notify alert prompt ask reply answer post put ' +
+  'set place embed mount unmount bind link unlink connect disconnect redirect rewrite reorder reorganize refactor polish simplify harden tighten loosen raise lower increase ' +
+  'decrease reduce grow shrink extend shorten widen narrow enlarge expand shrink flush seek forward rewind skip play pause record stop eject loop iterate repeat recurse ' +
+  'verify confirm ensure assert test benchmark profile trace sample replay screenshot print log warn throw catch handle retry backoff timeout abort cancel exit quit shutdown ' +
+  'init initialize setup bootstrap provision distribute deliver mirror replicate rsync curl ping fetch clone fork merge commit stage push pull tag release publish ' +
+  'emit broadcast subscribe listen observe monitor queue enqueue dequeue shift unshift peek poll sleep delay schedule trigger fire exec eval interpret transpile minify beautify ' +
+  'prettify typecheck spy bench reinstall uninstall upgrade downgrade patch repair heal troubleshoot diagnose investigate explore examine audit assess evaluate enforce guard ' +
+  'protect secure lock unlock restrict allow deny block grant revoke activate deactivate reload refresh synchronize isolate detach dump focus blur submit serialize deserialize ' +
+  'transform translate reduce filter group aggregate combine slice splice dedupe deduplicate normalize escape unescape quote unquote unwrap substitute prepend clear empty ' +
+  'populate rank score average mean median derive infer estimate approximate round floor clamp limit cap truncate stringify tokenize stem translate compress decompress pack ' +
+  'unpack bundle unbundle document annotate comment explain describe outline summarize tabulate enumerate index catalog inventory archive extract unpack overlay underlay ' +
+  'animate plot chart visualize draw render paint illustrate sketch draft prototype scaffold template stamp label number page paginate format indent align center justify ' +
+  'wrap unwrap split join concat interleave merge diff patch revert undo redo reapply restart retry resume continue proceed advance step walk trace follow track chase'
+).split(/\s+/).filter(Boolean));
+function matchCase(orig, out) {
+  if (orig.length > 1 && orig === orig.toUpperCase()) return out.toUpperCase();
+  if (orig[0] === orig[0].toUpperCase()) return out[0].toUpperCase() + out.slice(1);
+  return out;
+}
+function gerundOf(word) {
+  const lower = word.toLowerCase();
+  if (VERB_GERUND[lower]) return matchCase(word, VERB_GERUND[lower]);
+  if (/ie$/.test(lower)) return matchCase(word, lower.slice(0, -2) + 'ying');
+  if (/e$/.test(lower) && !/(ee|ye|oe)$/.test(lower)) return matchCase(word, lower.slice(0, -1) + 'ing');
+  return matchCase(word, lower + 'ing');
+}
+/** 桌面端样式："Read rest of buildSessionRow" → "Reading rest of buildSessionRow"；"Connect … and check …" → "Connecting … and checking …"。 */
+function gerundizeDescription(desc) {
+  const parts = String(desc || '').split(/(\s+)/);
+  let wantVerb = true;
+  for (let i = 0; i < parts.length; i++) {
+    const tok = parts[i];
+    if (!tok || /^\s+$/.test(tok)) continue;
+    const m = tok.match(/^([^A-Za-z]*)([A-Za-z][A-Za-z'-]*?)([^A-Za-z]*)$/);
+    if (!m) { wantVerb = false; continue; }
+    const pre = m[1], core = m[2], post = m[3];
+    const lower = core.toLowerCase();
+    const hy = lower.lastIndexOf('-');
+    const tail = hy >= 0 ? lower.slice(hy + 1) : lower;
+    if (wantVerb && !/ing$/.test(tail) && (VERBS.has(lower) || VERBS.has(tail))) {
+      const coreTail = core.slice(hy >= 0 ? core.lastIndexOf('-') + 1 : 0);
+      parts[i] = pre + (hy >= 0 ? core.slice(0, core.lastIndexOf('-') + 1) : '') + gerundOf(coreTail) + post;
+    }
+    wantVerb = lower === 'and' || lower === 'then' || lower === 'or' || /[,;]$/.test(post);
+  }
+  return parts.join('');
+}
+function clipActivityLabel(s) {
+  s = String(s || '');
+  return s.length > 72 ? s.slice(0, 69).trimEnd() + '...' : s;
+}
+function prettyToolName(name) { const n = String(name || ''); return n.startsWith('mcp__') ? n.slice(5).replace(/__/g, '/') : n; }
+function toolActivityLabel(name, input, desc) {
+  const d = String(desc || (input && typeof input === 'object' && typeof input.description === 'string' ? input.description : '') || '').replace(/\s+/g, ' ').trim();
+  if (d) return clipActivityLabel(gerundizeDescription(d.slice(0, 160)));
+  const n = prettyToolName(name);
+  const s = summarizeInput(name || '', input || {}).replace(/\s+/g, ' ').trim();
+  // 空输入（Read 等不带 description 的工具在 call-started 里可能只有 {}）时只显示工具名，别显示 "Read · {}"
+  return clipActivityLabel(s && s !== n && s !== '{}' && s !== '[]' ? n + ' · ' + s : n);
+}
+function emitActivity(next, quiet = false) {
+  if (!next) { turnAnchor = 0; cancelThinkTimer(); }
+  const same = (!next && !activity) || (next && activity && next.kind === activity.kind && next.label === activity.label && next.since === activity.since);
+  if (same) return;
+  activity = next;
+  if (quiet) return;
+  if (next) broadcast({ type: 'activity', active: true, kind: next.kind, label: next.label, since: next.since, elapsed_ms: Math.max(0, Date.now() - next.since) }, { store: false });
+  else broadcast({ type: 'activity', active: false }, { store: false });
+}
+const callStarted = new Map(); // toolUseId -> { label, since }（转录里 call-started 行的真实开始时间与描述）
+function activityToolStart(id, name, input, desc, since, quiet = false) {
+  if (!id) return;
+  cancelThinkTimer();
+  const cs = callStarted.get(id); if (cs) callStarted.delete(id);
+  const label = cs ? cs.label : toolActivityLabel(name, input, desc);
+  const start = turnSince(cs ? cs.since : since);
+  runningTools.set(id, { name: name || '', label, since: start });
+  emitActivity({ kind: 'tool', label, since: start }, quiet);
+}
+function activityToolEnd(id, since, quiet = false) {
+  if (id) runningTools.delete(id);
+  if (runningTools.size) { const last = [...runningTools.values()].pop(); emitActivity({ kind: 'tool', label: last.label, since: turnSince() }, quiet); return; }
+  // 工具跑完后桌面端仍显示这个工具的进行时描述，直到下一步思考真正开始流式输出才切到 Thinking（见 scheduleThinking / 子进程的 thinking_delta）
+}
+function activityClear(quiet = false) { runningTools.clear(); callStarted.clear(); cancelThinkTimer(); emitActivity(null, quiet); }
+function tsOfLine(j) { const t = j && Date.parse(j.timestamp); return Number.isFinite(t) ? t : Date.now(); }
+/** call-started 行的 input 一般是对象；个别版本/宿主里是 python-dict 风格的字符串，从里面抠出 description。 */
+function descFromInput(input) {
+  if (input && typeof input === 'object') return typeof input.description === 'string' ? input.description : '';
+  if (typeof input === 'string') {
+    const m = input.match(/['"]description['"]\s*:\s*(['"])((?:\\.|(?!\1).)*)\1/);
+    return m ? m[2].replace(/\\(['"\\])/g, '$1') : '';
+  }
+  return '';
+}
+function onCallStarted(j, quiet = false) {
+  const id = j.toolUseId; if (!id) return;
+  const label = toolActivityLabel(j.name, j.input, descFromInput(j.input));
+  const since = turnSince(tsOfLine(j));
+  const r = runningTools.get(id);
+  if (r) { r.label = label; r.since = since; emitActivity({ kind: 'tool', label, since }, quiet); }
+  else callStarted.set(id, { label, since });
+}
+/** 会话事件 → 活动状态（已用时按本轮起点算；quiet 用于历史静默回放，只记录不广播）。 */
+function trackLiveEvent(ev, since, quiet = false) {
+  const t = since || Date.now();
+  if (ev.type === 'user') { turnAnchor = t; if (!runningTools.size) emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor }, quiet); }
+  else if (ev.type === 'tool_use') activityToolStart(ev.id, ev.name, null, ev.desc, t, quiet);
+  else if (ev.type === 'tool_result') { if (runningTools.has(ev.tool_use_id)) activityToolEnd(ev.tool_use_id, t, quiet); }
+  else if (ev.type === 'delta') {
+    if (ev.kind === 'thinking') { if (!runningTools.size && (!activity || activity.kind !== 'thinking')) { cancelThinkTimer(); emitActivity({ kind: 'thinking', label: 'Thinking', since: turnSince(t) }, quiet); } }
+    else if (!runningTools.size && (!activity || activity.kind !== 'text')) { cancelThinkTimer(); emitActivity({ kind: 'text', label: 'Responding', since: turnSince(t) }, quiet); }
+  } else if (ev.type === 'turn_end') { runningTools.clear(); callStarted.clear(); cancelThinkTimer(); emitActivity(null, quiet); }
+}
+
+// 镜像（attachMode === 'mirror'）
+let mirror = null;                  // { sessionId, pid, file, offset, pending, lastStatus, timer, regTimer, hostId, ... }
+// 桌面端刚 Rewind、还没发下一条消息时的等待态（attachMode === 'waiting'）：等新 CLI 起来后自动切到镜像/真同步
+let wait = null;                    // { hostId, leaf, parent, cut, file, root, since, timer }
+// 桌面端会话回退/重启后等待新 CLI 出现的宽限期与截止时间
+const REWIND_WAIT_MS = 2000;
+const REWIND_FOLLOW_MS = 15 * 60 * 1000;
+
+// 用户消息身份：msg_id（转录行 uuid）→ { parent, text, att }，供长按菜单的 Fork / Rewind / Edit 定位切点
+const userMarks = new Map();
+function rememberMark(msgId, parent, text, att) {
+  if (!msgId) return;
+  userMarks.set(msgId, { parent: parent || '', text: text || '', att: !!att });
+  if (userMarks.size > 4000) { let n = 0; for (const k of userMarks.keys()) { userMarks.delete(k); if (++n > 1000) break; } }
+}
+
+// 子进程模式：从某条消息分出分支（Fork / Rewind / Edit）时的待办状态
+let pendingAttach = null;           // { op, prevSid, prevMode, sendText, sendUuid, cutFile, anchor }：分支子进程发出 system/init 前有效
+let lastChildOpts = null;           // 最近一次 spawnChild 的参数（Fork / Rewind 时沿用 model / effort / permissionMode）
+let lastChildStderr = '';
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function log(...a) { console.log(new Date().toLocaleTimeString(), ...a); }
+
+// ---------- 广播 ----------
+// 历史回放事件上限：原先只有 500 条，长会话回放后只剩最后一轮；现在按条数与字节双上限（够装下完整祖先链），
+// 真正超长的会话也只会丢掉最早的片段而不是整轮。
+const MAX_TRANSCRIPT_EVENTS = 8000;
+const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
+const INITIAL_HISTORY_EVENTS = 220;
+const INITIAL_HISTORY_BYTES = 1024 * 1024;
+let transcriptBytes = 0;
+function clearTranscript() { transcript = []; seq = 0; transcriptBytes = 0; }
+function evSize(ev, n) { if (Object.prototype.hasOwnProperty.call(ev, '_sz')) ev._sz = n; else Object.defineProperty(ev, '_sz', { value: n, writable: true, enumerable: false }); }
+function trimTranscript() {
+  while (transcript.length > MAX_TRANSCRIPT_EVENTS || (transcriptBytes > MAX_TRANSCRIPT_BYTES && transcript.length > 1)) {
+    const old = transcript.shift();
+    transcriptBytes -= old._sz || 0;
+  }
+}
+function record(ev) {
+  ev.seq = ++seq;
+  if (ev.type === 'delta' && transcript.length) {
+    const last = transcript[transcript.length - 1];
+    if (last.type === 'delta' && last.kind === ev.kind) {
+      const add = (ev.text || '').length;
+      last.text += ev.text; last.seq = ev.seq;
+      evSize(last, (last._sz || 0) + add);
+      transcriptBytes += add;
+      trimTranscript();
+      return ev;
+    }
+  }
+  let sz; try { sz = JSON.stringify(ev).length; } catch { sz = 200; }
+  evSize(ev, sz);
+  transcript.push(ev);
+  transcriptBytes += sz;
+  trimTranscript();
+  return ev;
+}
+/** 按事件条数 + 字节双上限切出历史窗口，避免超长会话单帧推几十 MB 把手机端压爆。 */
+function historyPage({ beforeSeq = 0, limit = INITIAL_HISTORY_EVENTS, maxBytes = INITIAL_HISTORY_BYTES } = {}) {
+  let end = transcript.length;
+  if (beforeSeq > 0) {
+    let idx = transcript.findIndex((e) => (e && e.seq || 0) >= beforeSeq);
+    end = idx >= 0 ? idx : 0;
+  }
+  let start = end;
+  let bytes = 0;
+  while (start > 0 && (end - start) < limit) {
+    const sz = (transcript[start - 1] && transcript[start - 1]._sz) || 256;
+    if (start < end && bytes + sz > maxBytes) break;
+    start--;
+    bytes += sz;
+  }
+  // 尽量不要把 tool_result 切在页首而把对应的 tool_use 留在上一页
+  let back = 0;
+  while (start > 0 && back < 30 && transcript[start] && transcript[start].type === 'tool_result') {
+    const sz = (transcript[start - 1] && transcript[start - 1]._sz) || 256;
+    if (bytes + sz > maxBytes * 1.5) break;
+    start--;
+    bytes += sz;
+    back++;
+  }
+  const items = transcript.slice(start, end);
+  return {
+    items,
+    total: transcript.length,
+    remaining: start,
+    has_more: start > 0,
+    before_seq: items.length ? (items[0].seq || 0) : 0,
+  };
+}
+function broadcast(ev, { store = true } = {}) {
+  if (store) record(ev);
+  const s = JSON.stringify(ev);
+  for (const c of clients) { try { c.send(s); } catch {} }
+}
+function sendTo(ws, ev) { try { ws.send(JSON.stringify(ev)); } catch {} }
+
+// =====================================================================
+// 会话发现：桌面端实时注册表 + 历史转录文件
+// =====================================================================
+function sanitizeProjectDir(cwd) { return String(cwd).replace(/[^A-Za-z0-9]/g, '-'); }
+function isAlive(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
+
+// ---------- 数据根目录：Windows 本机 + 运行中的 WSL 发行版（Debian 等） ----------
+// 每个 root：{ id, kind:'win'|'wsl', distro, user, uncBase, home, linuxHome, claude }
+// WSL 的文件通过 \\wsl.localhost\<发行版>\... 访问；进程存活看 <uncBase>/proc/<pid>。
+let wslRootsCache = { at: 0, roots: [] };
+function wslRoots() {
+  if (!IS_WIN) return [];
+  const now = Date.now();
+  if (now - wslRootsCache.at < 10000) return wslRootsCache.roots;
+  const roots = [];
+  try {
+    const r = spawnSync('wsl.exe', ['-l', '--running', '-q'], { timeout: 4000, windowsHide: true });
+    const out = r && r.stdout ? r.stdout.toString('utf16le').replace(/\u0000/g, '') : '';
+    for (const distro of out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
+      if (/^docker-desktop/i.test(distro)) continue;
+      const uncBase = '//wsl.localhost/' + distro;
+      let users = [];
+      try { users = fs.readdirSync(uncBase + '/home'); } catch { continue; }
+      const candidates = users.map((u) => ({ user: u, linuxHome: '/home/' + u })).concat([{ user: 'root', linuxHome: '/root' }]);
+      for (const c of candidates) {
+        const home = uncBase + c.linuxHome;
+        try { if (!fs.statSync(home + '/.claude').isDirectory()) continue; } catch { continue; }
+        roots.push({ id: 'wsl:' + distro + ':' + c.user, kind: 'wsl', distro, user: c.user, uncBase, home, linuxHome: c.linuxHome, claude: home + '/.claude' });
+      }
+    }
+  } catch { /* 没有 WSL 或 wsl.exe 不可用 */ }
+  wslRootsCache = { at: now, roots };
+  return roots;
+}
+function winRoot() { return { id: 'win', kind: 'win', home: os.homedir(), claude: path.join(os.homedir(), '.claude') }; }
+function allRoots() { return [winRoot(), ...wslRoots()]; }
+function isAliveIn(root, pid) {
+  if (!root || root.kind === 'win') return isAlive(pid);
+  try { return fs.existsSync(root.uncBase + '/proc/' + pid); } catch { return false; }
+}
+function cwdExistsIn(root, cwd) {
+  try {
+    if (!root || root.kind === 'win') return fs.statSync(cwd).isDirectory();
+    if (typeof cwd !== 'string' || !cwd.startsWith('/')) return false;
+    return fs.statSync(root.uncBase + cwd).isDirectory();
+  } catch { return false; }
+}
+function rootOfFile(file) {
+  for (const r of allRoots()) if (file && file.startsWith(r.claude)) return r;
+  return winRoot();
+}
+
+// =====================================================================
+// 桌面端会话存储 / 侧栏分组 / 用量账本（只读）
+// 桌面端把每个会话登记在 %LOCALAPPDATA%/Claude-3p/claude-code-sessions/<账号>/<工作区>/local_<uuid>.json，
+// 侧栏分组在 claude_desktop_config.json 的 preferences.epitaxyPrefs，用量账本在 local-agent-mode-sessions/…/usage-ledger/*.ndjson。
+// 手机端的改名 / 置顶 / 归档 / 删除 / 移动分组不直接改桌面端文件（桌面端内存里有一份状态，会被覆盖），
+// 而是记在本服务自己的 ~/.claude-remote/overrides.json（按会话 ID），展示时覆盖在桌面端记录之上。
+// =====================================================================
+const CLAUDE_REMOTE_DIR = path.join(os.homedir(), '.claude-remote');
+const OVERRIDES_FILE = path.join(CLAUDE_REMOTE_DIR, 'overrides.json');
+const DESKTOP_CONFIG_FILE = IS_WIN ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Claude-3p', 'claude_desktop_config.json') : '';
+
+function desktopBaseDir() {
+  if (!IS_WIN) return '';
+  return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'Claude-3p');
+}
+
+function findDesktopStoreDirs() {
+  const base = path.join(desktopBaseDir(), 'claude-code-sessions');
+  if (!IS_WIN) return [];
+  const out = [];
+  try {
+    for (const acct of fs.readdirSync(base)) {
+      const a = path.join(base, acct);
+      try { if (!fs.statSync(a).isDirectory()) continue; } catch { continue; }
+      for (const ws of fs.readdirSync(a)) {
+        const w = path.join(a, ws);
+        try { if (fs.statSync(w).isDirectory() && fs.readdirSync(w).some((f) => /^local_.*\.json$/.test(f))) out.push(w); } catch {}
+      }
+    }
+  } catch {}
+  return out;
+}
+
+let desktopCache = { at: 0, records: [], byCli: new Map(), byId: new Map(), byPrior: new Map(), byEdgeChild: new Map() };
+function desktopStore() {
+  if (Date.now() - desktopCache.at < 3000) return desktopCache;
+  const records = []; const byCli = new Map(); const byId = new Map();
+  for (const dir of findDesktopStoreDirs()) {
+    let names = [];
+    try { names = fs.readdirSync(dir).filter((f) => /^local_.*\.json$/.test(f)); } catch { continue; }
+    for (const f of names) {
+      let j; try { j = JSON.parse(fs.readFileSync(dir + '/' + f, 'utf8')); } catch { continue; }
+      if (!j || typeof j.sessionId !== 'string') continue;
+      const rec = {
+        id: j.sessionId, cli: typeof j.cliSessionId === 'string' ? j.cliSessionId : '',
+        title: typeof j.title === 'string' ? j.title : '', titleSource: j.titleSource || '',
+        cwd: j.cwd || '', originCwd: j.originCwd || '', isStarred: !!j.isStarred, isArchived: !!j.isArchived,
+        model: j.model || '', effort: j.effort || '', ultracode: !!(j.sessionSettings && j.sessionSettings.ultracode),
+        permissionMode: j.permissionMode || '', completedTurns: j.completedTurns || 0,
+        lastActivityAt: j.lastActivityAt || j.lastFocusedAt || 0, createdAt: j.createdAt || 0,
+        sourceRepo: j.sourceRepo || '', distro: (j.wslConfig && j.wslConfig.distro) || '',
+        // 回退链：桌面端 Rewind / Fork 后 cliSessionId 会换成新值，旧值记在下面这些字段里
+        priorCli: Array.isArray(j.priorCliSessionIds) ? j.priorCliSessionIds.filter((x) => typeof x === 'string') : [],
+        givenUp: Array.isArray(j.givenUpCliSessionIds) ? j.givenUpCliSessionIds.filter((x) => typeof x === 'string') : [],
+        rewindEdges: Array.isArray(j.rewindEdges) ? j.rewindEdges.filter((e) => e && typeof e === 'object') : [],
+        forkedFrom: typeof j.forkedFromSessionId === 'string' ? j.forkedFromSessionId : '',
+        isFork: !!(j.forkedFromSessionId || (j.spawnedFrom && (j.spawnedFrom.userFork || j.spawnedFrom.sideSession))),
+        // 桌面端点了「Rewind to here」但还没发下一条消息时，回退目标（forkPoint 的 uuid）记在这里
+        pendingRewindTo: typeof j.pendingRewindTo === 'string' ? j.pendingRewindTo : '',
+      };
+      records.push(rec); byId.set(rec.id, rec); if (rec.cli) byCli.set(rec.cli, rec);
+    }
+  }
+  records.sort((a, b) => (b.lastActivityAt || 0) - (a.lastActivityAt || 0));
+  // 旧 cliSessionId → 现在接管它的记录（回退/派生后桌面端仍在用的那个会话）
+  const byPrior = new Map();
+  for (const r of records) for (const old of r.priorCli) if (!byPrior.has(old)) byPrior.set(old, r);
+  // 回退链上的节点都归这条记录：Rewind 写进 rewindEdges 的新 cli id（child）在桌面端发出下一条消息前还不是 cliSessionId
+  const byEdgeChild = new Map();
+  for (const r of records) for (const e of r.rewindEdges) {
+    for (const k of ['parent', 'child']) {
+      const x = e && typeof e[k] === 'string' ? e[k] : '';
+      if (!x || x === r.cli) continue;
+      if (k === 'child') { if (!byEdgeChild.has(x)) byEdgeChild.set(x, r); }
+      if (!byPrior.has(x)) byPrior.set(x, r);
+    }
+  }
+  for (const r of records) for (const old of r.givenUp) if (old !== r.cli && !byPrior.has(old)) byPrior.set(old, r);
+  desktopCache = { at: Date.now(), records, byCli, byId, byPrior, byEdgeChild };
+  return desktopCache;
+}
+
+/** 回退链末端：沿 rewindEdges（parent→child）从当前 cliSessionId 走到底。桌面端点了 Rewind 但还没发下一条消息时，
+ *  记录里的 cliSessionId 仍停在旧值，最新 cli id 只出现在 rewindEdges 的 child 上。 */
+function rewindLeafOf(rec) {
+  if (!rec) return '';
+  const nextOf = new Map();
+  let lastChild = '';
+  for (const e of rec.rewindEdges || []) {
+    if (!e || typeof e.parent !== 'string' || typeof e.child !== 'string' || !e.parent || !e.child || e.parent === e.child) continue;
+    if (!nextOf.has(e.parent)) nextOf.set(e.parent, e.child);
+    lastChild = e.child;
+  }
+  const walk = (start) => { let cur = start; const seen = new Set(); while (cur && nextOf.has(cur) && !seen.has(cur)) { seen.add(cur); cur = nextOf.get(cur); } return cur; };
+  let leaf = rec.cli ? walk(rec.cli) : '';
+  if (!leaf && lastChild) leaf = walk(lastChild);
+  return leaf || rec.cli || '';
+}
+
+/** 某个 cli 会话 id 现在归哪个桌面端记录所有（包括被 Rewind 换下来的旧 id 和回退链上的新 id）。 */
+function desktopRecordForCli(sid) {
+  if (!sid) return null;
+  const ds = desktopStore();
+  return ds.byCli.get(sid) || ds.byPrior.get(sid) || ds.byEdgeChild.get(sid) || null;
+}
+/** 旧 cli 会话 id → 桌面端这条会话回退链末端的 cli id（没有归属就原样返回）。 */
+function currentCliOf(sid) {
+  if (!sid) return sid;
+  const ds = desktopStore();
+  const rec = ds.byCli.get(sid) || ds.byPrior.get(sid) || ds.byEdgeChild.get(sid) || null;
+  if (!rec) return sid;
+  const leaf = rewindLeafOf(rec);
+  return leaf || sid;
+}
+/** 回退链已被换下来的旧 cli 会话 id：列表里不再单列（它们属于同一个会话）。 */
+function supersededCliSet() {
+  const out = new Set();
+  for (const r of desktopStore().records) {
+    const leaf = rewindLeafOf(r) || r.cli;
+    for (const x of r.priorCli) if (x !== leaf) out.add(x);
+    for (const x of r.givenUp) if (x !== leaf) out.add(x);
+    for (const e of r.rewindEdges || []) {
+      if (e && typeof e.parent === 'string' && e.parent && e.parent !== leaf) out.add(e.parent);
+      if (e && typeof e.child === 'string' && e.child && e.child !== leaf) out.add(e.child);
+    }
+    if (r.cli && r.cli !== leaf) out.add(r.cli); // 桌面端已 Rewind、还没发下一条消息：记录里的旧 cli id 也归到回退末端名下
+  }
+  for (const r of desktopStore().records) { const lf = rewindLeafOf(r) || r.cli; if (lf) out.delete(lf); }
+  return out;
+}
+
+/** 桌面端是否停在「已点 Rewind / 刚回退，但还没发下一条消息」：回退链末端的新 CLI 没起来，记录也还没推进到它。
+ *  返回 { leaf, cut, file, parent }；会话在运行、或只是普通已关闭的会话时返回 null。 */
+function pendingRewindOf(rec, lives) {
+  if (!rec) return null;
+  const leaf = rewindLeafOf(rec);
+  if (!leaf) return null;
+  if (rec.givenUp.includes(leaf)) return null; // 回退出来的新 id 已被桌面端放弃
+  const list = lives || listLiveSessions();
+  if (list.some((x) => x.sessionId === leaf)) return null; // 新 CLI 已经起来了
+  const edges = (rec.rewindEdges || []).filter((e) => e && e.child === leaf);
+  const edge = edges.length ? edges[edges.length - 1] : null;
+  const pending = !!rec.pendingRewindTo || (!!edge && rec.cli !== leaf);
+  if (!pending) return null;
+  const cut = edge && typeof edge.forkPoint === 'string' && edge.forkPoint ? edge.forkPoint : (rec.pendingRewindTo || '');
+  const parent = (edge && typeof edge.parent === 'string' && edge.parent) || rec.cli || '';
+  const cwd = rec.cwd || rec.originCwd || '';
+  const cands = [parent, rec.cli, ...rec.priorCli.slice().reverse()].filter((x, i, a) => x && a.indexOf(x) === i);
+  let file = '';
+  for (const id of cands) { file = findTranscript(id, cwd) || ''; if (file) break; }
+  return { leaf, cut, file, parent };
+}
+
+let desktopPrefsCache = { at: 0, sections: [], groups: [], assignments: {}, pinnedOrder: [] };
+function desktopPrefs() {
+  if (Date.now() - desktopPrefsCache.at < 3000) return desktopPrefsCache;
+  let sections = [], groups = [], assignments = {}, pinnedOrder = [];
+  try {
+    const j = JSON.parse(fs.readFileSync(DESKTOP_CONFIG_FILE, 'utf8'));
+    const prefs = (j && j.preferences && j.preferences.epitaxyPrefs) || {};
+    for (const [k, v] of Object.entries(prefs)) {
+      if (!v || typeof v !== 'object') continue;
+      if (/dframe-code-sections$/.test(k)) {
+        for (const scope of Object.values(v)) {
+          if (scope && Array.isArray(scope.sections) && !sections.length) {
+            sections = scope.sections.map((s) => ({ id: String(s.id || ''), kind: String(s.kind || ''), name: String(s.name || ''), order: Number(s.order) || 0, collapsed: !!s.collapsed, shown: s.shown !== false })).sort((a, b) => a.order - b.order);
+          }
+        }
+      } else if (/dframe-group-scopes$/.test(k)) {
+        for (const scope of Object.values(v)) {
+          if (scope && Array.isArray(scope.groups) && !groups.length) {
+            groups = scope.groups.map((g) => ({ id: String((g && g.id) || ''), name: String((g && g.name) || '') }));
+            if (scope.assignments && typeof scope.assignments === 'object') assignments = scope.assignments;
+          }
+        }
+      } else if (/dframe-local-slice$/.test(k)) {
+        for (const scope of Object.values(v)) {
+          if (scope && Array.isArray(scope.pinnedOrder) && !pinnedOrder.length) pinnedOrder = scope.pinnedOrder.slice();
+        }
+      }
+    }
+  } catch { /* 没有桌面端配置就按空分组处理 */ }
+  desktopPrefsCache = { at: Date.now(), sections, groups, assignments, pinnedOrder };
+  return desktopPrefsCache;
+}
+
+/** 桌面端用量账本（逐轮汇总到会话）：为只读/真同步会话提供花费、轮数、工具次数等桌面端看不到的统计。 */
+let ledgerCache = { at: 0, bySession: new Map() };
+function usageLedger() {
+  if (Date.now() - ledgerCache.at < 10000) return ledgerCache;
+  const bySession = new Map();
+  if (IS_WIN) {
+    const base = path.join(desktopBaseDir(), 'local-agent-mode-sessions');
+    const dayFiles = [];
+    try {
+      for (const acct of fs.readdirSync(base)) {
+        const a = path.join(base, acct);
+        let ws = []; try { ws = fs.readdirSync(a); } catch { continue; }
+        for (const w of ws) {
+          const led = path.join(a, w, 'usage-ledger');
+          try { for (const f of fs.readdirSync(led)) if (/^\d{4}-\d{2}-\d{2}\.ndjson$/.test(f)) dayFiles.push(path.join(led, f)); } catch {}
+        }
+      }
+    } catch {}
+    dayFiles.sort();
+    for (const p of dayFiles.slice(-14)) {
+      let txt; try { txt = fs.readFileSync(p, 'utf8'); } catch { continue; }
+      for (const line of txt.split('\n')) {
+        if (!line.trim()) continue;
+        let j; try { j = JSON.parse(line); } catch { continue; }
+        const sid = j && j.sessionId;
+        if (typeof sid !== 'string' || !sid.startsWith('local_')) continue;
+        const e = bySession.get(sid) || { input: 0, output: 0, cache_read: 0, cache_write: 0, cost: 0, turns: 0, tools: {}, last: 0 };
+        for (const m of Object.values(j.models || {})) {
+          e.input += m.inputTokens || 0; e.output += m.outputTokens || 0;
+          e.cache_read += m.cacheReadTokens || 0; e.cache_write += m.cacheWriteTokens || 0;
+          if (m.cost && typeof m.cost.usd === 'number') e.cost += m.cost.usd;
+        }
+        for (const [t, n] of Object.entries(j.tools || {})) e.tools[t] = (e.tools[t] || 0) + (n || 0);
+        if (j.origin === 'turn') e.turns++;
+        if (j.ts > e.last) e.last = j.ts;
+        bySession.set(sid, e);
+      }
+    }
+  }
+  ledgerCache = { at: Date.now(), bySession };
+  return ledgerCache;
+}
+
+let overrides = null;
+function loadOverrides() {
+  if (overrides) return overrides;
+  try { overrides = JSON.parse(fs.readFileSync(OVERRIDES_FILE, 'utf8')); } catch { overrides = {}; }
+  if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) overrides = {};
+  return overrides;
+}
+function saveOverrides() {
+  try {
+    fs.mkdirSync(CLAUDE_REMOTE_DIR, { recursive: true });
+    const tmp = OVERRIDES_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(overrides, null, 2));
+    fs.renameSync(tmp, OVERRIDES_FILE);
+    return true;
+  } catch (e) { log('保存覆盖文件失败:', e.message); return false; }
+}
+function overrideOf(sid) { const o = loadOverrides(); return (o && o[sid]) || {}; }
+/** 手机端 Fork / Rewind / Edit 后被新分支取代的旧子进程会话 id（列表里不再单列，转录仍在磁盘）。 */
+function phoneSupersededSet() {
+  const o = loadOverrides(); const s = new Set();
+  for (const [sid, v] of Object.entries(o || {})) if (v && typeof v === 'object' && v.superseded_by) s.add(sid);
+  return s;
+}
+
+function baseNameOf(p) {
+  const parts = String(p || '').split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : String(p || '');
+}
+function projectNameOf(rec) {
+  if (rec.sourceRepo) return baseNameOf(rec.sourceRepo);
+  return baseNameOf(rec.cwd || rec.originCwd);
+}
+
+/** 桌面端记录 + 本服务覆盖层合并出的会话元信息（没有记录时返回 null）。 */
+function desktopMetaFor(sid) {
+  if (!sid) return null;
+  const rec = desktopRecordForCli(sid);
+  const ov = overrideOf(sid);
+  const hasOv = Object.keys(ov).length > 0;
+  if (!rec && !hasOv) return null;
+  const prefs = desktopPrefs();
+  let group = null;
+  if (rec) {
+    const gid = prefs.assignments['code:' + rec.id];
+    if (gid) { const g = prefs.groups.find((x) => x.id === gid); if (g) group = { id: g.id, name: g.name }; }
+  }
+  if (ov.group_id) {
+    if (ov.group_id === '__none') group = null;
+    else { const g = prefs.groups.find((x) => x.id === ov.group_id); if (g) group = { id: g.id, name: g.name }; }
+  }
+  return {
+    desktop_id: rec ? rec.id : '',
+    title: ov.title != null ? String(ov.title) : (rec ? rec.title : ''),
+    pinned: ov.pinned != null ? !!ov.pinned : !!(rec && rec.isStarred),
+    archived: ov.archived != null ? !!ov.archived : !!(rec && rec.isArchived),
+    deleted: !!ov.deleted,
+    group,
+    project: rec ? projectNameOf(rec) : '',
+    effort: ov.effort != null ? ov.effort : (rec ? rec.effort : ''),
+    ultracode: ov.ultracode != null ? !!ov.ultracode : !!(rec && rec.ultracode),
+    completed_turns: rec ? rec.completedTurns : 0,
+    last_activity: rec ? rec.lastActivityAt : 0,
+  };
+}
+
+/** 设置里的模型映射：把别名（fable/opus/sonnet/haiku）解析成实际模型 ID 和显示名（第三方网关下显示名可能是 deepseek 等）。 */
+function modelEnv() {
+  const env = {};
+  try {
+    const s = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.claude', 'settings.json'), 'utf8'));
+    if (s && s.env && typeof s.env === 'object') Object.assign(env, s.env);
+  } catch {}
+  let defaultEffort = '';
+  try {
+    const s = JSON.parse(fs.readFileSync(path.join(os.homedir(), '.claude', 'settings.json'), 'utf8'));
+    defaultEffort = typeof s.effortLevel === 'string' ? s.effortLevel : '';
+  } catch {}
+  return { env, defaultEffort };
+}
+function modelsInfo() {
+  const { env, defaultEffort } = modelEnv();
+  const defs = [
+    ['fable', 'ANTHROPIC_DEFAULT_FABLE_MODEL', 'claude-fable-5[1m]'],
+    ['opus', 'ANTHROPIC_DEFAULT_OPUS_MODEL', 'claude-opus-5[1m]'],
+    ['sonnet', 'ANTHROPIC_DEFAULT_SONNET_MODEL', 'claude-sonnet-5[1m]'],
+    ['haiku', 'ANTHROPIC_DEFAULT_HAIKU_MODEL', 'claude-haiku-5-5'],
+  ];
+  const seen = new Set(); const models = [];
+  for (const [alias, key, def] of defs) {
+    const id = env[key] || def; if (seen.has(id)) continue; seen.add(id);
+    const base = id.replace(/\[[^\]]*\]$/, '');
+    const name = env['ANTHROPIC_DEFAULT_' + alias.toUpperCase() + '_MODEL_NAME'] || base;
+    models.push({
+      id, alias,
+      name,
+      // 用户把多个别名都映射到同一个上游模型时，用别名前缀区分，避免菜单出现看起来一模一样的行
+      label: name.toLowerCase() === base.toLowerCase() ? name : alias[0].toUpperCase() + alias.slice(1) + ' · ' + name,
+      description: env['ANTHROPIC_DEFAULT_' + alias.toUpperCase() + '_MODEL_DESCRIPTION'] || '',
+    });
+  }
+  return { models, efforts: ['low', 'medium', 'high', 'xhigh', 'max'], default_effort: defaultEffort || 'high', default_model: NEW_SESSION_MODEL };
+}
+/** 把会话的模型 ID（可能已去掉 [1m] 后缀）映射成桌面端样式的显示名。 */
+function displayModelName(model) {
+  const m = String(model || '').replace(/\[[^\]]*\]$/, '');
+  if (!m) return '';
+  for (const x of modelsInfo().models) {
+    if (x.id.replace(/\[[^\]]*\]$/, '') === m || x.alias === m) return x.name;
+  }
+  return m;
+}
+
+/** Claude 桌面端把每个交互式会话登记在 ~/.claude/sessions/<pid>.json（进程退出后文件会被清理）。 */
+function listLiveSessions() {
+  const out = [];
+  for (const root of allRoots()) {
+    const dir = root.claude + '/sessions';
+    let files = [];
+    try { files = fs.readdirSync(dir).filter((f) => /^\d+\.json$/.test(f)); } catch { continue; }
+    let alivePids = null;
+    if (root.kind === 'wsl') {
+      try { alivePids = new Set(fs.readdirSync(root.uncBase + '/proc').filter((x) => /^\d+$/.test(x))); } catch { continue; }
+    }
+    for (const f of files) {
+      const pid = Number(f.slice(0, -5));
+      if (alivePids ? !alivePids.has(String(pid)) : !isAlive(pid)) continue;
+      try {
+        const j = JSON.parse(fs.readFileSync(dir + '/' + f, 'utf8'));
+        if (!j || typeof j.pid !== 'number' || typeof j.sessionId !== 'string') continue;
+        if (!j.cwd) continue;
+        j._root = root;
+        out.push(j);
+      } catch { /* 半写入的文件，下次再读 */ }
+    }
+  }
+  return out;
+}
+
+function findTranscriptInRoot(root, sessionId, cwd) {
+  const base = root.claude + '/projects';
+  if (cwd) {
+    const direct = base + '/' + sanitizeProjectDir(cwd) + '/' + sessionId + '.jsonl';
+    if (fs.existsSync(direct)) return direct;
+  }
+  try {
+    for (const d of fs.readdirSync(base)) {
+      const p = base + '/' + d + '/' + sessionId + '.jsonl';
+      if (fs.existsSync(p)) return p;
+    }
+  } catch { /* project dir 不存在 */ }
+  return null;
+}
+function findTranscript(sessionId, cwd) {
+  // 同一个会话可能同时在本机（桌面端 SSH/远程连接留下的 ssh-<id> 存根）和 WSL 里各有一份转录：
+  // 优先选「该根目录能访问 cwd」的那份，否则续接时会拿本机存根里的 Linux 路径去本机找目录而报错
+  let fallback = null;
+  for (const root of allRoots()) {
+    const p = findTranscriptInRoot(root, sessionId, cwd);
+    if (!p) continue;
+    if (!cwd || cwdExistsIn(root, cwd)) return p;
+    if (!fallback) fallback = p;
+  }
+  return fallback;
+}
+
+function stripSystemReminders(s) {
+  return String(s).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+}
+
+function readRange(fd, start, len) {
+  const buf = Buffer.alloc(len);
+  const n = fs.readSync(fd, buf, 0, len, start);
+  return buf.toString('utf8', 0, n);
+}
+
+/** 从转录文件提取元信息：cwd、标题（custom-title 或首条用户消息）、最后使用的模型。只读首尾各一段，避免加载大文件。 */
+function extractHistoryMeta(file, size) {
+  const fd = fs.openSync(file, 'r');
+  let head = '', tail = '';
+  try {
+    if (size <= 160000) { head = readRange(fd, 0, size); tail = head; }
+    else { head = readRange(fd, 0, 80000); tail = readRange(fd, size - 80000, 80000); }
+  } finally { fs.closeSync(fd); }
+  let cwd = null, name = '', model = null, firstPrompt = '';
+  for (const l of head.split('\n')) {
+    if (!l.trim()) continue;
+    let j; try { j = JSON.parse(l); } catch { continue; }
+    if (!cwd && typeof j.cwd === 'string') cwd = j.cwd;
+    if (j.type === 'custom-title' && j.customTitle) name = j.customTitle;
+    if (!firstPrompt && j.type === 'user' && !j.isMeta) {
+      const c = j.message && j.message.content;
+      let t = '';
+      if (typeof c === 'string') t = c;
+      else if (Array.isArray(c)) { const b = c.find((x) => x && x.type === 'text'); if (b) t = b.text || ''; }
+      t = stripSystemReminders(t);
+      if (t) firstPrompt = t.replace(/\s+/g, ' ').slice(0, 60);
+    }
+  }
+  for (const l of tail.split('\n')) { // 尾部覆盖更新的标题 / 模型
+    if (!l.trim()) continue;
+    let j; try { j = JSON.parse(l); } catch { continue; }
+    if (j.type === 'custom-title' && j.customTitle) name = j.customTitle;
+    if (j.type === 'assistant' && j.message && typeof j.message.model === 'string' && j.message.model !== '<synthetic>') model = j.message.model;
+  }
+  return { cwd, name, model, firstPrompt };
+}
+
+const historyCache = new Map(); // file -> { mtime, size, meta }
+let historyListCache = { at: 0, limit: 0, list: null };
+const UUID_FILE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$/i;
+
+/** 扫描各根目录 ~/.claude/projects 下的转录文件（不含子代理 sidechain），按修改时间取最近的若干条。 */
+function listHistorySessions(limit = 80) {
+  if (historyListCache.list && historyListCache.limit === limit && Date.now() - historyListCache.at < 4000) return historyListCache.list;
+  const files = [];
+  for (const root of allRoots()) {
+    const base = root.claude + '/projects';
+    let dirs = [];
+    try { dirs = fs.readdirSync(base); } catch { continue; }
+    // WSL 里旧会话的转录很多（几百个）：每个根目录只取最近修改的一批，免得每次都 stat 上百个文件
+    const inRoot = [];
+    for (const d of dirs) {
+      let names; try { names = fs.readdirSync(base + '/' + d); } catch { continue; }
+      for (const f of names) {
+        if (!UUID_FILE_RE.test(f)) continue;
+        const p = base + '/' + d + '/' + f;
+        let st; try { st = fs.statSync(p); } catch { continue; }
+        inRoot.push({ p, sid: f.slice(0, 36), mtime: st.mtimeMs, size: st.size, root });
+      }
+    }
+    inRoot.sort((a, b) => b.mtime - a.mtime);
+    for (const f of inRoot.slice(0, root.kind === 'win' ? limit : 60)) files.push(f);
+  }
+  files.sort((a, b) => b.mtime - a.mtime);
+  const out = [];
+  for (const f of files) {
+    if (out.length >= limit) break;
+    const hit = historyCache.get(f.p);
+    let meta;
+    if (hit && hit.mtime === f.mtime && hit.size === f.size) meta = hit.meta;
+    else {
+      try { meta = extractHistoryMeta(f.p, f.size); } catch { continue; }
+      historyCache.set(f.p, { mtime: f.mtime, size: f.size, meta });
+    }
+    if (!meta.cwd) continue;
+    if (!cwdExistsIn(f.root, meta.cwd)) continue;
+    out.push({
+      session_id: f.sid, name: meta.name || meta.firstPrompt || '', cwd: meta.cwd,
+      owner: 'history', live: false, status: '', updated_at: Math.round(f.mtime), model: meta.model || null,
+      env: f.root.kind === 'wsl' ? ('WSL · ' + f.root.distro) : '',
+    });
+  }
+  historyListCache = { at: Date.now(), limit, list: out };
+  return out;
+}
+
+/** 合并三类会话：桌面端运行中（Windows + WSL）、本服务正在控制的、历史会话；再叠上桌面端存储里的标题/置顶/归档/分组。 */
+function buildSessions() {
+  const out = new Map();
+  const lives = listLiveSessions();
+  const desktopLiveSids = new Set();
+  for (const s of lives) {
+    const isWsl = s._root && s._root.kind === 'wsl';
+    // 桌面端会话：entrypoint 是桌面端，且带 hostSessionId（或该 cli id 归桌面端记录所有）；本服务自己拉起的子进程不算桌面端
+    const owner = String(s.entrypoint || '').startsWith('claude-desktop') && (s.hostSessionId || desktopRecordForCli(s.sessionId)) ? 'desktop' : 'terminal';
+    if (owner === 'desktop') desktopLiveSids.add(s.sessionId);
+    out.set(s.sessionId, {
+      session_id: s.sessionId, name: s.name || '', cwd: s.cwd,
+      owner,
+      live: true, status: s.status === 'busy' ? 'busy' : 'idle',
+      updated_at: s.updatedAt || s.startedAt || 0,
+      env: isWsl ? ('WSL · ' + s._root.distro) : '',
+    });
+  }
+  if (attachMode !== 'none' && sessionInfo.session_id) {
+    const waitingNow = attachMode === 'waiting';
+    out.set(sessionInfo.session_id, {
+      session_id: sessionInfo.session_id, name: sessionInfo.name || '', cwd: sessionInfo.cwd,
+      owner: 'remote', live: !waitingNow, status: waitingNow ? '' : (busy ? 'busy' : 'idle'), updated_at: Date.now(),
+      env: sessionInfo.env || '', waiting: waitingNow || undefined,
+    });
+  }
+  // 手机独立对话（Fork / 新建 / 续接 / 回退 / 编辑 产生）：branches.json 里的每一条都单列出来（含还没发过消息的）
+  for (const [bsid, bi] of Object.entries(loadBranches())) {
+    if (!bi || overrideOf(bsid).deleted) continue;
+    if (desktopLiveSids.has(bsid)) continue; // 桌面端正开着同名 cli 会话：按桌面会话显示，不当作手机分支
+    const cur = attachMode === 'child' && sessionInfo.session_id === bsid;
+    const running = cur && (!!child || !!pendingAttach || (childLaunch && childLaunch.sid === bsid));
+    const prev = out.get(bsid);
+    const forkTag = bi.kind === 'fork' ? ' (Fork)' : '';
+    out.set(bsid, {
+      name: (bi.name || (prev && prev.name) || '') + forkTag,
+      session_id: bsid,
+      cwd: bi.cwd || (prev && prev.cwd) || CWD,
+      owner: 'remote', live: !!running, status: running && busy ? 'busy' : (running ? 'idle' : ''),
+      updated_at: bi.updated_at || (prev && prev.updated_at) || Date.now(), env: bi.env || '',
+      branch: bi.kind || 'fork', phone_branch: true,
+      model: bi.model || '', effort: bi.effort || '', ultracode: !!bi.ultracode,
+    });
+  }
+  for (const h of listHistorySessions()) if (!out.has(h.session_id)) out.set(h.session_id, h);
+  // 桌面端 Rewind / Fork 换下来的旧 cli 转录不单独列出（它们和现在接管它的那条是同一个会话）；桌面端自己派生出的副本照常列出
+  const superseded = supersededCliSet();
+  for (const old of superseded) if (!out.get(old)?.live) out.delete(old);
+  // 手机端 Fork / Rewind / Edit 后留下的旧子进程分支同样不单列
+  const psup = phoneSupersededSet();
+  for (const old of psup) if (!out.get(old)?.live) out.delete(old);
+
+  // 桌面端存储里有记录、但转录还没被扫进历史列表的会话（例如刚建的、刚回退还没继续的）也补进来
+  for (const rec of desktopStore().records) {
+    const cliNow = rec.cli ? (rewindLeafOf(rec) || rec.cli) : '';
+    if (!cliNow || out.has(cliNow)) continue;
+    out.set(cliNow, {
+      session_id: cliNow, name: rec.title || '', cwd: rec.cwd || rec.originCwd || '',
+      owner: 'desktop', live: false, status: '',
+      updated_at: rec.lastActivityAt || rec.createdAt || 0,
+      env: rec.distro ? ('WSL · ' + rec.distro) : '',
+    });
+  }
+
+  const list = [];
+  for (const item of out.values()) {
+    const dm = desktopMetaFor(item.session_id);
+    if (dm) {
+      if (dm.deleted) continue; // 已从手机端删除（本服务覆盖层）
+      if (dm.title) item.name = dm.title;
+      item.pinned = dm.pinned; item.archived = dm.archived;
+      item.desktop_id = dm.desktop_id;
+      item.group_id = dm.group ? dm.group.id : ''; item.group_name = dm.group ? dm.group.name : '';
+      item.project = dm.project || baseNameOf(item.cwd);
+      item.effort = dm.effort || ''; item.ultracode = dm.ultracode;
+      item.completed_turns = dm.completed_turns;
+      if (dm.last_activity > (item.updated_at || 0)) item.updated_at = dm.last_activity;
+    } else {
+      item.pinned = false; item.archived = false; item.group_id = ''; item.group_name = '';
+      item.project = baseNameOf(item.cwd); item.effort = ''; item.ultracode = false;
+    }
+    list.push(item);
+  }
+  list.sort((a, b) => (Number(b.live) - Number(a.live)) || (b.updated_at - a.updated_at));
+  return list;
+}
+
+/** 桌面端侧栏结构（置顶 / 手建分组 / 未分组 / 已归档）+ 项目列表（新建会话时选项目用）。 */
+function sectionsInfo() {
+  const prefs = desktopPrefs();
+  const sections = prefs.sections
+    .filter((s) => s.shown && (s.kind === 'pinned' || s.kind === 'manual' || s.kind === 'sessions'))
+    .map((s) => ({ id: s.id, kind: s.kind, name: s.name, collapsed: s.collapsed }));
+  return { sections, groups: prefs.groups };
+}
+
+function listProjects() {
+  const map = new Map();
+  const add = (cwd, env, last, repo, live) => {
+    if (!cwd) return;
+    const key = env + '|' + cwd;
+    const p = map.get(key) || { cwd, env, repo: '', count: 0, live: 0, last_at: 0 };
+    p.count++; if (live) p.live++;
+    if (last > p.last_at) p.last_at = last;
+    if (repo) p.repo = repo;
+    map.set(key, p);
+  };
+  for (const r of desktopStore().records) {
+    if (overrideOf(r.cli).deleted) continue;
+    add(r.cwd || r.originCwd, r.distro ? ('WSL · ' + r.distro) : '', r.lastActivityAt || 0, r.sourceRepo, 0);
+  }
+  for (const s of listLiveSessions()) add(s.cwd, s._root && s._root.kind === 'wsl' ? ('WSL · ' + s._root.distro) : '', s.updatedAt || Date.now(), '', 1);
+  const psup = phoneSupersededSet();
+  for (const h of listHistorySessions()) if (!psup.has(h.session_id)) add(h.cwd, h.env || '', h.updated_at || 0, '', 0);
+  add(CWD, '', 0, '', 0);
+  for (const r of wslRoots()) add(r.linuxHome, 'WSL · ' + r.distro, 0, '', 0);
+  const items = [...map.values()].map((p) => ({ ...p, name: p.repo ? baseNameOf(p.repo) : baseNameOf(p.cwd) }))
+    .sort((a, b) => (b.last_at - a.last_at) || (b.count - a.count));
+  return { type: 'projects', items };
+}
+
+function sessionsPayload() {
+  return { type: 'sessions', items: buildSessions(), active: attachMode !== 'none' ? sessionInfo.session_id : null, ...sectionsInfo() };
+}
+
+// =====================================================================
+// 桌面端转录 → 事件流（镜像模式与历史回放共用）
+// =====================================================================
+function shortPath(p) {
+  try { const base = sessionInfo.cwd || CWD; const rel = path.relative(base, p); return rel && !rel.startsWith('..') ? rel : p; } catch { return p; }
+}
+function summarizeInput(name, input) {
+  if (!input || typeof input !== 'object') return '';
+  if (input.file_path) return shortPath(String(input.file_path)).slice(0, 160);
+  if (name === 'AskUserQuestion' && Array.isArray(input.questions)) return `向你提问（${input.questions.length} 个问题）`;
+  if (name === 'ExitPlanMode') return '计划等待批准';
+  const pick = input.path || input.command || input.pattern || input.url || input.description || input.prompt;
+  if (pick) return String(pick).slice(0, 160);
+  try { return JSON.stringify(input).slice(0, 160); } catch { return ''; }
+}
+function flattenToolResult(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map((c) => (c && typeof c === 'object' ? (c.text || c.content || '') : String(c))).join('\n');
+  }
+  return '';
+}
+
+/** 工具输入的可读全文（展开工具调用行时显示）：命令/路径/参数等，截断到 2400 字。 */
+function toolInputText(input) {
+  if (!input || typeof input !== 'object') return '';
+  try {
+    const parts = [];
+    for (const k of ['command', 'file_path', 'path', 'pattern', 'url', 'description', 'prompt', 'content', 'old_string', 'new_string', 'query']) {
+      if (typeof input[k] === 'string' && input[k].trim()) parts.push(k + ': ' + input[k].slice(0, 800));
+    }
+    if (!parts.length) parts.push(JSON.stringify(input).slice(0, 1200));
+    return parts.join('\n').slice(0, 2400);
+  } catch { return ''; }
+}
+
+function emitSessionEvent() {
+  broadcast({
+    type: 'session', session_id: sessionInfo.session_id, cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name,
+    permission_mode: sessionInfo.permission_mode, env: sessionInfo.env || '', readonly: attachMode === 'mirror' || attachMode === 'waiting', live: attachMode === 'live',
+    waiting: attachMode === 'waiting',
+    effort: sessionInfo.effort || '', ultracode: !!sessionInfo.ultracode,
+    model_name: displayModelName(sessionInfo.model),
+    fork_allowed: attachMode === 'child', sidechat_allowed: true,
+  });
+}
+
+/** 把桌面端转录的一行转换成手机端事件（可能 0 个或多个）。 */
+function convertDesktopLine(j) {
+  const out = [];
+  if (!j || typeof j !== 'object' || j.isSidechain) return out;
+  switch (j.type) {
+    case 'user': {
+      // 桌面端转录里，用户发起的行会带 permissionMode（如 auto/default/plan），据此跟踪原会话的权限模式
+      if (typeof j.permissionMode === 'string' && j.permissionMode && j.permissionMode !== sessionInfo.permission_mode) {
+        sessionInfo.permission_mode = j.permissionMode;
+        out.push({ type: 'session', session_id: sessionInfo.session_id, cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name, permission_mode: sessionInfo.permission_mode, env: sessionInfo.env || '' });
+      }
+      if (j.isMeta || j.isCompactSummary || j.isVisibleInTranscriptOnly) break; // 压缩摘要/仅转录可见的提示不当作用户消息
+      if (j.origin && (j.origin.kind === 'task-notification' || j.origin.kind === 'system')) break; // 任务通知不是人发的
+      const c = j.message && j.message.content;
+      const origin = (j.origin && j.origin.kind) || '';
+      const humanOrigin = origin === 'human' || origin === '';
+      if (typeof c === 'string') {
+        if (humanOrigin) { const t = stripSystemReminders(c); if (t) out.push({ type: 'user', text: t, msg_id: j.uuid || '', parent_id: j.parentUuid || '' }); }
+        break;
+      }
+      if (Array.isArray(c)) {
+        let humanText = '';
+        let hasAtt = false;
+        for (const b of c) {
+          if (!b || typeof b !== 'object') continue;
+          if (b.type === 'image' || b.type === 'document') hasAtt = true;
+          if (b.type === 'tool_result') {
+            // 手机端请求切换权限模式：桌面端会话里的 Claude 调用 set_session_permission_mode 工具，结果行告诉我们是否成功
+            if (mirror && mirror.modeSwitches && mirror.modeSwitches.has(b.tool_use_id)) {
+              const mm = mirror.modeSwitches.get(b.tool_use_id);
+              mirror.modeSwitches.delete(b.tool_use_id);
+              if (!b.is_error) {
+                sessionInfo.permission_mode = mm;
+                out.push({ type: 'session', session_id: sessionInfo.session_id, cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name, permission_mode: mm, env: sessionInfo.env || '' });
+                out.push({ type: 'notice', text: `权限模式已切换为: ${mm}` });
+              } else {
+                const em = flattenToolResult(b.content).replace(/\s+/g, ' ').slice(0, 200);
+                out.push({ type: 'notice', text: `桌面端未切换权限模式${em ? '：' + em : ''}` });
+              }
+            }
+            const text = flattenToolResult(b.content);
+            out.push({ type: 'tool_result', tool_use_id: b.tool_use_id, is_error: !!b.is_error, preview: text.slice(0, 500), truncated: text.length > 500, full: text.slice(0, 4000) });
+          } else if (b.type === 'text' && humanOrigin) {
+            humanText += stripSystemReminders(b.text || '');
+          }
+        }
+        if (humanText.trim()) out.push({ type: 'user', text: humanText.trim(), msg_id: j.uuid || '', parent_id: j.parentUuid || '', att: hasAtt || undefined });
+      }
+      break;
+    }
+    case 'assistant': {
+      const m = j.message || {};
+      const c = m.content;
+      if (Array.isArray(c)) {
+        for (const b of c) {
+          if (!b || typeof b !== 'object') continue;
+          if (b.type === 'thinking' && b.thinking) out.push({ type: 'delta', kind: 'thinking', text: String(b.thinking) });
+          else if (b.type === 'text' && b.text) out.push({ type: 'delta', kind: 'text', text: String(b.text) });
+          else if (b.type === 'tool_use') {
+            if (mirror && mirror.modeSwitches && b.name === 'mcp__ccd_session_mgmt__set_session_permission_mode' && b.input && typeof b.input === 'object') {
+              const mm = b.input.mode || b.input.permission_mode;
+              if (typeof mm === 'string' && mm) mirror.modeSwitches.set(b.id, mm);
+            }
+            const desc = (b.input && typeof b.input === 'object' && typeof b.input.description === 'string') ? b.input.description.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
+            out.push({ type: 'tool_use', id: b.id, name: b.name, summary: summarizeInput(b.name, b.input), input: toolInputText(b.input), desc });
+          }
+        }
+      }
+      if (m.stop_reason === 'end_turn') out.push({ type: 'turn_end', is_error: false, cost_usd: null, duration_ms: null });
+      if (m.model && m.model !== '<synthetic>' && m.model !== sessionInfo.model) {
+        sessionInfo.model = m.model;
+        out.push({ type: 'session', session_id: sessionInfo.session_id, cwd: sessionInfo.cwd, model: m.model, name: sessionInfo.name, permission_mode: sessionInfo.permission_mode, env: sessionInfo.env || '' });
+      }
+      break;
+    }
+    case 'attachment': {
+      // 通过 cc-msg 管道注入到运行中会话的消息（真同步）不会产生 user 行，而是记成一条
+      // attachment: { type:'queued_command', prompt, origin:{ kind:'peer' } }。这里把它还原成用户气泡；
+      // 人类在桌面端的输入（kind:'human'）另有正常的 user 行，任务通知（kind:'task-notification'）不显示。
+      const a = j.attachment;
+      if (a && a.type === 'queued_command') {
+        // 真同步（peer）与桌面端运行中排队发的消息（human）都会记成 queued_command；两者都没有对应的 user 行。
+        // prompt 通常是字符串；桌面端带图片打断时是 content 块数组（image… + text），也要还原成用户气泡。
+        const kind = (a.origin && a.origin.kind) || '';
+        if (kind === 'peer' || kind === 'remote' || kind === 'cross-session' || kind === 'human') {
+          let text = ''; let att = false;
+          if (typeof a.prompt === 'string') text = a.prompt;
+          else if (Array.isArray(a.prompt)) {
+            for (const b of a.prompt) {
+              if (!b || typeof b !== 'object') continue;
+              if (b.type === 'image' || b.type === 'document') att = true;
+              else if (b.type === 'text' && typeof b.text === 'string') text += stripSystemReminders(b.text);
+            }
+          }
+          text = text.trim();
+          if (text || att) out.push({ type: 'user', text, peer: kind !== 'human', msg_id: j.uuid || '', parent_id: j.parentUuid || '', source_id: a.source_uuid || '', att: att || undefined });
+        }
+      }
+      break;
+    }
+    case 'custom-title': {
+      if (j.customTitle && j.customTitle !== sessionInfo.name) {
+        sessionInfo.name = j.customTitle;
+        out.push({ type: 'session', session_id: sessionInfo.session_id, cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name, permission_mode: sessionInfo.permission_mode, env: sessionInfo.env || '' });
+      }
+      break;
+    }
+    default:
+      break; // queue-operation / api-request-* / file-history-* / last-prompt 等不是对话内容
+  }
+  return out;
+}
+
+/** 记下消息身份（uuid / 父节点 / 文本 / 是否带附件），供长按菜单的 Fork / Rewind / Edit 定位。 */
+function noteUserEvent(ev) {
+  if (ev.type === 'user') {
+    // 用户气泡的身份：user 行用行 uuid；queued_command 用附件行 uuid（source_uuid 不在转录里）；
+    // 子进程 stdin 消息在 --replay-user-messages 回显里带 uuid。都没有时只能用文本兜底。
+    const id = ev.msg_id || ev.source_id || ev.uuid || '';
+    if (id) rememberMark(id, ev.parent_id || '', ev.text || '', !!ev.attachments);
+  } else if (ev.type === 'tool_use') {
+    rememberMark('tu:' + ev.id, '', ev.name || '', false); // 记下工具调用所在位置，用于计算「停在某个工具调用处」的前一条消息
+  }
+}
+
+/** 把转录文件整段回放进 transcript（旧实现，保留备用：线性回放整棵树）。 */
+function loadHistoryFromTranscript(file) {
+  let txt;
+  try { txt = fs.readFileSync(file, 'utf8'); } catch { return; }
+  for (const line of txt.split('\n')) {
+    const l = line.trim();
+    if (!l) continue;
+    let j; try { j = JSON.parse(l); } catch { continue; }
+    for (const ev of convertDesktopLine(j)) { noteUserEvent(ev); record(ev); }
+  }
+}
+
+// =====================================================================
+// 历史回放（按祖先链重建）
+// =====================================================================
+// Claude Code 的转录是「树」而不是线性日志：同一个文件里躺着改写前的旧分支、同一条回复的并行兄弟行
+//（同 message.id 的多行 assistant），以及 compact 边界（parentUuid 为空、logicalParentUuid 指向压缩前的末尾）。
+// 手机端要看到「从最新一条消息往前的完整对话」，必须从叶子沿 parentUuid ∨ compact 边界的 logicalParentUuid 走出主链，
+// 再补上：① 和主链同 message.id 的兄弟 assistant 行（并行工具调用各占一行）② 结果被主链引用的 tool_result 行
+//（它们是「链上工具调用的子节点」，但不在叶子链上）。只按文件顺序线性回放会把整棵树的旧分支、重放片段都灌进来。
+function lineParent(j) {
+  if (!j) return '';
+  if (j.parentUuid) return j.parentUuid;
+  if (j.type === 'system' && j.subtype === 'compact_boundary' && j.logicalParentUuid) return j.logicalParentUuid;
+  return '';
+}
+function lineNodeId(j) { return (typeof j.uuid === 'string' && j.uuid) || ''; }
+/** 从叶子走主链（parentUuid ∨ compact 边界的 logicalParentUuid）。返回 Set(uuid)。 */
+function walkAncestors(map, leaf) {
+  const chain = new Set();
+  let cur = leaf, guard = 0;
+  while (cur && map.has(cur) && !chain.has(cur) && guard++ < 200000) {
+    chain.add(cur);
+    cur = lineParent(map.get(cur).line);
+  }
+  return chain;
+}
+/** 主链 + 并行兄弟 assistant 行 + 被引用工具调用的 tool_result 行（含兄弟行的工具调用）；返回 Set(uuid)。 */
+function ancestryWithSiblings(lines, map, leaf) {
+  const chain = walkAncestors(map, leaf);
+  const keep = new Set(chain);
+  if (!chain.size) return keep;
+  const mids = new Set(); // 主链 assistant 行的 message.id
+  for (const u of chain) {
+    const j = map.get(u).line;
+    if (j.type === 'assistant' && j.message && j.message.id) mids.add(j.message.id);
+  }
+  // ① 同一 message.id 的并行兄弟行（并行工具调用各占一行）
+  for (const j of lines) if (!j.isSidechain && j.type === 'assistant' && j.uuid && j.message && mids.has(j.message.id)) keep.add(j.uuid);
+  // ② 这些 assistant 行里的 tool_use（含只在兄弟行里的）对应的 tool_result 行（它们是该 tool_use 的子节点，不在叶子链上）
+  const tuIdx = new Map(); // tool_use.id -> 首次出现的行下标
+  for (const u of keep) {
+    const m = map.get(u); if (!m) continue;
+    const j = m.line;
+    if (j.type !== 'assistant') continue;
+    for (const b of (j.message && j.message.content) || []) if (b && b.type === 'tool_use' && b.id && !tuIdx.has(b.id)) tuIdx.set(b.id, m.idx);
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const j = lines[i];
+    if (j.isSidechain || j.type !== 'user' || !j.uuid) continue;
+    const c = j.message && j.message.content;
+    if (!Array.isArray(c)) continue;
+    for (const b of c) if (b && b.type === 'tool_result' && tuIdx.has(b.tool_use_id) && i > tuIdx.get(b.tool_use_id)) { keep.add(j.uuid); break; }
+  }
+  return keep;
+}
+/** 历史会话（child 续接 / 桌面 fork 副本）：按祖先链回放完整对话（主链 + 并行兄弟 + 被引用的结果）。 */
+function loadHistoryByAncestry(file) {
+  const ti = transcriptIndex(file);
+  if (!ti) return 0;
+  const keep = ancestryWithSiblings(ti.lines, ti.map, ti.leaf);
+  let n = 0;
+  for (const j of ti.lines) {
+    if (!j || j.isSidechain || typeof j.uuid !== 'string' || !j.uuid || !keep.has(j.uuid)) continue;
+    const since = tsOfLine(j);
+    for (const ev of convertDesktopLine(j)) { noteUserEvent(ev); record(ev); trackLiveEvent(ev, since, true); n++; }
+  }
+  return n;
+}
+
+// =====================================================================
+// 镜像模式：跟随桌面端正在运行的会话（只读）
+// =====================================================================
+function applyDesktopStatus(s) {
+  if (!mirror) return;
+  let changed = false;
+  const state = s.status === 'busy' ? 'busy' : 'ready';
+  if (state !== mirror.lastStatus) {
+    mirror.lastStatus = state;
+    busy = state === 'busy';
+    broadcast({ type: 'status', state });
+    if (!busy) { runningTools.clear(); callStarted.clear(); emitActivity(null); }
+    else if (!activity) {
+      // 注册表里的 statusUpdatedAt / promptedAt 只在桌面端状态切换时才刷新（长轮次中途压缩续跑时会停留在旧值），
+      // 不可信；这里在刚变为 busy 时从当前时刻起算，随后转录里的 user / api-request 行会把起点校回消息时间。
+      turnAnchor = Date.now();
+      emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor });
+    }
+    changed = true;
+  }
+  if (s.name && s.name !== sessionInfo.name) {
+    sessionInfo.name = s.name;
+    emitSessionEvent();
+    changed = true;
+  }
+  if (changed) broadcast(sessionsPayload(), { store: false });
+}
+
+// ---------- 转录索引：给用户消息长按的 Fork / Rewind / Edit 定位切点 ----------
+// { lines, map: Map(uuid -> { line, idx }), leaf, chain: Set(uuid) }；chain = 从最新一条消息沿 parentUuid（∨ compact 边界 logicalParentUuid）走出的当前分支
+let tiCache = { file: '', mtime: 0, size: 0, ti: null };
+function transcriptIndex(file) {
+  let st; try { st = fs.statSync(file); } catch { return null; }
+  if (tiCache.file === file && tiCache.mtime === st.mtimeMs && tiCache.size === st.size) return tiCache.ti;
+  let txt; try { txt = fs.readFileSync(file, 'utf8'); } catch { return null; }
+  const lines = []; const map = new Map();
+  let leaf = '';
+  for (const raw of txt.split('\n')) {
+    const l = raw.trim(); if (!l) continue;
+    let j; try { j = JSON.parse(l); } catch { continue; }
+    lines.push(j);
+    if (typeof j.uuid === 'string' && j.uuid && !map.has(j.uuid)) map.set(j.uuid, { line: j, idx: lines.length - 1 });
+    if (!j.isSidechain && typeof j.uuid === 'string' && j.uuid && (j.type === 'user' || j.type === 'assistant') && !j.isMeta) leaf = j.uuid;
+  }
+  const chain = walkAncestors(map, leaf);
+  const ti = { lines, map, leaf, chain };
+  tiCache = { file, mtime: st.mtimeMs, size: st.size, ti };
+  return ti;
+}
+
+/** 转录行里的「显示用用户文本」：user 行去掉系统注入块；queued_command 取 prompt。 */
+function textOfLine(j) {
+  if (!j) return '';
+  if (j.type === 'user') {
+    const c = j.message && j.message.content;
+    if (typeof c === 'string') return stripSystemReminders(c);
+    if (Array.isArray(c)) { let t = ''; for (const b of c) if (b && b.type === 'text') t += stripSystemReminders(b.text || ''); return t.trim(); }
+  }
+  if (j.type === 'attachment' && j.attachment && j.attachment.type === 'queued_command') return String(j.attachment.prompt || '').trim();
+  return '';
+}
+
+/**
+ * 某条用户消息之前的安全切点：沿 parentUuid 向上找最近的、stop_reason=end_turn 的 assistant 行
+ *（与桌面端 Rewind 的 forkPoint 一致：保留到上一轮完整回复结束）；找不到就退而求其次用最近的 assistant 行；
+ * 都没有 → ''（这条消息之前没有任何助手回复）。
+ */
+function resolveAnchor(file, msgId) {
+  const ti = transcriptIndex(file);
+  if (!ti) return { err: '找不到会话转录文件' };
+  const m = ti.map.get(msgId);
+  if (!m) return { err: '这条消息不在当前转录里（可能还没写入，或来自更早的分支/压缩前的记录），请稍后再试' };
+  if (!ti.chain.has(msgId)) return { err: '这条消息已不在当前分支上，不能从这里 Fork / Rewind' };
+  let cur = lineParent(m.line);
+  let nearest = '';
+  const seen = new Set();
+  while (cur && ti.map.has(cur) && !seen.has(cur) && seen.size < 200000) {
+    seen.add(cur);
+    const n = ti.map.get(cur).line;
+    if (n.type === 'assistant' && ti.chain.has(cur)) {
+      if (!nearest) nearest = cur;
+      const sr = n.message && n.message.stop_reason;
+      if (sr === 'end_turn') return { anchor: cur, ti };
+    }
+    cur = lineParent(n);
+  }
+  return { anchor: nearest, ti };
+}
+
+/** 把转录文件里「切点及它的祖先链」按文件顺序回放进 transcript（等同于 CLI --resume-session-at 拷出的前缀）。 */
+function loadHistoryAtCut(file, cut) {
+  if (!cut) return 0;
+  const ti = transcriptIndex(file);
+  if (!ti || !ti.map.has(cut)) return 0;
+  const keep = ancestryWithSiblings(ti.lines, ti.map, cut);
+  const kept = ti.lines.filter((j) => j && !j.isSidechain && typeof j.uuid === 'string' && j.uuid && keep.has(j.uuid));
+  let n = 0;
+  for (const j of kept) {
+    const since = tsOfLine(j);
+    for (const ev of convertDesktopLine(j)) { noteUserEvent(ev); record(ev); trackLiveEvent(ev, since, true); n++; }
+  }
+  return n;
+}
+
+function readNewTranscript(silent = false) {
+  if (!mirror) return;
+  let st; try { st = fs.statSync(mirror.file); } catch { return; }
+  let rewritten = false;
+  if (st.size < mirror.offset) {
+    // 转录被截断/重写（桌面端在运行中的进程里做了 Rewind）：按祖先链重建整段历史（只包括当前分支，不含旧分支），
+    // 不把旧内容广播出去；下一次 broadcastAttached 会把重建后的 history 一次性发给客户端。
+    log('转录文件变小（', mirror.offset, '→', st.size, '），按桌面端回退重建历史');
+    mirror.offset = st.size; mirror.pending = '';
+    rewritten = true;
+    const rebuilt = rebuildMirrorHistory(mirror);
+    if (rebuilt && !silent) {
+      broadcastAttached();
+      broadcast({ type: 'notice', text: '桌面端已回退到更早的消息，手机已自动同步' });
+      broadcast(sessionsPayload(), { store: false });
+    }
+    return;
+  }
+  if (st.size === mirror.offset) return;
+  const len = st.size - mirror.offset;
+  const buf = Buffer.alloc(len);
+  const fd = fs.openSync(mirror.file, 'r');
+  try { fs.readSync(fd, buf, 0, len, mirror.offset); } finally { fs.closeSync(fd); }
+  mirror.offset = st.size;
+  mirror.pending += buf.toString('utf8');
+  let i;
+  while ((i = mirror.pending.indexOf('\n')) >= 0) {
+    const line = mirror.pending.slice(0, i).trim();
+    mirror.pending = mirror.pending.slice(i + 1);
+    if (!line) continue;
+    let j; try { j = JSON.parse(line); } catch { continue; }
+    applyTranscriptLine(j, silent);
+  }
+}
+function applyTranscriptLine(j, silent) {
+  if (j.type === 'call-started') { onCallStarted(j, silent); return; }
+  if (j.type === 'api-request') {
+    // 新一次模型请求开始：桌面端等思考真正开始流式输出才从工具标签切到 Thinking（TTFT 中位 ~1.3s），这里延迟切换
+    const t = tsOfLine(j);
+    if (!turnAnchor) turnAnchor = t;
+    if (!runningTools.size) { if (silent) emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor }, true); else scheduleThinking(); }
+    return;
+  }
+  const q = !!silent;
+  for (const ev of convertDesktopLine(j)) {
+    noteUserEvent(ev);
+    if (q) record(ev); else broadcast(ev);
+    trackLiveEvent(ev, tsOfLine(j), q);
+  }
+}
+/** 从转录文件按祖先链重建 mirror 的 transcript 与活动状态（每次 rebuild 前先清空；只包含当前分支）。 */
+function rebuildMirrorHistory(m) {
+  const ti = transcriptIndex(m.file);
+  if (!ti) return false;
+  clearTranscript(); activityClear(true);
+  const keep = ancestryWithSiblings(ti.lines, ti.map, ti.leaf);
+  for (const j of ti.lines) {
+    if (!j) continue;
+    if (j.type === 'call-started') { onCallStarted(j, true); continue; }
+    if (j.type === 'api-request') { const t = tsOfLine(j); if (!turnAnchor) turnAnchor = t; if (!runningTools.size) emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor }, true); continue; }
+    if (j.isSidechain || typeof j.uuid !== 'string' || !j.uuid || !keep.has(j.uuid)) continue;
+    const since = tsOfLine(j);
+    for (const ev of convertDesktopLine(j)) { noteUserEvent(ev); record(ev); trackLiveEvent(ev, since, true); }
+  }
+  for (const id of [...callStarted.keys()]) if (!runningTools.has(id)) callStarted.delete(id);
+  return true;
+}
+
+function pollRegistry() {
+  if (!mirror) return;
+  const root = mirror.root || winRoot();
+  const f = root.claude + '/sessions/' + mirror.pid + '.json';
+  let s; try { s = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { s = null; }
+  if (s && s.sessionId === mirror.sessionId && isAliveIn(root, mirror.pid)) {
+    mirror.waiting = 0;
+    applyDesktopStatus(s);
+    // 桌面端点了 Rewind 但还没发下一条消息时：先提示手机端，等进程切换后再自动同步
+    if (mirror.isDesktop && mirror.hostId && Date.now() - (mirror.pendCheck || 0) > 1500) {
+      mirror.pendCheck = Date.now();
+      const rec0 = desktopStore().byId.get(mirror.hostId);
+      const pend = rec0 && rec0.pendingRewindTo ? rec0.pendingRewindTo : '';
+      if (pend && pend !== mirror.notedPending) {
+        mirror.notedPending = pend;
+        broadcast({ type: 'notice', text: '桌面端已选择回退到更早的消息；桌面端发送下一条消息后，手机端会自动同步' }, { store: false });
+      } else if (!pend && mirror.notedPending) mirror.notedPending = '';
+    }
+    return;
+  }
+  if (!mirror.isDesktop) { stopMirror('桌面端会话已结束'); return; }
+  // 桌面端 CLI 进程不在了：可能是桌面端点了 Rewind / Fork / 重启会话，换了新的 cliSessionId（hostSessionId 不变）
+  desktopCache.at = 0;
+  const fol = findRewindFollow(mirror);
+  if (fol) { followRewind(fol); return; }
+  const ds = desktopStore();
+  const rec = (mirror.hostId && ds.byId.get(mirror.hostId)) || ds.byCli.get(mirror.sessionId) || desktopRecordForCli(mirror.sessionId);
+  const pendInfo = pendingRewindOf(rec);
+  const pend = rec && rec.pendingRewindTo ? rec.pendingRewindTo : '';
+  const moved = !!(rec && rec.cli && rec.cli !== mirror.sessionId &&
+    (rec.priorCli.includes(mirror.sessionId) || (rec.rewindEdges || []).some((e) => e.parent === mirror.sessionId)));
+  // 新 CLI 已经起来但转录文件还没写出来：findRewindFollow 刚返回 null，再等下一轮
+  const leafNow = rec ? (rewindLeafOf(rec) || rec.cli) : '';
+  const leafStarting = !!(leafNow && leafNow !== mirror.sessionId && listLiveSessions().some((x) => x.sessionId === leafNow));
+  if (pendInfo || moved || pend || leafStarting) {
+    if (!mirror.waiting) {
+      mirror.waiting = Date.now();
+      // 新 CLI 还没起来（桌面端要等用户下一条消息才 spawn）：先按记录里的 forkPoint 把手机端历史裁成回退后的样子
+      const edge = ((rec && rec.rewindEdges) || []).find((e) => e.parent === mirror.sessionId) || {};
+      const cut = (pendInfo && pendInfo.cut) || (typeof edge.forkPoint === 'string' ? edge.forkPoint : '') || (pend || '');
+      const files = [mirror.file, pendInfo && pendInfo.file].filter((x, i, a) => x && a.indexOf(x) === i);
+      for (const f of files) {
+        const ti = transcriptIndex(f);
+        if (cut && ti && ti.map.has(cut)) {
+          clearTranscript(); activityClear(true);
+          loadHistoryAtCut(f, cut);
+          broadcastAttached();
+          break;
+        }
+      }
+      broadcast({ type: 'notice', text: '桌面端已回退到更早的消息，手机已同步；等待桌面端继续…' });
+      broadcast(sessionsPayload(), { store: false });
+    }
+    if (Date.now() - mirror.waiting < REWIND_FOLLOW_MS) return;
+  }
+  stopMirror('桌面端会话已结束');
+}
+
+/** 桌面端 Rewind / Fork 后：同一个桌面端会话（hostSessionId）起了新的 CLI 进程（新 cliSessionId），或同一会话换了 pid。 */
+function findRewindFollow(m) {
+  const lives = listLiveSessions();
+  let live = lives.find((x) => x.hostSessionId && m.hostId && x.hostSessionId === m.hostId && x.sessionId !== m.sessionId);
+  let sameRestart = false;
+  if (!live) {
+    const same = lives.find((x) => x.sessionId === m.sessionId && x.pid !== m.pid && (!m.hostId || !x.hostSessionId || x.hostSessionId === m.hostId));
+    if (same) { live = same; sameRestart = true; }
+  }
+  let rec = null;
+  if (!live) {
+    const ds = desktopStore();
+    const r = (m.hostId && ds.byId.get(m.hostId)) || ds.byCli.get(m.sessionId) || desktopRecordForCli(m.sessionId);
+    if (r && r.cli && r.cli !== m.sessionId) {
+      live = lives.find((x) => x.sessionId === r.cli) || null;
+      rec = r;
+    }
+  }
+  if (!live) return null;
+  const root = live._root || m.root || winRoot();
+  if (!findTranscriptInRoot(root, live.sessionId, live.cwd) && !findTranscript(live.sessionId, live.cwd)) return null; // 转录文件还没写出来，下一轮再试
+  if (!rec) {
+    const ds = desktopStore();
+    rec = (live.hostSessionId && ds.byId.get(live.hostSessionId)) || desktopRecordForCli(live.sessionId) || null;
+  }
+  return { live, rec, sameRestart };
+}
+
+function followRewind(fol) {
+  const live = fol.live;
+  log('桌面端会话已回退/重启：跟随新 CLI 会话', live.sessionId, '| pid', live.pid);
+  if (mirror) { clearInterval(mirror.timer); clearInterval(mirror.regTimer); mirror = null; }
+  releaseHookPendings('桌面端会话已回退');
+  resetConversation();
+  if (!startMirror(live)) {
+    broadcast({ type: 'notice', text: '桌面端已回退，但找不到新会话的转录文件' }, { store: false });
+    broadcast(sessionsPayload(), { store: false });
+    return;
+  }
+  broadcastAttached();
+  broadcast({ type: 'notice', text: fol.sameRestart ? '桌面端会话已重新连接，手机已自动同步' : '桌面端已回退到更早的消息，手机已自动同步' });
+  broadcast(sessionsPayload(), { store: false });
+}
+
+// =====================================================================
+// 等待态：桌面端点了 Rewind / 刚回退，但还没发下一条消息（新 CLI 尚未 spawn，记录里的 cliSessionId 还是旧值）。
+// 这时手机端打开这条桌面会话不能拿旧 cli id 去 --resume 起自己的子进程 —— 那样对话会落进桌面端看不到的手机分支。
+// 处理：按回退切点回放历史、只读，轮询桌面端会话记录 / 进程注册表；桌面端一发出下一条消息（新 CLI 起来）就自动切到镜像/真同步。
+// =====================================================================
+const WAIT_HINT = '桌面端刚把这条会话回退到更早的消息、还没继续：手机端现在只读等待，桌面端发出下一条消息后会自动同步；想立刻在手机继续，请点「续接副本 / Fork 副本」或长按消息 Fork / Rewind。';
+
+function clearDesktopWait() {
+  if (wait) { clearInterval(wait.timer); wait = null; }
+}
+
+function startDesktopWait(rec, pend) {
+  const cwd = rec.cwd || rec.originCwd || CWD;
+  const root = findRootForCwd(cwd) || (pend.file ? rootOfFile(pend.file) : null) || winRoot();
+  const wslEnv = root.kind === 'wsl' ? ('WSL · ' + root.distro) : '';
+  detachCurrent(); resetConversation();
+  attachMode = 'waiting';
+  sessionInfo = {
+    session_id: pend.leaf, cwd, model: String(rec.model || '').replace(/\s+/g, '').replace(/\[[^\]]*\]$/, ''), name: rec.title || '',
+    permission_mode: rec.permissionMode || PERMISSION_MODE, env: wslEnv, effort: rec.effort || modelsInfo().default_effort, ultracode: !!rec.ultracode,
+  };
+  clearTranscript(); activityClear(true);
+  if (pend.file && pend.cut) loadHistoryAtCut(pend.file, pend.cut);
+  else if (pend.file) loadHistoryByAncestry(pend.file);
+  wait = { hostId: rec.id, leaf: pend.leaf, parent: pend.parent || rec.cli || '', oldCli: rec.cli || '', cut: pend.cut || '', file: pend.file || '', root, since: Date.now(), timer: null };
+  log('桌面端刚回退、尚未继续：进入等待态', '| 记录', String(rec.id).slice(0, 14), '| 旧 cli', String(rec.cli || '').slice(0, 8), '→ 回退末端', pend.leaf.slice(0, 8), '| 切点', String(pend.cut || '').slice(0, 8), '| 历史事件数', transcript.length);
+  wait.timer = setInterval(pollDesktopWait, 700);
+  broadcastAttached();
+  broadcast({ type: 'notice', text: '桌面端刚把这条会话回退到更早的消息，还没继续；手机端先只读等待，等桌面端发出下一条消息后会自动同步（也可以点「Fork 副本」由手机从这个位置继续）' });
+  broadcast(sessionsPayload(), { store: false });
+}
+
+function finishDesktopWait(live) {
+  clearDesktopWait();
+  log('等待中的桌面端会话已继续：跟随新 CLI 会话', live.sessionId, '| pid', live.pid);
+  resetConversation();
+  if (!startMirror(live)) {
+    broadcast({ type: 'notice', text: '桌面端会话已继续，但找不到它的转录文件' }, { store: false });
+    broadcast(sessionsPayload(), { store: false });
+    return;
+  }
+  broadcastAttached();
+  broadcast({ type: 'notice', text: '桌面端已继续这条会话，手机已自动同步' });
+  broadcast(sessionsPayload(), { store: false });
+}
+
+function stopWaiting(reason) {
+  if (attachMode !== 'waiting') return;
+  clearDesktopWait();
+  attachMode = 'none';
+  busy = false;
+  activityClear();
+  broadcast({ type: 'status', state: 'exited' });
+  if (reason) broadcast({ type: 'notice', text: reason });
+  broadcast(sessionsPayload(), { store: false });
+}
+
+function pollDesktopWait() {
+  if (!wait || attachMode !== 'waiting') return;
+  const w = wait;
+  const lives = listLiveSessions();
+  // 1) 桌面端已继续：新 CLI 起来了（回退链末端的 id，或同一桌面会话记录 hostSessionId 下的新 cli 会话；旧进程不算）
+  let live = lives.find((x) => x.sessionId === w.leaf) || lives.find((x) => x.hostSessionId && x.hostSessionId === w.hostId && x.sessionId !== w.parent && x.sessionId !== w.oldCli && x.sessionId !== w.leaf) || null;
+  if (live) {
+    const root = live._root || w.root || winRoot();
+    if (findTranscriptInRoot(root, live.sessionId, live.cwd) || findTranscript(live.sessionId, live.cwd)) { finishDesktopWait(live); return; }
+    return; // 转录文件还没写出来，下一轮再试
+  }
+  // 2) 还没继续：看记录是否变了（桌面端又点了一次 Rewind → 切点变了；或桌面端已继续并结束 → 记录推进到新 cli）
+  desktopCache.at = 0;
+  const rec = desktopStore().byId.get(w.hostId);
+  if (!rec) { stopWaiting('桌面端会话记录已不存在，已退出等待'); return; }
+  const pend = pendingRewindOf(rec, lives);
+  if (!pend) {
+    const s = rec.cli || w.leaf;
+    const f = s ? findTranscript(s, rec.cwd || rec.originCwd || '') : '';
+    clearDesktopWait();
+    if (!f) { stopWaiting('桌面端已继续这条会话，但找不到它的转录文件，已退出等待'); return; }
+    log('等待中桌面端会话已继续并结束：', s.slice(0, 8), '，按已关闭的桌面会话重新打开');
+    attachMode = 'none';
+    attachSession(s, false);
+    return;
+  }
+  if (pend.leaf !== w.leaf || (pend.cut || '') !== (w.cut || '')) {
+    const oldLeaf = w.leaf, oldCut = w.cut;
+    w.leaf = pend.leaf; w.cut = pend.cut || ''; w.parent = pend.parent || w.parent; if (pend.file) w.file = pend.file;
+    sessionInfo.session_id = pend.leaf;
+    if ((pend.cut || '') !== oldCut) {
+      clearTranscript(); activityClear(true);
+      if (w.file && pend.cut) loadHistoryAtCut(w.file, pend.cut);
+      else if (w.file) loadHistoryByAncestry(w.file);
+      log('桌面端在等待期间再次回退：更新切点', String(oldCut || '').slice(0, 8), '→', String(pend.cut || '').slice(0, 8), '| 回退末端', oldLeaf.slice(0, 8), '→', pend.leaf.slice(0, 8));
+      broadcastAttached();
+      broadcast({ type: 'notice', text: '桌面端又回退了一次，手机已同步到新的回退位置，继续等待桌面端发下一条消息…' }, { store: false });
+      broadcast(sessionsPayload(), { store: false });
+    }
+  }
+  if (Date.now() - w.since > REWIND_FOLLOW_MS) stopWaiting('等了很久桌面端都没有继续这条回退后的会话，已退出等待；可在列表里重新打开，或点「Fork 副本」由手机继续');
+}
+
+// =====================================================================
+// 手机端消息操作：Fork / Rewind / Edit（从某条用户消息派生 child 分支）
+// =====================================================================
+/** 当前会话作为分支来源：转录文件、工作目录、运行根、模型/模式/强度。 */
+function branchSource() {
+  if (attachMode === 'child') {
+    const sid = sessionInfo.session_id;
+    if (!sid) return null;
+    const root = childRoot || winRoot();
+    // 刚派生、还没发过消息的分支：CLI 要等第一条消息才写出新转录，此时用来源转录定位（前缀与来源的切点链一致），
+    // 并且 --resume 仍指向来源会话 id（新分支的转录文件还不存在，不能拿新 id 去 resume）
+    let file = findTranscriptInRoot(root, sid, sessionInfo.cwd) || findTranscript(sid, sessionInfo.cwd);
+    let resumeSid = sid;
+    if (!file && lastChildOpts && lastChildOpts.baseFile && fs.existsSync(lastChildOpts.baseFile)) { file = lastChildOpts.baseFile; resumeSid = lastChildOpts.baseSid || sid; }
+    if (!file) return null;
+    return {
+      mode: 'child', sid, resumeSid, file, root, cwd: sessionInfo.cwd || CWD,
+      model: (lastChildOpts && lastChildOpts.model) || sessionInfo.model || '', name: sessionInfo.name || '',
+      permissionMode: sessionInfo.permission_mode || PERMISSION_MODE, effort: sessionInfo.effort || '', ultracode: !!sessionInfo.ultracode,
+    };
+  }
+  if (attachMode === 'waiting' && wait && sessionInfo.session_id) {
+    // 等待桌面端继续：历史是从父转录（wait.file）的回退切点回放的，Fork / Rewind / Edit 都从这个切点派生手机分支
+    if (!wait.file || !fs.existsSync(wait.file)) return null;
+    const rec = desktopStore().byId.get(wait.hostId) || {};
+    return {
+      mode: 'waiting', sid: sessionInfo.session_id, resumeSid: wait.parent || sessionInfo.session_id, file: wait.file, root: wait.root || winRoot(), cwd: sessionInfo.cwd || CWD,
+      model: rec.model || sessionInfo.model || '', name: rec.title || sessionInfo.name || '',
+      permissionMode: rec.permissionMode || sessionInfo.permission_mode || PERMISSION_MODE,
+      effort: rec.effort || sessionInfo.effort || '', ultracode: !!rec.ultracode || !!sessionInfo.ultracode,
+    };
+  }
+  if ((attachMode === 'live' || attachMode === 'mirror') && mirror) {
+    const dm = desktopMetaFor(mirror.sessionId) || {};
+    return {
+      mode: attachMode, sid: mirror.sessionId, resumeSid: mirror.sessionId, file: mirror.file, root: mirror.root || winRoot(), cwd: sessionInfo.cwd || CWD,
+      model: dm.model || sessionInfo.model || '', name: sessionInfo.name || dm.title || '',
+      permissionMode: sessionInfo.permission_mode || dm.permissionMode || PERMISSION_MODE,
+      effort: sessionInfo.effort || dm.effort || '', ultracode: !!sessionInfo.ultracode || !!dm.ultracode,
+    };
+  }
+  return null;
+}
+
+/**
+ * 从来源会话的切点派生一个由手机控制的 child 进程：
+ *   --resume <源 sid> --resume-session-at <切点> --fork-session → CLI 生成新 session id，转录只含切点及之前的内容。
+ * 锚点为空（第一条消息之前）时直接开一个同 cwd 的新会话。
+ * 手机端始终不动桌面端原会话：在真同步/只读会话上操作 = 在手机端分出一个新分支。
+ */
+function branchToChild(src, o) {
+  const op = o.op, anchor = o.anchor || '';
+  const cwd = src.cwd || CWD;
+  const root = src.root || winRoot();
+  const env = root.kind === 'wsl' ? ('WSL · ' + root.distro) : '';
+  let model = String(src.model || '').replace(/\s+/g, '');
+  if (model && !model.includes('[')) {
+    const hit = modelsInfo().models.find((m) => m.id.replace(/\[[^\]]*\]$/, '') === model);
+    if (hit) model = hit.id;
+  }
+  if (!model) model = NEW_SESSION_MODEL;
+  const effort = src.effort || modelsInfo().default_effort;
+  const permissionMode = PERMISSION_MODES.includes(src.permissionMode) ? src.permissionMode : PERMISSION_MODE;
+  log('消息操作', op, '：从', src.sid, '的切点', anchor || '(开头)', '派生新分支 | cwd', cwd, env ? '| ' + env : '');
+  detachCurrent();
+  resetConversation();
+  attachMode = 'child';
+  childRoot = root;
+  // 新会话 id 由我们预先分配（--session-id）：CLI 的 -p stream-json 模式在第一条用户消息到来之前
+  // 既不发 system/init 也不写转录文件，所以分支的 attached/history 在这里立即广播，而不是等 init。
+  const newSid = crypto.randomUUID();
+  const rootInfo = root.kind === 'wsl' ? { id: root.id, kind: 'wsl', distro: root.distro, user: root.user } : { id: 'win', kind: 'win' };
+  sessionInfo = {
+    session_id: newSid, cwd, model: model.replace(/\[[^\]]*\]$/, ''), name: src.name || '',
+    permission_mode: permissionMode, env, effort, ultracode: !!src.ultracode,
+  };
+  // 先把切点之前的上下文回放到手机端（与 CLI 即将拷出的新转录一致）
+  if (anchor) loadHistoryAtCut(src.file, anchor);
+  // Fork 是 Claude 语义的独立对话：新分支单列在会话列表里，旧对话（含旧手机分支）保留不动；
+  // Rewind / Edit 是「改写当前对话」，旧分支被新分支取代后才隐藏（仅隐藏手机自己的旧分支，桌面端会话不动）。
+  const hideSid = op !== 'fork' && src.mode === 'child' && src.sid && src.sid !== newSid ? src.sid : '';
+  if (hideSid) updateOverride(hideSid, { superseded_by: newSid });
+  childLaunch = { sid: newSid, cwd, env, root, name: src.name || '', model, effort, ultracode: !!src.ultracode, at: Date.now() };
+  rememberBranch(newSid, {
+    kind: op === 'fork' ? 'fork' : op, cwd, env, root: rootInfo, name: src.name || '', model, effort, ultracode: !!src.ultracode,
+    permissionMode, resumeSid: src.resumeSid || src.sid, fork: true, file: src.file, anchor,
+    from: src.mode === 'child' || src.mode === 'live' || src.mode === 'mirror' || src.mode === 'waiting' ? src.sid : '', updated_at: Date.now(),
+  });
+  rememberBranch(newSid, { updated_at: Date.now() });
+  pendingAttach = {
+    op, prevSid: src.resumeSid || src.sid, prevMode: src.mode, hideSid, sendText: o.sendText || '', sendUuid: crypto.randomUUID(),
+    cutFile: src.file, anchor, startedAt: Date.now(), newSid,
+  };
+  log('分支新会话 id:', newSid);
+  broadcastAttached();
+  broadcast(sessionsPayload(), { store: false });
+  if (op === 'rewind' && o.prefill) broadcast({ type: 'prefill', text: o.prefill }, { store: false });
+  broadcast({ type: 'notice', text: op === 'fork'
+    ? '已从这条消息处 Fork 出一个独立的新对话（手机端控制）；原对话不受影响，两个对话都在列表里，可随时切回'
+    : op === 'rewind'
+      ? '已回退到这条消息之前；原消息已填回输入框，下一条消息将写入这个新分支（原对话不受影响）'
+      : '正在从这条消息处修改并发送（写入手机分支；原对话不受影响）…' });
+  spawnChild({ resume: anchor ? (src.resumeSid || src.sid) : undefined, forkAt: anchor || undefined, fork: !!anchor, newSid, cwd, model, permissionMode, effort, root, ultra: !!src.ultracode, baseFile: src.file, baseSid: src.resumeSid || src.sid });
+  if (op === 'edit' && o.sendText) {
+    busy = true;
+    const content = buildUserContent(root, newSid, o.sendText, []);
+    broadcast({ type: 'user', text: o.sendText, msg_id: pendingAttach.sendUuid });
+    rememberMark(pendingAttach.sendUuid, '', o.sendText, false);
+    const ok = writeCli({ type: 'user', uuid: pendingAttach.sendUuid, message: { role: 'user', content } });
+    broadcast({ type: 'status', state: ok ? 'busy' : 'ready' });
+    if (!ok) { busy = false; broadcast({ type: 'notice', text: '发送失败：Claude 进程未就绪' }); }
+  } else {
+    broadcast({ type: 'status', state: 'ready' });
+  }
+}
+
+/** 分支子进程的 system/init 到达（第一条用户消息发出后才会来）：分支正式生效。历史在派生时已回放，这里不重建。 */
+function finishForkInit() {
+  const pa = pendingAttach; pendingAttach = null;
+  const sid = sessionInfo.session_id;
+  log('分支就绪:', pa && pa.op || 'attach', '| 新会话', sid, '| 历史事件数', transcript.length);
+  if (childLaunch && childLaunch.sid === sid) childLaunch = null;
+  if (sid) rememberBranch(sid, { name: sessionInfo.name || (branchInfoFor(sid) || {}).name || '', model: sessionInfo.model || '', effort: sessionInfo.effort || '', ultracode: !!sessionInfo.ultracode, permissionMode: sessionInfo.permission_mode || '', updated_at: Date.now() });
+  emitSessionEvent();
+  broadcast({ type: 'status', state: busy ? 'busy' : 'ready' });
+  broadcast(sessionsPayload(), { store: false });
+  if (sessionInfo.ultracode) sendFlagSettings({ ultracode: true });
+}
+
+/** 分支子进程没起来就退出 / 报错：回滚到原会话并说明原因。 */
+function failPendingAttach(reason) {
+  const pa = pendingAttach; pendingAttach = null;
+  const why = String(reason || '未知错误').replace(/\s+/g, ' ').trim().slice(0, 240);
+  log('分支启动失败:', why);
+  broadcast({ type: 'notice', text: '无法从这条消息处分出分支：' + why + '。已返回原会话' });
+  if (pa && pa.newSid) { forgetBranch(pa.newSid); if (pa.op === 'fork') { /* 空 Fork 没起来：不动旧对话 */ } }
+  detachCurrent();
+  resetConversation();
+  if (pa && pa.hideSid) updateOverride(pa.hideSid, { superseded_by: '' });
+  if (pa && pa.prevSid) attachSession(pa.prevSid, false);
+  else { broadcastAttached(); broadcast(sessionsPayload(), { store: false }); }
+}
+
+/** 客户端长按用户消息后的操作：{ type:'message_action', op:'fork'|'rewind'|'edit', message_id, text }。 */
+function handleMessageAction(ws, msg) {
+  const op = String(msg.op || '');
+  if (!['fork', 'rewind', 'edit'].includes(op)) return;
+  if (attachMode === 'none' || !sessionInfo.session_id) { sendTo(ws, { type: 'notice', text: '请先打开一个会话' }); return; }
+  if (attachMode === 'child' && busy) { sendTo(ws, { type: 'notice', text: '当前分支正在生成回复，请先停止或等这一轮结束后再 Fork / 回退 / 编辑' }); return; }
+  if (attachMode === 'child' && !child) { sendTo(ws, { type: 'notice', text: 'Claude 进程未就绪，请稍候再试' }); return; }
+  const src = branchSource();
+  if (!src) { sendTo(ws, { type: 'notice', text: '找不到当前会话的转录文件，无法定位这条消息' }); return; }
+  const msgId = String(msg.message_id || '').trim();
+  const clientText = typeof msg.text === 'string' ? msg.text : '';
+  if (!UUID_RE.test(msgId)) { sendTo(ws, { type: 'notice', text: '这条消息缺少可定位的 ID（可能是旧缓存），请退回列表重新进入会话后再试' }); return; }
+  const res = resolveAnchor(src.file, msgId);
+  if (res.err) { sendTo(ws, { type: 'notice', text: res.err }); return; }
+  const anchor = res.anchor || '';
+  if (!anchor && op === 'rewind') { sendTo(ws, { type: 'notice', text: '这是会话的第一条消息，前面没有可以回退的内容；可以用「编辑并发送」修改后重发，或直接在输入框改' }); return; }
+  const lineText = textOfLine(res.ti.map.get(msgId).line);
+  const mark = userMarks.get(msgId);
+  const origText = lineText || (mark && mark.text) || clientText || '';
+  const editText = clientText.trim() || origText.trim();
+  if (op === 'edit' && !editText) { sendTo(ws, { type: 'notice', text: '编辑后的内容为空' }); return; }
+  branchToChild(src, { op, anchor, prefill: op === 'rewind' ? origText : '', sendText: op === 'edit' ? editText : '' });
+}
+
+function stopMirror(reason) {
+  if (!mirror) return;
+  releaseHookPendings('会话已结束');
+  clearInterval(mirror.timer); clearInterval(mirror.regTimer);
+  mirror = null;
+  attachMode = 'none';
+  busy = false;
+  killSideChild();
+  activityClear();
+  broadcast({ type: 'status', state: 'exited' });
+  if (reason) broadcast({ type: 'notice', text: reason });
+  broadcast(sessionsPayload(), { store: false });
+}
+
+// ---------- 真同步：会话消息管道（cc-msg） ----------
+// Claude Code 的交互式会话会在本地监听一个消息管道（Windows 是 \\.\pipe\LOCAL\cc-msg-<hex> 命名管道，
+// Linux/macOS 是 Unix socket 文件），路径登记在 ~/.claude/sessions/<pid>.json 的 messagingSocketPath。
+// 连接后第一行必须是 {"type":"auth","token":...}，之后可发 {"type":"user","message":{...}} 把消息注入正在运行的会话。
+// 令牌在该 pid 的伴生文件 ~/.claude/sessions/<pid>.<hex>.key 里，由本服务在运行时读取、只留在内存、不下发给客户端。
+function findSessionKey(root, pid, socketPath) {
+  const dir = (root || winRoot()).claude + '/sessions';
+  let files = [];
+  try { files = fs.readdirSync(dir).filter((f) => f.startsWith(String(pid) + '.') && f.endsWith('.key')); } catch { return null; }
+  if (!files.length) return null;
+  const base = String(socketPath || '').split(/[\\/]/).pop() || '';
+  const ordered = files.sort((a, b) => (b.includes(base) ? 1 : 0) - (a.includes(base) ? 1 : 0));
+  for (const f of ordered) {
+    let raw;
+    try { raw = fs.readFileSync(dir + '/' + f, 'utf8').trim(); } catch { continue; }
+    if (!raw) continue;
+    let token = '';
+    try {
+      const j = JSON.parse(raw);
+      if (typeof j === 'string') token = j;
+      else if (j && typeof j === 'object') {
+        for (const k of ['peerToken', 'token', 'messagingToken', 'secret', 'key']) if (typeof j[k] === 'string' && j[k]) { token = j[k]; break; }
+        if (!token) for (const v of Object.values(j)) if (typeof v === 'string' && v.length >= 16) { token = v; break; }
+      }
+    } catch {
+      token = raw.split(/\s+/)[0] || '';
+    }
+    if (token) return token;
+  }
+  return null;
+}
+
+// ---------- WSL 内的子进程启动器 ----------
+// wsl.exe 直接起的 Linux 进程只带 WSL 自己的默认环境，拿不到 ~/.claude/settings.json 的 env 块（API 令牌/网关/模型映射），
+// 直接用会 401。这里写一个常驻 /tmp 的 node 启动器：读取 WSL 家目录 settings.json 的 env 合并进环境，再 spawn 真正的 claude，stdio 直通。
+// 桌面端在 WSL 里跑的会话实际用的是 Windows 桌面端的 API 环境（镜像网络下 WSL 可直连 Windows 的本地网关），
+// 所以启动器会探测 Windows settings.json 的网关是否可达：可达就用它覆盖（与桌面端一致），不可达则保留 WSL 自己的 env。
+// 令牌只在 WSL 进程内存里，不出现在命令行；Windows 宿主注入的 CLAUDE_CODE_* 等变量若经 WSLENV 透传进来会被清掉，免得串到 WSL 会话。
+const WSL_LAUNCHER_PATH = '/tmp/claude-remote-wsl-launch.mjs';
+function winSettingsInWsl() {
+  const m = /^([A-Za-z]):\\(.*)$/.exec(os.homedir());
+  return m ? '/mnt/' + m[1].toLowerCase() + '/' + m[2].replace(/\\/g, '/') + '/.claude/settings.json' : '';
+}
+const WSL_LAUNCHER_SRC = `import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import { spawn } from 'node:child_process';
+const WIN_SETTINGS = ${JSON.stringify(winSettingsInWsl())};
+const env = { ...process.env };
+for (const k of Object.keys(env)) {
+  if (k === 'CLAUDECODE' || k === 'CLAUDE_PID' || k === 'CLAUDE_EFFORT' || /^CLAUDE_CODE_/.test(k)) delete env[k];
+}
+function readEnv(file) {
+  try {
+    const s = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return (s && s.env && typeof s.env === 'object') ? s.env : null;
+  } catch { return null; }
+}
+function applyEnv(e) { if (e) for (const [k, v] of Object.entries(e)) if (typeof v === 'string') env[k] = v; }
+applyEnv(readEnv(path.join(os.homedir(), '.claude', 'settings.json')));
+function probe(urlStr) {
+  return new Promise((resolve) => {
+    let u; try { u = new URL(urlStr); } catch { resolve(false); return; }
+    const sock = net.connect({ host: u.hostname, port: Number(u.port) || (u.protocol === 'https:' ? 443 : 80) });
+    let done = false;
+    const fin = (ok) => { if (!done) { done = true; try { sock.destroy(); } catch {} resolve(ok); } };
+    sock.setTimeout(800, () => fin(false));
+    sock.on('connect', () => fin(true));
+    sock.on('error', () => fin(false));
+  });
+}
+const winEnv = WIN_SETTINGS ? readEnv(WIN_SETTINGS) : null;
+let settingsFile = '';
+if (winEnv && winEnv.ANTHROPIC_BASE_URL && await probe(winEnv.ANTHROPIC_BASE_URL)) {
+  applyEnv(winEnv);
+  // CLI 启动时会用自己读到的 ~/.claude/settings.json 的 env 覆盖进程环境（WSL 那份指向已过期的 OpenCode 网关），
+  // 所以再用 --settings 文件把桌面端的 env 叠到用户设置之上（文件 600 权限，不经过命令行参数）。
+  try {
+    settingsFile = '/tmp/claude-remote-wsl-settings.json';
+    fs.writeFileSync(settingsFile, JSON.stringify({ env: Object.assign({}, winEnv, { CLAUDE_CODE_ENTRYPOINT: 'terminal' }) }), { mode: 0o600 });
+    try { fs.chmodSync(settingsFile, 0o600); } catch {}
+  } catch { settingsFile = ''; }
+}
+// 与 Windows 侧 buildChildEnv 一致：手机端拉起的 WSL 子进程标成 terminal 入口，桌面端 CLI 会话列表才会列出手机发起的会话
+env.CLAUDE_CODE_ENTRYPOINT = 'terminal';
+const [bin, ...args] = process.argv.slice(2);
+if (!bin) { console.error('missing binary'); process.exit(2); }
+const finalArgs = settingsFile ? ['--settings', settingsFile, ...args] : args;
+const c = spawn(bin, finalArgs, { stdio: 'inherit', env });
+c.on('error', (e) => { console.error('spawn failed:', e.message); process.exit(127); });
+c.on('exit', (code, sig) => process.exit(code == null ? (sig ? 1 : 0) : code));
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { try { c.kill(sig); } catch {} });
+`;
+function ensureWslLauncher(root) {
+  const f = root.uncBase + WSL_LAUNCHER_PATH;
+  try {
+    let cur = null; try { cur = fs.readFileSync(f, 'utf8'); } catch {}
+    if (cur !== WSL_LAUNCHER_SRC) fs.writeFileSync(f, WSL_LAUNCHER_SRC);
+    return true;
+  } catch (e) { log('写入 WSL 启动器失败:', e.message); return false; }
+}
+
+// ---------- WSL 内的管道中继 ----------
+// Windows 上的 Node 不能直接连 WSL 里的 Unix socket，所以把一小段中继脚本写进 WSL 的 /tmp，
+// 用 `wsl.exe -d <发行版> -u <用户> -- node /tmp/...` 运行它：stdin 收 JSON（socketPath/token/frames），
+// 连上会话管道发帧后把结果 JSON 打到 stdout。令牌只经本机 stdin 传递，不出现在命令行里。
+const WSL_RELAY_PATH = '/tmp/claude-remote-wsl-relay.mjs';
+const WSL_RELAY_SRC = `import net from 'node:net';
+let raw = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (d) => { raw += d; });
+process.stdin.on('end', () => {
+  let req; try { req = JSON.parse(raw); } catch { console.log(JSON.stringify({ ok: false, error: 'bad request' })); return; }
+  let settled = false;
+  const done = (r) => { if (!settled) { settled = true; console.log(JSON.stringify(r)); process.exit(0); } };
+  let sock;
+  try { sock = net.connect(req.socketPath); } catch (e) { done({ ok: false, error: e.message }); return; }
+  let resp = '';
+  const timer = setTimeout(() => { try { sock.destroy(); } catch {} done({ ok: false, error: '连接管道超时' }); }, 4000);
+  sock.on('connect', () => {
+    try {
+      sock.write(JSON.stringify({ type: 'auth', token: req.token }) + '\\n');
+      for (const f of req.frames || []) sock.write(JSON.stringify(f) + '\\n');
+      sock.end();
+    } catch (e) { clearTimeout(timer); done({ ok: false, error: e.message }); return; }
+    setTimeout(() => { clearTimeout(timer); done({ ok: true }); }, 350);
+  });
+  sock.on('data', (d) => { resp += d.toString(); });
+  sock.on('error', (e) => { clearTimeout(timer); done({ ok: false, error: e.message }); });
+  sock.on('close', () => {
+    clearTimeout(timer);
+    const errLine = resp.split('\\n').find((l) => /"error"|"type":"error"|unauthorized|invalid/i.test(l));
+    done(errLine ? { ok: false, error: errLine.slice(0, 200) } : { ok: true });
+  });
+});`;
+function ensureWslRelay(root) {
+  const f = root.uncBase + WSL_RELAY_PATH;
+  try {
+    if (!fs.existsSync(f) || fs.statSync(f).size !== Buffer.byteLength(WSL_RELAY_SRC)) fs.writeFileSync(f, WSL_RELAY_SRC);
+    return true;
+  } catch (e) { log('写入 WSL 中继脚本失败:', e.message); return false; }
+}
+function wslPipeInject(m, frames) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (r) => { if (!settled) { settled = true; resolve(r); } };
+    const root = m.root;
+    if (!ensureWslRelay(root)) { done({ ok: false, error: '无法在 WSL 中写入中继脚本' }); return; }
+    let c;
+    try {
+      c = spawn('wsl.exe', ['-d', root.distro, '-u', root.user, '--', 'node', WSL_RELAY_PATH], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    } catch (e) { done({ ok: false, error: e.message }); return; }
+    let out = '', err = '';
+    const timer = setTimeout(() => { try { c.kill(); } catch {} done({ ok: false, error: 'WSL 管道连接超时' }); }, 9000);
+    c.stdout.setEncoding('utf8'); c.stderr.setEncoding('utf8');
+    c.stdout.on('data', (d) => { out += d; });
+    c.stderr.on('data', (d) => { err += d; });
+    c.on('error', (e) => { clearTimeout(timer); done({ ok: false, error: e.message }); });
+    c.on('close', () => {
+      clearTimeout(timer);
+      const line = out.trim().split('\n').filter(Boolean).pop() || '';
+      try { const j = JSON.parse(line); done({ ok: !!j.ok, error: j.error }); }
+      catch { done({ ok: false, error: (err || out || 'WSL 中继无输出').trim().replace(/\s+/g, ' ').slice(0, 200) }); }
+    });
+    try { c.stdin.write(JSON.stringify({ socketPath: m.socketPath, token: m.token, frames })); c.stdin.end(); }
+    catch (e) { clearTimeout(timer); done({ ok: false, error: e.message }); }
+  });
+}
+
+/**
+ * 通过 cc-msg 管道注入一条 user 消息。返回 Promise<{ok, error?}>。
+ * opts.priority === 'now' 时 CLI 会立即中断正在生成的回合（消息随后作为 peer 消息送达并开启新回合）。
+ * 目标是 WSL 里的会话时走 wsl.exe 中继（Windows 不能直接连 Linux 的 Unix socket）。
+ */
+function pipeInject(m, text, opts = {}) {
+  if (m.root && m.root.kind === 'wsl') {
+    const frame = { type: 'user', message: { role: 'user', content: text } };
+    if (opts.priority) frame.priority = opts.priority;
+    return wslPipeInject(m, [frame]);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (r) => { if (!settled) { settled = true; resolve(r); } };
+    let sock;
+    try { sock = net.connect(m.socketPath); } catch (e) { done({ ok: false, error: e.message }); return; }
+    let resp = '';
+    const timer = setTimeout(() => { try { sock.destroy(); } catch {} done({ ok: false, error: '连接管道超时' }); }, 4000);
+    sock.on('connect', () => {
+      try {
+        sock.write(JSON.stringify({ type: 'auth', token: m.token }) + '\n');
+        const frame = { type: 'user', message: { role: 'user', content: text } };
+        if (opts.priority) frame.priority = opts.priority;
+        sock.write(JSON.stringify(frame) + '\n');
+        sock.end();
+      } catch (e) { clearTimeout(timer); done({ ok: false, error: e.message }); return; }
+      setTimeout(() => { clearTimeout(timer); done({ ok: true }); }, 350);
+    });
+    sock.on('data', (d) => { resp += d.toString(); });
+    sock.on('error', (e) => { clearTimeout(timer); done({ ok: false, error: e.message }); });
+    sock.on('close', () => {
+      clearTimeout(timer);
+      const errLine = resp.split('\n').find((l) => /"error"|"type":"error"|unauthorized|invalid/i.test(l));
+      if (errLine) done({ ok: false, error: errLine.slice(0, 200) }); else done({ ok: true });
+    });
+  });
+}
+
+// ---------- 真同步：桌面端审批转发（Claude Code 的 PermissionRequest hook） ----------
+// 安装器把下面的 HTTP hook 写进用户设置 ~/.claude/settings.json（必须是“设置里的 hook”——
+// 插件/技能自带的 hook 在 auto 模式下不被信任，设置里的 hook 才能回答桌面端弹出的审批）：
+//   {"matcher":"","hooks":[{"type":"http","url":"http://127.0.0.1:<port>/hook/permission","timeout":600}]}
+// 桌面端会话每次要弹审批（工具授权 / AskUserQuestion 提问 / ExitPlanMode 计划确认）时，
+// CLI 会先 POST 到这里；本服务把它转成手机上的审批卡片，等手机回答后把 hook 决策 JSON 作为响应回给 CLI。
+// 不接管的情况（手机没连、不是当前真同步的那个会话、超时）一律回 {}（“不做决策”），CLI 照常弹桌面端原生审批框。
+const HOOK_WAIT_MS = Number(arg('hook-wait', process.env.CLAUDE_REMOTE_HOOK_WAIT || 300000));
+const REMOTE_STOP_TEXT = '（来自手机端的停止指令：用户已按下“停止”。请立即停止当前任务，不要再调用任何工具、不要继续之前的工作，只回复一句“已停止”，然后等待用户的下一条指令。）';
+const HOOK_URL_RE = /^http:\/\/127\.0\.0\.1:\d+\/hook\/permission\/?$/;
+let hookHits = 0; // 收到的 PermissionRequest hook 请求数（/health 里可见，用于确认 hook 是否生效）
+
+/** 该根目录的用户设置里是否已经装了我们的 PermissionRequest hook（只看配置，不代表当前会话是否已加载）。 */
+function hookInstalled(root) {
+  try {
+    const f = ((root && root.claude) || winRoot().claude) + '/settings.json';
+    const s = JSON.parse(fs.readFileSync(f, 'utf8'));
+    const arr = (s && s.hooks && Array.isArray(s.hooks.PermissionRequest)) ? s.hooks.PermissionRequest : [];
+    for (const m of arr) for (const h of ((m && m.hooks) || [])) if (h && h.type === 'http' && HOOK_URL_RE.test(String(h.url || ''))) return true;
+  } catch { /* 没有 settings.json 或解析失败都按未安装处理 */ }
+  return false;
+}
+
+function sendJson(res, code, obj) {
+  try { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); } catch {}
+}
+
+function readHttpBody(req, limit = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', (c) => { size += c.length; if (size > limit) { reject(new Error('body too large')); try { req.destroy(); } catch {} return; } chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+
+/** 把手机端的 permission_response 转成 PermissionRequest hook 的决策对象（decision）。 */
+function buildHookDecision(pending, msg, allow) {
+  if (!allow) {
+    const d = { behavior: 'deny', message: (typeof msg.message === 'string' && msg.message) ? msg.message : '用户在远程端拒绝了此操作' };
+    if (msg.interrupt) d.interrupt = true;
+    return d;
+  }
+  const d = { behavior: 'allow' };
+  if (pending.tool_name === 'AskUserQuestion' && msg.answers && typeof msg.answers === 'object') {
+    d.updatedInput = { ...pending.input, answers: msg.answers };
+  } else if (msg.updated_input && typeof msg.updated_input === 'object') {
+    d.updatedInput = msg.updated_input;
+  }
+  const perms = [];
+  if (msg.use_suggestions && pending.suggestions && pending.suggestions.length) perms.push(...pending.suggestions);
+  if (pending.tool_name === 'ExitPlanMode' && !perms.some((x) => x && x.type === 'setMode')) perms.push({ type: 'setMode', mode: 'acceptEdits', destination: 'session' });
+  if (perms.length) d.updatedPermissions = perms;
+  return d;
+}
+
+/** 处理 Claude Code 的 HTTP hook 请求（仅本机回环地址）。 */
+async function handleHookHttp(req, res) {
+  const remote = req.socket.remoteAddress || '';
+  const loop = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  if (!loop) { sendJson(res, 403, {}); return; }
+  if (req.method !== 'POST') { sendJson(res, 405, {}); return; }
+  // “不做决策” = 200 + {}：CLI 继续走原生审批流程（桌面端弹窗）
+  const noDecision = () => { try { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); } catch {} };
+  let raw; try { raw = await readHttpBody(req); } catch { sendJson(res, 400, {}); return; }
+  let body; try { body = JSON.parse(raw); } catch { noDecision(); return; }
+  if (!body || body.hook_event_name !== 'PermissionRequest') { noDecision(); return; }
+  hookHits++;
+  const hookSid = String(body.session_id || '');
+  // 只接管「手机正在真同步的那个原会话」；子进程 / 其它桌面会话 / 没有手机在线时都不干预
+  const ours = attachMode === 'live' && mirror && mirror.token && hookSid === mirror.sessionId;
+  if (!ours || clients.size === 0) {
+    if (ours) log('hook 审批到达但手机未连接，交还桌面端:', body.tool_name);
+    noDecision(); return;
+  }
+
+  const tool_name = String(body.tool_name || '');
+  const input = (body.tool_input && typeof body.tool_input === 'object') ? body.tool_input : {};
+  const suggestions = Array.isArray(body.permission_suggestions) ? body.permission_suggestions : [];
+  if (typeof body.permission_mode === 'string' && body.permission_mode && body.permission_mode !== sessionInfo.permission_mode) {
+    sessionInfo.permission_mode = body.permission_mode;
+    emitSessionEvent();
+  }
+  const request_id = 'hook-' + crypto.randomUUID();
+  let done = false;
+  let timer = null;
+  const entry = {
+    tool_name, input, description: '', suggestions, source: 'hook',
+    // decision 为 null → 不做决策（把审批交还桌面端原生流程）
+    respond: (decision) => {
+      if (done) return; done = true;
+      if (timer) clearTimeout(timer);
+      pendingPermissions.delete(request_id);
+      const payload = decision ? { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision } } : {};
+      sendJson(res, 200, payload);
+    },
+  };
+  timer = setTimeout(() => {
+    if (done) return;
+    log('hook 审批等待手机超时，交还桌面端:', tool_name);
+    entry.respond(null);
+    broadcast({ type: 'permission_resolved', request_id, allow: false, expired: true, released: true });
+  }, HOOK_WAIT_MS);
+  res.on('close', () => { if (!done) { done = true; clearTimeout(timer); pendingPermissions.delete(request_id); broadcast({ type: 'permission_resolved', request_id, allow: false, expired: true, released: true }); } });
+  pendingPermissions.set(request_id, entry);
+  log('hook 审批 → 手机:', tool_name, '| 会话', hookSid.slice(0, 8), '| 桌面模式', body.permission_mode || '');
+  broadcast(buildPermissionPayload(request_id, { tool_name, input, description: '', permission_suggestions: suggestions, source: 'hook' }));
+}
+
+/** 把所有等待手机的 hook 审批以“不做决策”释放（手机关掉/切换会话/会话结束时），桌面端原生审批框随即出现。 */
+function releaseHookPendings(reason) {
+  let n = 0;
+  for (const [id, p] of [...pendingPermissions.entries()]) {
+    if (p.source !== 'hook') continue;
+    pendingPermissions.delete(id);
+    try { p.respond(null); } catch {}
+    broadcast({ type: 'permission_resolved', request_id: id, allow: false, expired: true, released: true, reason });
+    n++;
+  }
+  if (n) log('释放 hook 审批', n, '个（' + reason + '）');
+  return n;
+}
+
+function startMirror(s) {
+  const root = s._root || winRoot();
+  if (root.kind === 'wsl') { ensureWslRelay(root); ensureWslLauncher(root); } // 提前把中继/启动器放进 WSL 的 /tmp
+  const file = findTranscriptInRoot(root, s.sessionId, s.cwd) || findTranscript(s.sessionId, s.cwd);
+  if (!file) { log('找到会话但没有转录文件:', s.sessionId, s.cwd); return false; }
+  const socketPath = s.messagingSocketPath || '';
+  const token = socketPath ? findSessionKey(root, s.pid, socketPath) : null;
+  attachMode = socketPath && token ? 'live' : 'mirror';
+  const dm = desktopMetaFor(s.sessionId) || {};
+  sessionInfo = { session_id: s.sessionId, cwd: s.cwd, model: null, name: s.name || dm.title || '', permission_mode: dm.permissionMode || '', env: root.kind === 'wsl' ? ('WSL · ' + root.distro) : '', effort: dm.effort || '', ultracode: !!dm.ultracode };
+  mirror = { sessionId: s.sessionId, pid: s.pid, file, offset: 0, pending: '', lastStatus: '', timer: null, regTimer: null, socketPath, token, root, lastStopText: '', modeSwitches: new Map(), isDesktop: String(s.entrypoint || '').startsWith('claude-desktop') && (!!s.hostSessionId || !!desktopRecordForCli(s.sessionId)), hostId: s.hostSessionId || '', waiting: 0 };
+  log((attachMode === 'live' ? '真同步（管道可写）' : '只读镜像（无管道）') + '会话:', s.name || s.sessionId, '| pid', s.pid, '| 转录', file, '| 管道', socketPath ? '有' : '无', root.kind === 'wsl' ? '| WSL ' + root.distro : '');
+  // 历史回放：按祖先链重建完整对话（不广播，attach 时统一随 attached/history 下发）；回放后 offset 追到文件尾巴
+  rebuildMirrorHistory(mirror);
+  try { mirror.offset = fs.statSync(file).size; } catch { mirror.offset = 0; }
+  mirror.pending = '';
+  log('历史回放事件数:', transcript.length);
+  mirror.timer = setInterval(readNewTranscript, 250);
+  mirror.regTimer = setInterval(pollRegistry, 500);
+  applyDesktopStatus(s);
+  if (s.status === 'busy' || busy) {
+    if (!turnAnchor) turnAnchor = Date.now();
+    emitActivity(activity || { kind: 'thinking', label: 'Thinking', since: turnAnchor }, true);
+  }
+  return true;
+}
+
+// =====================================================================
+// 子进程模式：本服务拉起的 claude CLI（可写：发送、审批、中断、切换模式）
+// =====================================================================
+function claudeArgs({ resume, fork, forkAt, model, permissionMode, effort, ephemeral, newSid }) {
+  const args = [
+    '-p',
+    '--input-format', 'stream-json',
+    '--output-format', 'stream-json',
+    '--verbose',
+    '--include-partial-messages',
+    // 把 stdin 发来的 user 消息带 uuid 回显在 stdout 上（并保留该 uuid 写进转录），Fork / Rewind 才能按消息定位
+    '--replay-user-messages',
+    '--permission-prompt-tool=stdio',
+    '--permission-mode', permissionMode || PERMISSION_MODE,
+    // 允许运行中把模式切到 bypassPermissions（CLI 默认拒绝该模式，桌面端自己也带这个参数）
+    '--allow-dangerously-skip-permissions',
+  ];
+  if (effort) args.push('--effort', String(effort).replace(/[^a-z]/gi, ''));
+  if (model) args.push('--model', String(model).replace(/\s+/g, ''));
+  if (resume) {
+    args.push('--resume', resume);
+    if (forkAt) args.push('--resume-session-at', forkAt, '--fork-session');
+    else if (fork) args.push('--fork-session');
+  }
+  // 分支（Fork / Rewind / Edit）由我们预先指定新会话 id：CLI 接受 --session-id 与 --fork-session 并用它写转录
+  if (newSid) args.push('--session-id', newSid);
+  if (ephemeral) args.push('--no-session-persistence'); // 侧聊 / 临时分析：不写入磁盘、不能续接
+  return args;
+}
+
+/** 在 WSL 里按 Linux 路径找能运行该目录的根（新建会话时用）。 */
+function findRootForCwd(cwd) {
+  if (typeof cwd !== 'string' || !cwd.startsWith('/')) return null;
+  for (const r of wslRoots()) if (cwdExistsIn(r, cwd)) return r;
+  return null;
+}
+
+/** WSL 里的 claude 可执行文件：优先用桌面端自带的 ccd-cli 最新版本（Linux 路径），其次 PATH 里的 claude。 */
+const wslBinCache = new Map();
+function wslClaudeBin(root) {
+  if (wslBinCache.has(root.id)) return wslBinCache.get(root.id);
+  let bin = 'claude';
+  try {
+    const dir = root.claude + '/remote/ccd-cli';
+    const files = fs.readdirSync(dir)
+      .map((f) => { try { return { f, m: fs.statSync(dir + '/' + f).mtimeMs }; } catch { return null; } })
+      .filter((x) => x && !x.f.startsWith('.'))
+      .sort((a, b) => b.m - a.m);
+    if (files.length) bin = root.linuxHome + '/.claude/remote/ccd-cli/' + files[0].f;
+  } catch { /* 没有 ccd-cli 目录就用 PATH 里的 claude */ }
+  wslBinCache.set(root.id, bin);
+  return bin;
+}
+
+/** 结束一个子进程及其整棵进程树：Windows 下 spawn 走 shell，child.pid 是 cmd.exe，单杀它会把真正的 claude.exe 留成孤儿。 */
+function killProcTree(c) {
+  if (!c) return;
+  if (IS_WIN && c.pid) {
+    try { spawnSync('taskkill', ['/PID', String(c.pid), '/T', '/F'], { windowsHide: true, timeout: 4000 }); } catch {}
+  }
+  try { c.kill(); } catch {}
+}
+
+function killChild() {
+  spawnSeq++; // 让旧进程的 exit/data 回调全部失效
+  if (!child) return;
+  const c = child;
+  child = null;
+  childReady = false;
+  try { c.stdin.end(); } catch {}
+  killProcTree(c);
+}
+
+function writeCli(obj) {
+  if (!child) return false;
+  try { child.stdin.write(JSON.stringify(obj) + '\n'); return true; } catch { return false; }
+}
+
+/** 发一个控制请求并在 pendingControl 里登记回调；没有子进程时返回 false。 */
+function cliControl(request, meta = {}) {
+  if (!child) return false;
+  const request_id = (meta.prefix || 'ctl') + '-' + crypto.randomUUID();
+  pendingControl.set(request_id, { ...meta, subtype: request.subtype });
+  return writeCli({ type: 'control_request', request_id, request });
+}
+function sendFlagSettings(settings) {
+  return cliControl({ subtype: 'apply_flag_settings', settings }, { prefix: 'flag', settings });
+}
+
+function spawnChild(opts = {}) {
+  killChild();
+  const mySeq = spawnSeq;
+  const cwd = opts.cwd || sessionInfo.cwd || CWD;
+  const root = opts.root || childRoot || winRoot();
+  lastChildOpts = { ...opts };
+  lastChildStderr = '';
+  stdoutBuf = '';
+  childReady = false;
+  childContextWindow = null; childContextUsed = null; lastTurnModel = ''; contextCache = { at: 0, data: null };
+  activityClear();
+  emitActivity({ kind: 'thinking', label: 'Starting', since: Date.now() }, true);
+  const args = claudeArgs(opts);
+  let c;
+  if (root.kind === 'wsl') {
+    // 会话在 WSL 里：经 wsl.exe 启动启动器 → 读 WSL settings.json 的 env → 运行 Linux 内的 claude（cwd 用 Linux 路径）
+    const bin = wslClaudeBin(root);
+    ensureWslLauncher(root);
+    log('启动 claude 子进程 [WSL ' + root.distro + ']: cwd =', cwd, '| args =', args.join(' '));
+    c = spawn('wsl.exe', ['-d', root.distro, '-u', root.user, '--cd', cwd, '--', 'node', WSL_LAUNCHER_PATH, bin, ...args], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  } else {
+    log('启动 claude 子进程: cwd =', cwd, '| args =', args.join(' '));
+    // Windows 下用 shell:true 是为了找到 npm 的 claude.cmd；Linux/macOS 直接执行可执行文件
+    c = spawn(CLAUDE_BIN, args, { cwd, env: buildChildEnv(), shell: IS_WIN, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+  }
+  child = c;
+  broadcast({ type: 'status', state: 'starting' }, { store: false });
+
+  c.stdout.setEncoding('utf8');
+  c.stdout.on('data', (chunk) => {
+    if (mySeq !== spawnSeq) return;
+    stdoutBuf += chunk;
+    let i;
+    while ((i = stdoutBuf.indexOf('\n')) >= 0) {
+      const line = stdoutBuf.slice(0, i).trim();
+      stdoutBuf = stdoutBuf.slice(i + 1);
+      if (!line) continue;
+      let msg; try { msg = JSON.parse(line); } catch { continue; }
+      try { onCliMessage(msg); } catch (e) { log('处理 CLI 消息出错:', e.message); }
+    }
+  });
+  c.stderr.setEncoding('utf8');
+  c.stderr.on('data', (d) => {
+    if (mySeq !== spawnSeq) return;
+    const t = String(d).trim();
+    if (t) { lastChildStderr = (lastChildStderr + '\n' + t).slice(-2000); log('[claude stderr]', t.slice(0, 300)); }
+  });
+  c.on('exit', (code, signal) => {
+    if (mySeq !== spawnSeq) return; // 已被切换/杀死替换掉的旧进程
+    log('claude 子进程退出', code, signal || '');
+    child = null; childReady = false;
+    activityClear();
+    for (const id of pendingPermissions.keys()) broadcast({ type: 'permission_resolved', request_id: id, allow: false, expired: true });
+    pendingPermissions.clear();
+    busy = false;
+    // Fork / Rewind / Edit 分支的 CLI 没起来就退出：回滚到原会话并说明原因
+    if (pendingAttach) { failPendingAttach(lastChildStderr || ('Claude 进程退出 (code ' + code + ')')); return; }
+    broadcast({ type: 'status', state: 'exited', code });
+    broadcast(sessionsPayload(), { store: false });
+  });
+  c.on('error', (e) => {
+    if (mySeq !== spawnSeq) return;
+    log('启动 claude 失败:', e.message);
+    if (pendingAttach) { failPendingAttach(e.message); return; }
+    broadcast({ type: 'notice', text: '启动 claude 失败: ' + e.message });
+  });
+}
+
+/** 侧聊（不写入主对话、不带工具副作用的小问题）的常驻子 CLI 参数：在主会话上下文上 fork 一份临时副本，不落盘。 */
+function sideArgs() {
+  const cwd = sessionInfo.cwd || CWD;
+  const root = sessionRootFor(cwd);
+  const model = sessionInfo.model ? String(sessionInfo.model) : NEW_SESSION_MODEL;
+  return { cwd, root, model: model.includes('[') ? model : model, args: ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--permission-prompt-tool=stdio', '--permission-mode', 'plan', '--no-session-persistence'] };
+}
+/** 拉起/复用旁聊常驻子进程：问题走 stdin JSON 的 side_question（不再拼进 argv，Windows shell 也不会截断），
+ *  带 history 可连续追问；--fork-session 让它继承主对话上下文但绝不写入主转录。
+ *  fresh=true 是旁聊「新对话」：不 resume 主会话，从空白对话开始（不继承主会话上下文，只靠客户端带的 history 连续追问）。 */
+function ensureSideChild(fresh = false) {
+  if (sideChild) { if (sideChildFresh === !!fresh) return true; killSideChild(); }
+  const sid = sessionInfo.session_id;
+  if (!sid) return false;
+  const { cwd, root, model, args: baseArgs } = sideArgs();
+  // 主会话是手机 child 分支时，resume 的应是它「来源」转录（新分支第一轮之后才写自己的转录；没写时用 baseFile）
+  let resumeSid = sid;
+  if (attachMode === 'child' && lastChildOpts && lastChildOpts.baseFile && !findTranscript(sid, cwd)) { resumeSid = lastChildOpts.baseSid || sid; }
+  // 等待桌面端回退后的会话：新 cli 还没有转录，旁聊基于回退切点之前的那份上下文（从父 cli 的切点 fork 出临时副本）
+  let waitCut = '';
+  let noResume = false;
+  if (attachMode === 'waiting' && wait) {
+    if (wait.parent && wait.file && wait.cut && findTranscript(wait.parent, cwd)) { resumeSid = wait.parent; waitCut = wait.cut; }
+    else noResume = true;
+  }
+  const args = (fresh || noResume) ? [...baseArgs, '--model', model]
+    : waitCut ? [...baseArgs, '--model', model, '--resume', resumeSid, '--resume-session-at', waitCut, '--fork-session']
+    : [...baseArgs, '--model', model, '--resume', resumeSid, '--fork-session'];
+  const mySeq = ++sideSpawnSeq;
+  sideBuf = '';
+  let c;
+  try {
+    if (root.kind === 'wsl') {
+      const bin = wslClaudeBin(root); ensureWslLauncher(root);
+      c = spawn('wsl.exe', ['-d', root.distro, '-u', root.user, '--cd', cwd, '--', 'node', WSL_LAUNCHER_PATH, bin, ...args], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    } else {
+      c = spawn(CLAUDE_BIN, args, { cwd, env: buildChildEnv(), shell: IS_WIN, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    }
+  } catch (e) { log('旁聊子进程启动失败:', e.message); return false; }
+  sideChild = c;
+  sideChildFresh = !!fresh;
+  log(fresh ? '旁聊子进程已启动（常驻 · 新对话，不继承主会话上下文）:' : '旁聊子进程已启动（常驻 · fork 副本不落盘）:', root.kind === 'wsl' ? '[WSL ' + root.distro + '] ' : '', 'cwd', cwd);
+  c.stdout.setEncoding('utf8');
+  c.stdout.on('data', (chunk) => {
+    if (mySeq !== sideSpawnSeq) return;
+    sideBuf += chunk;
+    let i;
+    while ((i = sideBuf.indexOf('\n')) >= 0) {
+      const line = sideBuf.slice(0, i).trim(); sideBuf = sideBuf.slice(i + 1);
+      if (!line) continue;
+      let m; try { m = JSON.parse(line); } catch { continue; }
+      if (m.type === 'control_response') {
+        const id = m.response && m.response.request_id;
+        const p = id && sidePending.get(id);
+        if (!p) continue;
+        sidePending.delete(id);
+        if (p.timer) clearTimeout(p.timer);
+        const ans = (m.response.subtype === 'success' && m.response.response) ? String(m.response.response.response || '') : '';
+        sendTo(p.ws, { type: 'sidechat_reply', request_id: p.clientReq, question: p.question, answer: ans, error: ans ? '' : String(m.response.error || '没有回答').slice(0, 300) });
+      } else if (m.type === 'control_request') {
+        // 旁聊子进程不该申请权限/执行工具（plan 模式 + 旁聊问答本身不带工具）；真收到就拒绝，免得卡住等审批
+        try { c.stdin.write(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { behavior: 'deny', message: '旁聊不执行工具调用' } } }) + '\n'); } catch {}
+      } else if (m.type === 'result') {
+        // fork 副本只靠 side_question 承载问答；result 只是结束标记，不转发
+      }
+    }
+  });
+  c.stderr.setEncoding('utf8');
+  c.stderr.on('data', (d) => { if (mySeq !== sideSpawnSeq) return; const t = String(d).trim(); if (t && !/DEP0190|ExperimentalWarning/.test(t)) log('[旁聊 stderr]', t.slice(0, 300)); });
+  c.on('exit', () => {
+    if (mySeq !== sideSpawnSeq) return;
+    sideChild = null;
+    failSidePending('旁聊子进程已退出');
+  });
+  c.on('error', (e) => {
+    if (mySeq !== sideSpawnSeq) return;
+    log('旁聊子进程出错:', e.message);
+    sideChild = null;
+    failSidePending('旁聊子进程启动失败：' + e.message);
+  });
+  return true;
+}
+function failSidePending(reason) {
+  for (const [id, p] of [...sidePending.entries()]) {
+    sidePending.delete(id);
+    if (p.timer) clearTimeout(p.timer);
+    sendTo(p.ws, { type: 'sidechat_reply', request_id: p.clientReq, question: p.question, answer: '', error: reason });
+  }
+}
+function killSideChild() {
+  sideSpawnSeq++;
+  failSidePending('旁聊已重置');
+  if (!sideChild) return;
+  const c = sideChild; sideChild = null;
+  try { c.stdin.end(); } catch {}
+  killProcTree(c);
+}
+function askSideChild(ws, requestId, question, history, fresh = false) {
+  if (sideChild && sideChildFresh !== !!fresh) killSideChild();
+  if (!sideChild && !ensureSideChild(fresh)) { sendTo(ws, { type: 'sidechat_reply', request_id: requestId, question, answer: '', error: '旁聊子进程启动失败' }); return true; }
+  if (!sideChild) { sendTo(ws, { type: 'sidechat_reply', request_id: requestId, question, answer: '', error: '旁聊子进程不可用' }); return true; }
+  const id = 'side-' + crypto.randomUUID();
+  const timer = setTimeout(() => {
+    const p = sidePending.get(id); if (!p) return;
+    sidePending.delete(id);
+    sendTo(p.ws, { type: 'sidechat_reply', request_id: p.clientReq, question: p.question, answer: '', error: '侧聊超时（120s）' });
+  }, 120000);
+  sidePending.set(id, { ws, clientReq: requestId, question, timer });
+  try {
+    const req = { subtype: 'side_question', question };
+    if (history && history.length) req.history = history.map((h) => ({ question: String(h.question || ''), response: String(h.response || '') }));
+    sideChild.stdin.write(JSON.stringify({ type: 'control_request', request_id: id, request: req }) + '\n');
+  } catch (e) {
+    const p = sidePending.get(id); if (p) { sidePending.delete(id); clearTimeout(p.timer); }
+    sendTo(ws, { type: 'sidechat_reply', request_id: requestId, question, answer: '', error: '写入旁聊子进程失败：' + e.message });
+  }
+  return true;
+}
+
+function detailInput(input) {
+  try {
+    const parts = [];
+    for (const k of ['command', 'file_path', 'path', 'pattern', 'url', 'description', 'prompt', 'content', 'old_string', 'new_string']) {
+      if (typeof input[k] === 'string' && input[k].trim()) parts.push(k + ': ' + input[k].slice(0, 300));
+    }
+    return parts.join('\n').slice(0, 800);
+  } catch { return ''; }
+}
+
+/** 构造 permission_request 事件（实时审批与 attached 重发共用）。 */
+function buildPermissionPayload(request_id, req) {
+  const name = req.tool_name || '';
+  const input = req.input && typeof req.input === 'object' ? req.input : {};
+  const suggestions = Array.isArray(req.permission_suggestions) ? req.permission_suggestions : [];
+  const base = {
+    type: 'permission_request', request_id, tool_name: name,
+    description: req.description || '', summary: summarizeInput(name, input),
+    detail: detailInput(input), has_suggestions: suggestions.length > 0, kind: 'tool',
+    source: req.source || 'control',
+  };
+  if (name === 'AskUserQuestion' && Array.isArray(input.questions)) {
+    base.kind = 'question';
+    base.questions = input.questions.map((q) => ({
+      question: String(q.question || ''), header: String(q.header || ''), multiSelect: !!q.multiSelect,
+      options: Array.isArray(q.options) ? q.options.map((o) => ({ label: String(o.label || ''), description: String(o.description || '') })) : [],
+    }));
+  } else if (name === 'ExitPlanMode' && typeof input.plan === 'string') {
+    base.kind = 'plan';
+    base.plan = input.plan.slice(0, 8000);
+  }
+  if (req.source === 'hook') base.can_release = true; // 真同步：可把审批交还桌面端原生弹窗
+  return base;
+}
+
+function onCliMessage(m) {
+  switch (m.type) {
+    case 'system': {
+      if (m.subtype === 'init') {
+        childReady = true;
+        sessionInfo = {
+          session_id: m.session_id || sessionInfo.session_id,
+          cwd: m.cwd || sessionInfo.cwd,
+          model: m.model || sessionInfo.model,
+          name: sessionInfo.name || m.name || '',
+          permission_mode: m.permissionMode || sessionInfo.permission_mode || PERMISSION_MODE,
+          env: sessionInfo.env || '',
+          effort: sessionInfo.effort || '',
+          ultracode: !!sessionInfo.ultracode,
+        };
+        if (pendingAttach) { finishForkInit(); return; }
+        emitSessionEvent();
+        broadcast({ type: 'status', state: busy ? 'busy' : 'ready' });
+        broadcast(sessionsPayload(), { store: false });
+        if (!busy) emitActivity(null);
+        else if (activity && activity.label === 'Starting') emitActivity({ kind: 'thinking', label: 'Thinking', since: activity.since });
+        // 启动时带过来的思考强度 / Ultracode（--effort 已在命令行里；Ultracode 走 apply_flag_settings）
+        if (sessionInfo.ultracode) sendFlagSettings({ ultracode: true });
+      } else if (m.subtype === 'session_title_changed' && m.title && m.title !== sessionInfo.name) {
+        sessionInfo.name = m.title;
+        emitSessionEvent();
+      } else if (m.subtype === 'permission_denied') {
+        broadcast({ type: 'notice', text: m.message || '权限被拒绝' });
+      }
+      break;
+    }
+    case 'stream_event': {
+      const ev = m.event || {};
+      if (ev.type === 'message_start') {
+        // 新一轮请求发出：已用时按本轮起点；等思考/正文真正流式输出再切换标签（子进程在工具跑完后仍显示工具名，与桌面端一致）
+        if (!turnAnchor) turnAnchor = Date.now();
+        cancelThinkTimer();
+      } else if (ev.type === 'content_block_delta' && ev.delta) {
+        const t = turnSince(Date.now());
+        if (ev.delta.type === 'text_delta' && ev.delta.text) { broadcast({ type: 'delta', kind: 'text', text: ev.delta.text }); if (!runningTools.size && (!activity || activity.kind !== 'text')) { cancelThinkTimer(); emitActivity({ kind: 'text', label: 'Responding', since: t }); } }
+        else if (ev.delta.type === 'thinking_delta' && ev.delta.thinking) { broadcast({ type: 'delta', kind: 'thinking', text: ev.delta.thinking }); if (!runningTools.size && (!activity || activity.kind !== 'thinking')) { cancelThinkTimer(); emitActivity({ kind: 'thinking', label: 'Thinking', since: t }); } }
+      }
+      break;
+    }
+    case 'assistant': {
+      const content = (m.message && m.message.content) || [];
+      const now = Date.now();
+      for (const block of content) {
+        if (block && block.type === 'tool_use') {
+          broadcast({ type: 'tool_use', id: block.id, name: block.name, summary: summarizeInput(block.name, block.input), input: toolInputText(block.input) });
+          const desc = (block.input && typeof block.input === 'object' && typeof block.input.description === 'string') ? block.input.description : '';
+          activityToolStart(block.id, block.name, block.input, desc, now);
+        }
+      }
+      if (m.message && typeof m.message.model === 'string' && m.message.model !== '<synthetic>') {
+        lastTurnModel = m.message.model;
+        if (m.message.model !== sessionInfo.model) { sessionInfo.model = m.message.model; emitSessionEvent(); }
+      }
+      break;
+    }
+    case 'user': {
+      // --replay-user-messages：stdin 发来的 user 消息会带 uuid 回显。用户气泡已在发送时广播过，这里只记录身份、不重复广播
+      const uuid = typeof m.uuid === 'string' ? m.uuid : '';
+      const content = (m.message && m.message.content) || [];
+      if (Array.isArray(content)) {
+        let hasText = false;
+        for (const block of content) {
+          if (block && block.type === 'text') hasText = true;
+          if (block && block.type === 'tool_result') {
+            const text = flattenToolResult(block.content);
+            broadcast({ type: 'tool_result', tool_use_id: block.tool_use_id, is_error: !!block.is_error, preview: text.slice(0, 500), truncated: text.length > 500, full: text.slice(0, 4000) });
+            activityToolEnd(block.tool_use_id, Date.now());
+          }
+        }
+        if (uuid && hasText && !userMarks.has(uuid)) {
+          let t = ''; for (const b of content) if (b && b.type === 'text') t += stripSystemReminders(b.text || '');
+          rememberMark(uuid, '', t.trim(), false);
+        }
+      } else if (typeof content === 'string' && uuid) {
+        if (!userMarks.has(uuid)) rememberMark(uuid, '', stripSystemReminders(content), false);
+      }
+      break;
+    }
+    case 'control_request': {
+      const req = m.request || {};
+      if (req.subtype === 'can_use_tool') {
+        pendingPermissions.set(m.request_id, { tool_name: req.tool_name, input: req.input || {}, description: req.description || '', suggestions: Array.isArray(req.permission_suggestions) ? req.permission_suggestions : [], source: 'control' });
+        broadcast(buildPermissionPayload(m.request_id, req));
+      } else {
+        log('未处理的 control_request:', req.subtype);
+        writeCli({ type: 'control_response', response: { subtype: 'error', request_id: m.request_id, error: 'unsupported' } });
+        broadcast({ type: 'notice', text: `暂不支持的交互请求: ${req.subtype}` });
+      }
+      break;
+    }
+    case 'control_response': {
+      const id = m.response && m.response.request_id;
+      const pending = id && pendingControl.get(id);
+      if (pending) {
+        pendingControl.delete(id);
+        if (pending.subtype === 'set_permission_mode') {
+          if (m.response.subtype === 'success') {
+            const mode = (m.response.response && m.response.response.mode) || pending.mode || '';
+            if (mode) { sessionInfo.permission_mode = mode; emitSessionEvent(); }
+            broadcast({ type: 'notice', text: `权限模式已切换为: ${mode}` });
+          } else {
+            // CLI 拒绝切换（如 bypassPermissions 未带 --allow-dangerously-skip-permissions、模式不可用等）：把原因告诉手机并回正标签
+            const err = m.response.error || (m.response.response && m.response.response.error) || '未知原因';
+            log('切换权限模式失败:', pending.mode, err);
+            emitSessionEvent();
+            broadcast({ type: 'notice', text: `切换权限模式为 ${pending.mode} 失败：${typeof err === 'string' ? err : JSON.stringify(err).slice(0, 200)}` });
+          }
+        } else if (pending.subtype === 'set_model') {
+          if (m.response.subtype === 'success') {
+            const mm = (m.response.response && m.response.response.model) || pending.model || '';
+            if (mm) sessionInfo.model = mm;
+            emitSessionEvent();
+            broadcast({ type: 'notice', text: `模型已切换为: ${displayModelName(mm) || mm}` });
+          } else {
+            const err = m.response.error || (m.response.response && m.response.response.error) || '未知原因';
+            log('切换模型失败:', pending.model, err);
+            emitSessionEvent();
+            broadcast({ type: 'notice', text: `切换模型失败：${typeof err === 'string' ? err : JSON.stringify(err).slice(0, 200)}` });
+          }
+        } else if (pending.subtype === 'apply_flag_settings') {
+          if (pending.settings && pending.settings.effortLevel) sessionInfo.effort = pending.settings.effortLevel;
+          if (pending.settings && pending.settings.ultracode !== undefined) sessionInfo.ultracode = !!pending.settings.ultracode;
+          emitSessionEvent();
+        } else if (pending.subtype === 'get_context_usage') {
+          if (m.response.subtype === 'success') broadcast(buildContextUsageFromCli(m.response.response || {}));
+          else broadcast({ type: 'context_usage', error: String(m.response.error || '获取上下文用量失败').slice(0, 200) });
+        } else if (pending.subtype === 'side_question') {
+          const ans = (m.response.subtype === 'success' && m.response.response) ? String(m.response.response.response || '') : '';
+          broadcast({ type: 'sidechat_reply', request_id: pending.clientReq || id, question: pending.question || '', answer: ans, error: ans ? '' : String(m.response.error || '没有回答') });
+        } else if (pending.subtype === 'interrupt' && m.response.subtype !== 'success') {
+          const err = m.response.error || '';
+          log('中断请求失败:', err);
+          broadcast({ type: 'notice', text: '中断请求失败' + (err ? '：' + err : '') });
+        }
+      }
+      break;
+    }
+    case 'result': {
+      if (pendingAttach && m.is_error) {
+        busy = false;
+        failPendingAttach(m.result || lastChildStderr || '分支启动失败');
+        break;
+      }
+      busy = false;
+      activityClear();
+      const lastUsage = m.modelUsage && typeof m.modelUsage === 'object' ? Object.values(m.modelUsage)[0] : null;
+      const win = lastUsage && typeof lastUsage.contextWindow === 'number' ? lastUsage.contextWindow : null;
+      if (typeof win === 'number' && win > 0) childContextWindow = win;
+      const used = m.usage && typeof m.usage.input_tokens === 'number' ? (m.usage.input_tokens + (m.usage.cache_read_input_tokens || 0) + (m.usage.cache_creation_input_tokens || 0)) : null;
+      if (used != null) childContextUsed = used;
+      broadcast({
+        type: 'turn_end',
+        is_error: !!m.is_error,
+        subtype: m.subtype || '',
+        result: typeof m.result === 'string' ? m.result.slice(0, 4000) : '',
+        cost_usd: typeof m.total_cost_usd === 'number' ? m.total_cost_usd : null,
+        duration_ms: typeof m.duration_ms === 'number' ? m.duration_ms : null,
+        num_turns: typeof m.num_turns === 'number' ? m.num_turns : null,
+        context_used: used, context_window: win,
+      });
+      broadcast({ type: 'status', state: 'ready' });
+      broadcast(sessionsPayload(), { store: false });
+      // 手机端新建 / Fork / 回退 / 编辑产生的会话，首轮落盘后自动经 claude://resume?session=<uuid> 导入桌面端侧栏
+      if (attachMode === 'child' && !m.is_error && sessionInfo.session_id && (!childRoot || childRoot.kind === 'win')) {
+        autoImportToDesktop(sessionInfo.session_id);
+      }
+      break;
+    }
+    default:
+      break; // hook_started / thinking_tokens 等噪声事件不转发
+  }
+}
+
+// =====================================================================
+// 会话附加 / 切换
+// =====================================================================
+function attachedPayload() {
+  const live = attachMode === 'live';
+  const waiting = attachMode === 'waiting';
+  const dm = desktopMetaFor(sessionInfo.session_id) || {};
+  return {
+    type: 'attached',
+    session_id: sessionInfo.session_id,
+    mode: attachMode,
+    live,
+    waiting,
+    readonly: attachMode === 'mirror' || waiting,
+    writable: live || attachMode === 'child',
+    // 真同步：中断走 cc-msg 管道的 priority:"now"；审批/问答/计划走 PermissionRequest hook（需在用户设置里装好 hook）
+    can_interrupt: attachMode === 'child' || (live && !!(mirror && mirror.token)),
+    can_set_mode: attachMode === 'child' || (live && !!(mirror && mirror.isDesktop)),
+    can_change_model: attachMode === 'child',
+    // 真同步/只读会话里原 CLI 进程由桌面端持有：模型、思考强度、Ultracode 都没有下发通道，只能查看
+    can_change_effort: attachMode === 'child',
+    can_toggle_ultracode: attachMode === 'child',
+    can_sidechat: attachMode !== 'waiting' || !!(wait && wait.parent && wait.file && wait.cut && findTranscript(wait.parent, sessionInfo.cwd || '')),
+    hook_installed: hookInstalled(mirror && mirror.root),
+    cwd: sessionInfo.cwd, model: sessionInfo.model, model_name: displayModelName(sessionInfo.model), name: sessionInfo.name, env: sessionInfo.env || '',
+    busy, permission_mode: sessionInfo.permission_mode,
+    effort: sessionInfo.effort || '', ultracode: !!sessionInfo.ultracode,
+    pinned: !!dm.pinned, archived: !!dm.archived, group_id: dm.group ? dm.group.id : '', group_name: dm.group ? dm.group.name : '',
+    project: dm.project || baseNameOf(sessionInfo.cwd), desktop_title: dm.title || '',
+    pending: [...pendingPermissions.entries()].map(([request_id, p]) => buildPermissionPayload(request_id, {
+      tool_name: p.tool_name, input: p.input, description: p.description, permission_suggestions: p.suggestions, source: p.source,
+    })),
+  };
+}
+function activityEvent() {
+  if (activity) return { type: 'activity', active: true, kind: activity.kind, label: activity.label, since: activity.since, elapsed_ms: Math.max(0, Date.now() - activity.since) };
+  return { type: 'activity', active: false };
+}
+function broadcastActivity() { broadcast(activityEvent(), { store: false }); }
+function broadcastAttached() {
+  broadcast(attachedPayload(), { store: false });
+  broadcast({ type: 'history', ...historyPage() }, { store: false });
+  broadcastActivity();
+}
+
+function resetConversation() {
+  releaseHookPendings('切换会话');
+  clearTranscript();
+  activityClear(true);
+  pendingPermissions.clear();
+  pendingControl.clear();
+  pendingAttach = null; // 任何切换都会作废尚未生效的分支派生
+  busy = false;
+  attachMode = 'none';
+  childRoot = null;
+  // childContextUsed / childContextWindow / lastTurnModel 只属于上一个子进程的会话；
+  // 切到只读镜像/真同步（桌面端持有的进程）后不能再拿旧子进程的用量当本会话的估算值
+  childContextUsed = null; childContextWindow = null; lastTurnModel = '';
+  clearDesktopWait();
+  killSideChild();
+}
+
+function detachCurrent() {
+  killChild();
+  killSideChild();
+  clearDesktopWait();
+  if (mirror) {
+    clearInterval(mirror.timer); clearInterval(mirror.regTimer);
+    mirror = null;
+  }
+}
+
+// ---------- 手机独立分支（Fork 出的对话）：桌面上看不到，但手机列表里要能看到、随时切回 ----------
+// 只登记「当前由手机控制的子进程分支」：新会话 / 续接 / Fork / 回退 / 编辑 都会写一条；同一分支更新 mtime。
+// 没发过消息的分支也列出来（CLI 要等第一条消息才写转录）。
+const BRANCHES_FILE = path.join(CLAUDE_REMOTE_DIR, 'branches.json');
+let branches = null;
+function loadBranches() {
+  if (branches) return branches;
+  try { branches = JSON.parse(fs.readFileSync(BRANCHES_FILE, 'utf8')); } catch { branches = {}; }
+  if (!branches || typeof branches !== 'object' || Array.isArray(branches)) branches = {};
+  return branches;
+}
+function saveBranches() {
+  try {
+    fs.mkdirSync(CLAUDE_REMOTE_DIR, { recursive: true });
+    const tmp = BRANCHES_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(branches, null, 2));
+    fs.renameSync(tmp, BRANCHES_FILE);
+  } catch (e) { log('保存分支表失败:', e.message); }
+}
+function rememberBranch(sid, info) {
+  if (!sid || !UUID_RE.test(sid)) return;
+  const b = loadBranches();
+  b[sid] = { ...(b[sid] || {}), ...info, updated_at: Date.now() };
+  saveBranches();
+}
+function branchInfoFor(sid) { return sid ? (loadBranches()[sid] || null) : null; }
+/** 删除某个分支记录（手机侧隐藏）；不会动磁盘上的转录。 */
+function forgetBranch(sid) { const b = loadBranches(); if (sid && b[sid]) { delete b[sid]; saveBranches(); } }
+
+// 旧版本拉起的手机会话转录入口标记是 sdk-cli（新建/续接）或 claude-desktop-3p + entrypointInherited（从桌面转录 fork 出来继承的），
+// 桌面端 CLI 会话列表会过滤隐藏入口的转录，所以这些会话在桌面端看不到。新子进程已统一标成 terminal（见 buildChildEnv / WSL 启动器）；
+// 这里把旧手机分支自己的转录也改标成 terminal（只动手机分支、不归桌面端记录所有、当前没有进程在写的转录；幂等）。
+const HIDDEN_BRANCH_ENTRY = new Set(['claude-desktop', 'claude-desktop-3p', 'local-agent', 'sdk-cli', 'sdk-ts', 'sdk-py', 'mcp', 'bench', 'remote', 'remote_baku', 'remote_cowork', 'remote_trigger', 'remote_desktop', 'remote_mobile', 'claude_in_slack', 'ssh-remote']);
+function restampBranchTranscript(sid, bi, file) {
+  try {
+    // 保护放在函数里，所有调用点（启动 / attach 续接前）都适用：
+    // 归桌面端记录所有的 cli id（桌面端自己列出、原始转录不能动）、手机端删除/已被取代的分支、还有进程在写的转录都不改。
+    if (desktopRecordForCli(sid)) return false;
+    const ov = overrideOf(sid);
+    if (ov.deleted || ov.superseded_by) return false;
+    try { if (listLiveSessions().some((s) => s.sessionId === sid)) return false; } catch {}
+    const st = fs.statSync(file);
+    const text = fs.readFileSync(file, 'utf8');
+    let oldFirst = '';
+    let changed = 0;
+    const out = text.split('\n').map((l) => {
+      if (!l.trim()) return l;
+      let j; try { j = JSON.parse(l); } catch { return l; }
+      if (typeof j.entrypoint !== 'string') return l;
+      if (!oldFirst) oldFirst = j.entrypoint + (j.entrypointInherited === true ? '+inherited' : '');
+      const hidden = HIDDEN_BRANCH_ENTRY.has(j.entrypoint) || j.entrypoint.startsWith('claude-coworker');
+      if (!hidden && j.entrypointInherited === undefined) return l;
+      j.entrypoint = 'terminal';
+      if (j.entrypointInherited !== undefined) delete j.entrypointInherited;
+      changed++;
+      return JSON.stringify(j);
+    }).join('\n');
+    if (!changed) return false;
+    fs.writeFileSync(file, out);
+    try { fs.utimesSync(file, st.atime, st.mtime); } catch {} // 保留原修改时间，桌面端列表的最近活动时间不乱跳
+    log('手机分支转录已改标为 terminal 入口:', sid.slice(0, 8), '原入口', oldFirst, '| 改行数', changed);
+    return true;
+  } catch (e) { log('改标手机分支转录失败:', sid.slice(0, 8), e.message); return false; }
+}
+/** 启动时给所有旧手机分支转录改标（归属 / 删除 / 取代 / 运行中都在 restampBranchTranscript 里跳过）。 */
+function restampPhoneBranches() {
+  for (const [sid, bi] of Object.entries(loadBranches())) {
+    if (!bi || !UUID_RE.test(sid)) continue;
+    const cwd = bi.cwd || CWD;
+    const root = branchRootOf(bi);
+    let file = '';
+    try { file = findTranscriptInRoot(root, sid, cwd) || findTranscript(sid, cwd); } catch {}
+    if (file) restampBranchTranscript(sid, bi, file);
+  }
+}
+/** 刚由本服务拉起、还在启动中的 child（resetConversation 会清掉 childRoot，这里单独存一份供列表显示）。 */
+let childLaunch = null; // { sid, cwd, env, root, name, model, effort, ultracode, at }
+function findWslRootById(id) { for (const r of wslRoots()) if (r.id === id) return r; return null; }
+function branchRootOf(info) {
+  try {
+    if (info && info.root && info.root.kind === 'wsl') {
+      const r = findWslRootById(info.root.id);
+      if (r) return r;
+      // 根列表暂时没扫到（wsl 未运行 / 缓存过期）：按记录里的 distro/user 重建一个
+      if (info.root.distro && info.root.user) {
+        const unc = '//wsl.localhost/' + info.root.distro;
+        return { id: 'wsl:' + info.root.distro + ':' + info.root.user, kind: 'wsl', distro: info.root.distro, user: info.root.user, uncBase: unc, home: unc + '/home/' + info.root.user, linuxHome: '/home/' + info.root.user, claude: unc + '/home/' + info.root.user + '/.claude' };
+      }
+    }
+  } catch {}
+  return winRoot();
+}
+function branchCwdExists(info) {
+  try {
+    const root = branchRootOf(info);
+    if (root.kind === 'wsl') { try { if (fs.statSync(root.uncBase + info.cwd).isDirectory()) return true; } catch {} return typeof info.cwd === 'string' && info.cwd.startsWith('/'); } // WSL 没运行时 UNC 可能不可达，按路径形态放行
+    return fs.statSync(info.cwd).isDirectory();
+  } catch { return false; }
+}
+
+/** 手机分支转录落盘后，若本机 Claude 桌面端正在运行，自动通过官方 claude://resume?session=<uuid> 深链触发桌面端 importCliSession，直接出现在桌面端侧栏。 */
+const desktopImportedSids = new Set();
+function isClaudeDesktopRunning(cb) {
+  if (IS_WIN) {
+    execFile('tasklist.exe', ['/FI', 'IMAGENAME eq Claude.exe', '/NH'], { windowsHide: true, timeout: 3000 }, (err, stdout) => {
+      cb(!err && /claude\.exe/i.test(String(stdout || '')));
+    });
+    return;
+  }
+  if (process.platform === 'darwin') {
+    execFile('pgrep', ['-x', 'Claude'], { timeout: 3000 }, (err) => cb(!err));
+    return;
+  }
+  if (process.platform === 'linux') {
+    execFile('pgrep', ['-fi', 'claude-desktop'], { timeout: 3000 }, (err) => cb(!err));
+    return;
+  }
+  cb(false);
+}
+function autoImportToDesktop(sid, { force = false, silent = true, ws = null } = {}) {
+  const notify = (text) => { if (!silent && ws) sendTo(ws, { type: 'notice', text }); };
+  if (!sid || !UUID_RE.test(sid)) { notify('无效的会话 ID'); return; }
+  if (!IS_WIN && process.platform !== 'darwin') { notify('当前系统不支持自动同步到桌面端'); return; }
+  const bi = branchInfoFor(sid);
+  if (!force && (desktopImportedSids.has(sid) || (bi && bi.desktop_imported))) return;
+  try { desktopCache.at = 0; } catch {}
+  if (desktopRecordForCli(sid)) {
+    desktopImportedSids.add(sid);
+    if (bi && !bi.desktop_imported) rememberBranch(sid, { desktop_imported: true });
+    notify('该会话已在桌面端侧栏中');
+    return;
+  }
+  const cwd = (bi && bi.cwd) || sessionInfo.cwd || '';
+  const file = findTranscriptInRoot(winRoot(), sid, cwd);
+  let size = 0;
+  try { size = file ? fs.statSync(file).size : 0; } catch { size = 0; }
+  if (!file || size === 0) {
+    notify('请先发一条消息让对话落盘，首轮完成后会自动同步到桌面端');
+    return;
+  }
+  isClaudeDesktopRunning((running) => {
+    if (!running) {
+      log('跳过自动导入桌面端（未检测到正在运行的 Claude 桌面端）:', sid.slice(0, 8));
+      notify('未检测到正在运行的 Claude 桌面端，请先打开桌面端再重试');
+      return;
+    }
+    desktopImportedSids.add(sid);
+    if (bi) rememberBranch(sid, { desktop_imported: true });
+    const uri = 'claude://resume?session=' + sid;
+    try {
+      const proc = IS_WIN
+        ? spawn('cmd.exe', ['/c', 'start', '', uri], { windowsHide: true, detached: true, stdio: 'ignore' })
+        : spawn('open', [uri], { detached: true, stdio: 'ignore' });
+      proc.unref();
+      log('已自动通知桌面端导入手机会话:', sid.slice(0, 8), '→', uri);
+      notify('已通知桌面端导入该会话，请查看桌面端侧栏');
+    } catch (e) {
+      desktopImportedSids.delete(sid);
+      log('触发桌面端导入失败:', sid.slice(0, 8), e.message);
+      notify('通知桌面端导入失败：' + e.message);
+    }
+  });
+}
+
+/** 手机端打开某个会话。live 桌面会话 → 只读镜像；fork=true → 派生副本由手机控制；历史会话 → 直接续接。 */
+function attachSession(sid, fork, opts = {}) {
+  if (!sid) return;
+  // 桌面端 Rewind / Fork 之后旧 cli id 会被换掉（记在记录的 priorCliSessionIds / rewindEdges 里）：
+  // 点的是旧 id 时自动跳到该桌面会话现在正在用的 cli 会话
+  try {
+    desktopCache.at = 0;
+    const cur = currentCliOf(sid);
+    if (cur && cur !== sid) { log('旧会话 id 已被桌面端回退链取代，改附:', String(sid).slice(0, 8), '→', String(cur).slice(0, 8)); sid = cur; }
+  } catch {}
+  const ov0 = overrideOf(sid);
+  if (ov0 && ov0.superseded_by) { log('该分支已被新分支取代，改附:', String(sid).slice(0, 8), '→', String(ov0.superseded_by).slice(0, 8)); sid = String(ov0.superseded_by); }
+  if (attachMode !== 'none' && sessionInfo.session_id === sid && !fork && attachMode !== 'pending') { broadcastAttached(); return; }
+
+  const liveNow = listLiveSessions();
+  const live = liveNow.find((s) => s.sessionId === sid) || null;
+  // 桌面端自己开的会话：entrypoint 是桌面端且带 hostSessionId（或该 id 归桌面端记录所有）；本服务自己拉起的 -p 子进程不算
+  const desktopLive = !!(live && String(live.entrypoint || '').startsWith('claude-desktop') && (live.hostSessionId || desktopRecordForCli(sid)));
+  // 桌面端记录正在「已 Rewind、还没发下一条消息」的等待窗口里：不能当成普通已关闭会话去 --resume 起手机子进程
+  // （那样新消息会写进手机自己的分支转录，桌面端看不到）。桌面端正开着这条 cli 会话时也不走手机分支。
+  const recOwn = desktopRecordForCli(sid);
+  const pendNow = !desktopLive ? pendingRewindOf(recOwn, liveNow) : null;
+  if (pendNow && recOwn) {
+    const dmp = desktopMetaFor(sid);
+    if (dmp && dmp.deleted) { broadcast({ type: 'notice', text: '该会话已被删除' }, { store: false }); return; }
+    if (fork) {
+      // 等待窗口里点「Fork 副本 / 在手机续接（副本）」：从桌面端回退后的位置（切点）派生一个由手机控制的副本
+      const cwd = recOwn.cwd || recOwn.originCwd || CWD;
+      const root = findRootForCwd(cwd) || (pendNow.file ? rootOfFile(pendNow.file) : null) || winRoot();
+      if (!pendNow.file || !fs.existsSync(pendNow.file)) { broadcast({ type: 'notice', text: '找不到这条会话的回退切点转录，暂时无法派生副本' }, { store: false }); return; }
+      if (!cwdExistsIn(root, cwd)) { broadcast({ type: 'notice', text: '会话目录不存在，无法打开: ' + cwd }, { store: false }); return; }
+      branchToChild({
+        mode: 'waiting', sid: pendNow.leaf, resumeSid: pendNow.parent || recOwn.cli || pendNow.leaf, file: pendNow.file, root, cwd,
+        model: opts.model || recOwn.model || '', name: recOwn.title || '', permissionMode: recOwn.permissionMode || PERMISSION_MODE,
+        effort: opts.effort || recOwn.effort || '', ultracode: typeof opts.ultracode === 'boolean' ? opts.ultracode : !!recOwn.ultracode,
+      }, { op: 'fork', anchor: pendNow.cut || '' });
+      return;
+    }
+    startDesktopWait(recOwn, pendNow);
+    return;
+  }
+
+  // 手机独立分支（Fork / 新建 / 续接 / 回退 / 编辑 产生）：由手机自己的 child 进程接管，
+  // 不用桌面端记录/历史目录的元信息（新建或没发过消息的分支还可能没有转录文件）。
+  const bi = !fork && !desktopLive ? branchInfoFor(sid) : null;
+  if (bi) {
+    // 当前正在跑的就是这条分支（有 child 进程 / 正在启动）：不重拉进程，直接重发 attached/history
+    if (attachMode === 'child' && sessionInfo.session_id === sid && (child || pendingAttach || (childLaunch && childLaunch.sid === sid))) { broadcastAttached(); return; }
+    const root = branchRootOf(bi);
+    const cwd = bi.cwd || CWD;
+    const ownFile = findTranscriptInRoot(root, sid, cwd) || findTranscript(sid, cwd);
+    const srcFile = bi.file && fs.existsSync(bi.file) ? bi.file : '';
+    if (!ownFile && !srcFile && bi.kind !== 'new') { broadcast({ type: 'notice', text: '这个手机分支的来源转录已不存在，无法恢复' }, { store: false }); return; }
+    detachCurrent(); resetConversation();
+    attachMode = 'child';
+    childRoot = root;
+    // 分支自己的会话 id 始终不变：有它自己的转录就按原 id 续接；还没写过转录就按原 id 从来源切点 fork（新消息落盘时写回同一个 id）
+    sessionInfo = {
+      session_id: sid, cwd, model: String(bi.model || NEW_SESSION_MODEL).replace(/\[[^\]]*\]$/, ''), name: bi.name || '',
+      permission_mode: bi.permissionMode || PERMISSION_MODE, env: bi.env || (root.kind === 'wsl' ? 'WSL · ' + root.distro : ''),
+      effort: bi.effort || modelsInfo().default_effort, ultracode: !!bi.ultracode,
+    };
+    clearTranscript(); activityClear(true);
+    // 回放：有自己的转录 → 按祖先链回放它；没有 → 回放来源切点之前的上下文（未发过消息的新分支为空）
+    if (ownFile) loadHistoryByAncestry(ownFile);
+    else if (bi.anchor && srcFile) loadHistoryAtCut(srcFile, bi.anchor);
+    childLaunch = { sid, cwd, env: sessionInfo.env, root, name: bi.name || '', model: bi.model || NEW_SESSION_MODEL, effort: sessionInfo.effort, ultracode: !!sessionInfo.ultracode, at: Date.now() };
+    pendingAttach = { op: 'attach', prevSid: bi.resumeSid || sid, prevMode: 'child', hideSid: '', sendText: '', sendUuid: '', cutFile: ownFile || srcFile, anchor: bi.anchor || '', startedAt: Date.now(), newSid: sid };
+    broadcastAttached();
+    if (ownFile) restampBranchTranscript(sid, bi, ownFile); // 旧版本拉起的转录还是隐藏入口标记：续接前先改标，桌面端 30 秒内刷新时就能列出来
+    if (ownFile) {
+      spawnChild({ resume: sid, cwd, model: bi.model || NEW_SESSION_MODEL, permissionMode: sessionInfo.permission_mode, effort: sessionInfo.effort, root, ultra: !!sessionInfo.ultracode, baseFile: ownFile, baseSid: sid });
+    } else if (bi.kind === 'new' || !bi.resumeSid) {
+      spawnChild({ cwd, model: bi.model || NEW_SESSION_MODEL, permissionMode: sessionInfo.permission_mode, effort: sessionInfo.effort, root, ultra: !!sessionInfo.ultracode, newSid: sid });
+    } else {
+      spawnChild({ resume: bi.resumeSid, forkAt: bi.anchor || undefined, fork: true, newSid: sid, cwd, model: bi.model || NEW_SESSION_MODEL, permissionMode: sessionInfo.permission_mode, effort: sessionInfo.effort, root, ultra: !!sessionInfo.ultracode, baseFile: srcFile, baseSid: bi.resumeSid });
+    }
+    broadcast(sessionsPayload(), { store: false });
+    return;
+  }
+
+  const dm = desktopMetaFor(sid);
+  if (dm && dm.deleted) { broadcast({ type: 'notice', text: '该会话已被删除' }, { store: false }); return; }
+  let histFile = (live && live._root && findTranscriptInRoot(live._root, sid, live.cwd)) || findTranscript(sid, live ? live.cwd : '');
+  let meta = { cwd: live ? live.cwd : '', name: live ? (live.name || '') : '', model: null, firstPrompt: '' };
+  if (histFile) {
+    try {
+      const m = extractHistoryMeta(histFile, fs.statSync(histFile).size);
+      meta = { cwd: meta.cwd || m.cwd, name: meta.name || m.name || m.firstPrompt, model: m.model };
+    } catch {}
+  }
+
+  if (live && !fork) {
+    detachCurrent(); resetConversation();
+    if (!startMirror(live)) { broadcast({ type: 'notice', text: '找不到该会话的转录文件' }, { store: false }); broadcast(sessionsPayload(), { store: false }); return; }
+    log('客户端打开会话（只读镜像）:', live.name || sid);
+    broadcastAttached();
+    return;
+  }
+
+  // 需要拉起自己的 CLI 子进程：历史会话直接续接；运行中的桌面会话 fork 成副本（不动桌面端）
+  const cwd = meta.cwd || CWD;
+  // 会话属于哪个根：先看运行中的进程，再看 cwd 是不是 WSL 里的 Linux 路径，最后看转录文件在哪
+  const root = (live && live._root) || findRootForCwd(cwd) || (histFile && rootOfFile(histFile)) || winRoot();
+  if (!cwdExistsIn(root, cwd)) { broadcast({ type: 'notice', text: '会话目录不存在，无法打开: ' + cwd }, { store: false }); return; }
+  // 同一会话在别的根（如本机 ssh 存根）也有转录时，回放改用所选根里的那份
+  if (!histFile || !histFile.startsWith(root.claude)) {
+    const p = findTranscriptInRoot(root, sid, cwd);
+    if (p) histFile = p;
+  }
+
+  // 模型选择：桌面端会话的 --model 形如 "claude-fable-5[1m]"，转录里记录的是去掉后缀的 "claude-fable-5"。
+  // 续接旧会话时优先沿用其模型；拿不准就用桌面端默认模型。
+  const dModel = dm && dm.model ? String(dm.model) : '';
+  const metaModel = meta.model ? String(meta.model).replace(/\[[^\]]*\]$/, '') : '';
+  const resumeModel = opts.model || (MODEL || (dModel || (metaModel ? metaModel + '[1m]' : NEW_SESSION_MODEL)));
+  const resumeEffort = opts.effort || (dm && dm.effort) || modelsInfo().default_effort;
+  const resumeUltra = typeof opts.ultracode === 'boolean' ? opts.ultracode : !!(dm && dm.ultracode);
+  const wslEnv = root.kind === 'wsl' ? ('WSL · ' + root.distro) : '';
+  detachCurrent(); resetConversation();
+  attachMode = 'child';
+  childRoot = root;
+  // 派生副本预先分配新会话 id（--session-id）：第一条消息发出前 CLI 不写转录，attached 仍能立即显示正确的副本 id
+  const childSid = fork ? crypto.randomUUID() : sid;
+  sessionInfo = {
+    session_id: childSid, cwd, model: resumeModel.replace(/\[[^\]]*\]$/, ''), name: (dm && dm.title) || meta.name || '',
+    permission_mode: (dm && dm.permissionMode) || PERMISSION_MODE, env: wslEnv,
+    effort: resumeEffort, ultracode: resumeUltra,
+  };
+  clearTranscript(); activityClear(true);
+  if (histFile && fs.existsSync(histFile)) loadHistoryByAncestry(histFile); // 先回放旧内容（按祖先链，完整对话）
+  log('客户端打开会话（' + (fork ? '派生副本' : '续接') + '）:', meta.name || sid, '| cwd', cwd, '| model', resumeModel, '| effort', resumeEffort, resumeUltra ? '| ultracode' : '', wslEnv ? '| ' + wslEnv : '');
+  childLaunch = { sid: childSid, cwd, env: wslEnv, root, name: sessionInfo.name, model: resumeModel, effort: resumeEffort, ultracode: resumeUltra, at: Date.now() };
+  rememberBranch(childSid, { kind: fork ? 'fork' : 'resume', cwd, env: wslEnv, root: root.kind === 'wsl' ? { id: root.id, kind: 'wsl', distro: root.distro, user: root.user } : { id: 'win', kind: 'win' }, name: sessionInfo.name, model: resumeModel, effort: resumeEffort, ultracode: resumeUltra, permissionMode: sessionInfo.permission_mode, resumeSid: sid, fork: !!fork, file: histFile || '', anchor: '' });
+  broadcastAttached();
+  if (fork && (opts.model || opts.effort || typeof opts.ultracode === 'boolean')) {
+    const changes = [];
+    if (opts.model) changes.push('模型 ' + (displayModelName(resumeModel) || resumeModel));
+    if (opts.effort) changes.push('思考强度 ' + resumeEffort);
+    if (typeof opts.ultracode === 'boolean') changes.push('Ultracode ' + (resumeUltra ? '开启' : '关闭'));
+    broadcast({ type: 'notice', text: '已 Fork 手机副本并应用：' + changes.join(' · ') + '（首轮对话后自动同步到桌面端侧栏）' }, { store: false });
+  }
+  spawnChild({ resume: sid, fork, newSid: fork ? childSid : undefined, cwd, model: resumeModel, permissionMode: sessionInfo.permission_mode, effort: resumeEffort, ultra: resumeUltra, root, baseFile: histFile || '', baseSid: sid });
+  broadcast(sessionsPayload(), { store: false });
+}
+
+function startNewSession(cwdArg, opts = {}) {
+  const raw = cwdArg && cwdArg.trim() ? cwdArg.trim() : '';
+  // Linux 风格的路径（/home/...）表示在 WSL 里新建会话；Windows 路径按本机处理
+  const root = raw.startsWith('/') ? findRootForCwd(raw) : winRoot();
+  const cwd = raw.startsWith('/') ? raw : path.resolve(raw || CWD || os.homedir());
+  if (!root || !cwdExistsIn(root, cwd)) { broadcast({ type: 'notice', text: '目录不存在: ' + cwd }, { store: false }); return; }
+  const wslEnv = root.kind === 'wsl' ? ('WSL · ' + root.distro) : '';
+  const model = opts.model || NEW_SESSION_MODEL;
+  const effort = opts.effort || modelsInfo().default_effort;
+  detachCurrent(); resetConversation();
+  attachMode = 'child';
+  childRoot = root;
+  const sid = crypto.randomUUID(); // 预先分配：列表里马上能看到这个手机分支（CLI 要等第一条消息才写转录/发 init）
+  sessionInfo = {
+    session_id: sid, cwd, model: model.replace(/\[[^\]]*\]$/, ''), name: opts.name || '',
+    permission_mode: opts.permissionMode && PERMISSION_MODES.includes(opts.permissionMode) ? opts.permissionMode : PERMISSION_MODE,
+    env: wslEnv, effort, ultracode: !!opts.ultracode,
+  };
+  clearTranscript(); activityClear(true);
+  childLaunch = { sid, cwd, env: wslEnv, root, name: opts.name || '', model, effort, ultracode: !!opts.ultracode, at: Date.now() };
+  rememberBranch(sid, { kind: 'new', cwd, env: wslEnv, root: root.kind === 'wsl' ? { id: root.id, kind: 'wsl', distro: root.distro, user: root.user } : { id: 'win', kind: 'win' }, name: opts.name || '', model, effort, ultracode: !!opts.ultracode, permissionMode: sessionInfo.permission_mode, resumeSid: '', fork: false, file: '', anchor: '' });
+  log('客户端新建会话:', cwd, '| model', model, '| effort', effort, opts.ultracode ? '| ultracode' : '', wslEnv ? '| ' + wslEnv : '');
+  broadcastAttached();
+  spawnChild({ cwd, model, permissionMode: sessionInfo.permission_mode, effort, root, name: opts.name || '', newSid: sid, ultra: !!opts.ultracode });
+  broadcast(sessionsPayload(), { store: false });
+}
+
+// =====================================================================
+// 会话操作（改名 / 置顶 / 归档 / 删除 / 移动分组 / fork / sidechat）、git / 文件 / 上下文用量、附件
+// =====================================================================
+function updateOverride(sid, patch) {
+  if (!sid) return;
+  const o = loadOverrides();
+  o[sid] = { ...(o[sid] || {}), ...patch };
+  saveOverrides();
+}
+
+/** 把 custom-title 行追加到转录文件（CLI 的 /rename 也是这么做的），续接/恢复时 CLI 会显示新名字。 */
+function appendCustomTitle(sid, name) {
+  try {
+    const file = (mirror && mirror.file) || findTranscript(sid, sessionInfo.cwd || '');
+    if (!file) return false;
+    fs.appendFileSync(file, JSON.stringify({ type: 'custom-title', customTitle: name, sessionId: sid }) + '\n');
+    return true;
+  } catch { return false; }
+}
+
+/** 当前会话的根（Windows 本机 / 某个 WSL 发行版）。 */
+function sessionRootFor(cwd) {
+  return childRoot || (mirror && mirror.root) || (wait && wait.root) || findRootForCwd(cwd || sessionInfo.cwd || '') || winRoot();
+}
+
+/** 在会话的工作目录里执行一条命令（Windows 本机直接跑；WSL 经 wsl.exe --cd）。返回 { ok, out, err }。 */
+function runInSession(root, cwd, cmd, args, timeout = 8000) {
+  try {
+    let r;
+    if (root && root.kind === 'wsl') {
+      r = spawnSync('wsl.exe', ['-d', root.distro, '-u', root.user, '--cd', cwd, '--', cmd, ...args], { timeout, windowsHide: true });
+    } else {
+      r = spawnSync(cmd, args, { cwd, timeout, windowsHide: true });
+    }
+    const out = r && r.stdout ? r.stdout.toString('utf8') : '';
+    const err = r && r.stderr ? r.stderr.toString('utf8') : '';
+    return { ok: !!r && r.status === 0, out, err: err || (r && r.error ? r.error.message : '') };
+  } catch (e) { return { ok: false, out: '', err: e.message }; }
+}
+
+function gitInfoFor(root, cwd) {
+  const top = runInSession(root, cwd, 'git', ['rev-parse', '--show-toplevel']);
+  if (!top.ok) return { type: 'git', ok: false, error: (top.err || '不是 git 仓库').trim().split('\n')[0].slice(0, 200), cwd };
+  const branch = runInSession(root, cwd, 'git', ['rev-parse', '--abbrev-ref', 'HEAD']);
+  const status = runInSession(root, cwd, 'git', ['status', '--porcelain=v1', '-b']);
+  const stat = runInSession(root, cwd, 'git', ['diff', '--stat', '--no-color']);
+  const statCached = runInSession(root, cwd, 'git', ['diff', '--cached', '--stat', '--no-color']);
+  const log = runInSession(root, cwd, 'git', ['log', '-6', '--pretty=format:%h%x09%s%x09%ar']);
+  let ahead = 0, behind = 0;
+  const changes = [];
+  for (const line of (status.out || '').split('\n')) {
+    if (!line.trim()) continue;
+    if (line.startsWith('## ')) {
+      const a = /ahead (\d+)/.exec(line); const b = /behind (\d+)/.exec(line);
+      if (a) ahead = Number(a[1]); if (b) behind = Number(b[1]);
+      continue;
+    }
+    const m = /^(.{1,2}) (.+)$/.exec(line);
+    if (m) changes.push({ status: m[1].trim(), path: m[2] });
+  }
+  const commits = (log.out || '').split('\n').filter(Boolean).map((l) => { const [hash, subject, when] = l.split('\t'); return { hash, subject, when }; });
+  return {
+    type: 'git', ok: true, cwd, root: top.out.trim(),
+    branch: (branch.out || '').trim(), ahead, behind, changes, commits,
+    diffstat: ((stat.out || '') + (statCached.out || '')).trim().slice(0, 4000),
+  };
+}
+
+function sessionAbsPath(root, cwd, rel) {
+  // 只允许访问会话工作目录内的文件（相对路径或落在 cwd 下的绝对路径）
+  if (root && root.kind === 'wsl') {
+    const base = String(cwd || '').replace(/\/+$/, '');
+    let p = String(rel || '').trim();
+    if (!p) p = base;
+    if (p.startsWith('~/')) p = root.linuxHome + p.slice(1);
+    if (!p.startsWith('/')) p = base + '/' + p;
+    p = path.posix.normalize(p);
+    if (p !== base && !p.startsWith(base + '/')) return null;
+    return { linux: p, fs: root.uncBase + p };
+  }
+  const base = path.resolve(cwd || '');
+  const p = path.resolve(base, String(rel || '').trim() || '.');
+  if (p !== base && !p.startsWith(base + path.sep)) return null;
+  return { linux: p, fs: p };
+}
+
+function listFilesInSession(root, cwd, rel) {
+  const abs = sessionAbsPath(root, cwd, rel || '');
+  if (!abs) return { type: 'files', ok: false, error: '路径超出工作目录', path: rel || '' };
+  let entries = [];
+  try {
+    entries = fs.readdirSync(abs.fs, { withFileTypes: true }).map((d) => {
+      let size = 0, mtime = 0;
+      try { const st = fs.statSync(path.join(abs.fs, d.name)); size = st.size; mtime = st.mtimeMs; } catch {}
+      return { name: d.name, dir: d.isDirectory(), size, mtime: Math.round(mtime) };
+    });
+  } catch (e) { return { type: 'files', ok: false, error: e.message, path: rel || '' }; }
+  entries.sort((a, b) => (Number(b.dir) - Number(a.dir)) || a.name.localeCompare(b.name));
+  if (entries.length > 400) entries = entries.slice(0, 400);
+  const relOut = root && root.kind === 'wsl' ? (path.posix.relative(String(cwd || '').replace(/\/+$/, ''), abs.linux) || '') : (path.relative(path.resolve(cwd || ''), abs.fs) || '');
+  return { type: 'files', ok: true, path: relOut, cwd, entries };
+}
+
+function readFileInSession(root, cwd, rel) {
+  const abs = sessionAbsPath(root, cwd, rel);
+  if (!abs) return { type: 'file', ok: false, error: '路径超出工作目录' };
+  let st; try { st = fs.statSync(abs.fs); } catch (e) { return { type: 'file', ok: false, error: '文件不存在' }; }
+  if (st.isDirectory()) return { type: 'file', ok: false, error: '这是目录' };
+  if (st.size > 512 * 1024) return { type: 'file', ok: false, error: '文件太大（>512KB），手机上不预览' };
+  let buf; try { buf = fs.readFileSync(abs.fs); } catch (e) { return { type: 'file', ok: false, error: e.message }; }
+  const binary = buf.includes(0);
+  if (binary) return { type: 'file', ok: false, error: '二进制文件，无法以文本显示', size: st.size };
+  return { type: 'file', ok: true, path: rel, content: buf.toString('utf8'), size: st.size, truncated: false };
+}
+
+/**
+ * 从转录文件估算上下文占用（只读/真同步会话拿不到 CLI 的 get_context_usage 时用）：
+ * 从文件末尾向前分块回扫，取最近一条非侧链、非零 usage 的 assistant 行（input + cache_read + cache_create）。
+ * 单次读 400KB 不够：长会话一行思考/工具输出就上百 KB，末尾可能只有非 usage 行，找不到就扩大块继续往前。
+ */
+function estimateContextFromTranscript(file) {
+  if (!file) return null;
+  let st; try { st = fs.statSync(file); } catch { return null; }
+  let fd; try { fd = fs.openSync(file, 'r'); } catch { return null; }
+  try {
+    let pos = st.size;
+    let chunk = 400 * 1024;
+    while (pos > 0) {
+      const start = Math.max(0, pos - chunk);
+      const len = pos - start;
+      const buf = Buffer.alloc(len);
+      let n = 0; try { n = fs.readSync(fd, buf, 0, len, start); } catch { break; }
+      let txt = buf.toString('utf8', 0, n);
+      // 从中间截断时第一行不完整，丢掉（块按换行对齐后下一轮会完整读到）
+      if (start > 0) { const nl = txt.indexOf('\n'); txt = nl >= 0 ? txt.slice(nl + 1) : ''; }
+      const lines = txt.split('\n');
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i];
+        if (!line.includes('"usage"')) continue;
+        let j; try { j = JSON.parse(line); } catch { continue; }
+        const u = j && !j.isSidechain && j.type === 'assistant' && j.message && j.message.usage;
+        if (!u || typeof u.input_tokens !== 'number') continue;
+        const sum = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+        if (sum > 0) return sum; // 全零 usage 的合成/占位行不算
+      }
+      pos = start;
+      chunk = Math.min(chunk * 4, 16 * 1024 * 1024);
+    }
+  } finally { try { fs.closeSync(fd); } catch {} }
+  return null;
+}
+
+function ledgerFor(sid) {
+  const dm = desktopMetaFor(sid);
+  if (!dm || !dm.desktop_id) return null;
+  const e = usageLedger().bySession.get(dm.desktop_id);
+  if (!e) return null;
+  return { cost_usd: e.cost, turns: e.turns, input: e.input, output: e.output, cache_read: e.cache_read, cache_write: e.cache_write, tools: Object.entries(e.tools).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([name, count]) => ({ name, count })) };
+}
+
+/** 设置里给该模型配置的 auto-compact 窗口（/autocompact 写入 modelSettings[模型].autoCompactWindow，键不带 [1m] 后缀）；没有返回 0。 */
+function autoCompactWindowFor(model) {
+  const base = String(model || '').replace(/\[[^\]]*\]$/, '');
+  if (!base) return 0;
+  const files = [];
+  try { const r = sessionRootFor(sessionInfo.cwd || ''); if (r && r.claude) files.push(r.claude + '/settings.json'); } catch {}
+  const winFile = path.join(os.homedir(), '.claude', 'settings.json');
+  if (!files.includes(winFile)) files.push(winFile);
+  for (const f of files) {
+    let s; try { s = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { continue; }
+    const ms = s && s.modelSettings;
+    if (!ms || typeof ms !== 'object') continue;
+    for (const k of Object.keys(ms)) {
+      if (String(k).replace(/\[[^\]]*\]$/, '') !== base) continue;
+      const w = Number(ms[k] && ms[k].autoCompactWindow);
+      if (Number.isFinite(w) && w > 0) return w;
+    }
+  }
+  return 0;
+}
+
+function buildContextUsageFromCli(data) {
+  const cats = Array.isArray(data.categories) ? data.categories : [];
+  const used = typeof data.totalTokens === 'number' ? data.totalTokens : cats.filter((c) => c.kind === 'used').reduce((s, c) => s + (c.tokens || 0), 0);
+  const cliMax = typeof data.maxTokens === 'number' ? data.maxTokens : null;
+  // 桌面端的实际上限是 auto-compact 窗口（如 /autocompact 400000）；CLI 报的 maxTokens 没算它时以设置为准
+  const autoMax = autoCompactWindowFor(sessionInfo.model || lastTurnModel || NEW_SESSION_MODEL);
+  const max = autoMax || cliMax;
+  const override = !!(autoMax && cliMax !== autoMax);
+  return {
+    type: 'context_usage', estimated: false,
+    used, max, percent: override ? (max ? Math.min(100, Math.round(used / max * 100)) : 0) : (typeof data.percentage === 'number' ? data.percentage : (max ? Math.round(used / max * 100) : 0)),
+    autocompact_source: data.autocompactSource || (override ? 'settings' : ''),
+    categories: cats.map((c) => ({ id: c.id || '', name: c.name || '', tokens: c.tokens || 0, kind: c.kind || 'used' })),
+    grid: data.gridRows || null,
+    ledger: ledgerFor(sessionInfo.session_id),
+    session_id: sessionInfo.session_id,
+  };
+}
+
+function estimateContextUsage() {
+  const sid = sessionInfo.session_id;
+  const file = (mirror && mirror.file) || (attachMode === 'waiting' && wait && wait.file) || (sid ? findTranscript(sid, sessionInfo.cwd || '') : null);
+  // childContextUsed/childContextWindow 只对 child 模式有意义（本服务自己的子进程在 result 里报）；
+  // 只读镜像/真同步是桌面端的进程，只能从转录估算，不能沿用上一个子进程的残留值
+  let used = attachMode === 'child' ? childContextUsed : null;
+  if (used == null && file) used = estimateContextFromTranscript(file);
+  if (used == null) used = 0;
+  const model = String(sessionInfo.model || lastTurnModel || NEW_SESSION_MODEL);
+  const autoMax = autoCompactWindowFor(model);
+  const max = autoMax || (attachMode === 'child' ? childContextWindow : null) || (model.includes('[1m]') ? 1000000 : 500000);
+  return {
+    type: 'context_usage', estimated: true,
+    used, max, percent: max ? Math.min(100, Math.round(used / max * 100)) : 0,
+    autocompact_source: autoMax ? 'settings' : '',
+    categories: used ? [{ id: 'messages', name: '对话上下文（按最近一次用量估算）', tokens: used, kind: 'used' }] : [],
+    grid: null, ledger: ledgerFor(sid), session_id: sid,
+  };
+}
+
+function requestContextUsage() {
+  if (attachMode === 'child' && child && childReady) {
+    if (cliControl({ subtype: 'get_context_usage', detail: 'full' }, { prefix: 'ctx' })) return;
+  }
+  broadcast(estimateContextUsage());
+}
+
+/** 附件落盘：返回保存后的路径（WSL 会话写到 WSL 的 /tmp，Windows 会话写到 ~/.claude-remote/uploads）。 */
+function saveAttachment(root, sid, att, idx) {
+  const raw = String(att.name || ('附件' + (idx + 1)));
+  const safe = raw.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 80) || ('附件' + (idx + 1));
+  const data = Buffer.from(String(att.data || ''), 'base64');
+  if (!data.length) return null;
+  const name = Date.now().toString(36) + '-' + idx + '-' + safe;
+  if (root && root.kind === 'wsl') {
+    const dir = '/tmp/claude-remote-uploads';
+    try { fs.mkdirSync(root.uncBase + dir, { recursive: true }); fs.writeFileSync(root.uncBase + dir + '/' + name, data); return { path: dir + '/' + name, name: raw, kind: att.kind || 'file' }; } catch { return null; }
+  }
+  const dir = path.join(CLAUDE_REMOTE_DIR, 'uploads', String(sid || 'new').slice(0, 8));
+  try { fs.mkdirSync(dir, { recursive: true }); const p = path.join(dir, name); fs.writeFileSync(p, data); return { path: p, name: raw, kind: att.kind || 'file' }; } catch { return null; }
+}
+
+/** 把带附件的 user_message 变成 CLI 的内容块数组（图片直接给 image 块，其他文件落盘并给出路径）。 */
+function buildUserContent(root, sid, text, attachments) {
+  const blocks = [];
+  const notes = [];
+  const list = Array.isArray(attachments) ? attachments.slice(0, 8) : [];
+  list.forEach((att, i) => {
+    if (!att || typeof att.data !== 'string') return;
+    const mime = String(att.mime || '');
+    const isImage = (att.kind === 'image' || /^image\//.test(mime)) && /^image\/(png|jpe?g|gif|webp)$/i.test(mime || 'image/png');
+    if (isImage && attachMode === 'child') {
+      blocks.push({ type: 'image', source: { type: 'base64', media_type: mime || 'image/png', data: att.data } });
+    } else {
+      const saved = saveAttachment(root, sid, att, i);
+      if (saved) notes.push((isImage ? '图片' : '文件') + '「' + saved.name + '」已保存到：' + saved.path);
+    }
+  });
+  let body = text || '';
+  if (notes.length) body = (body ? body + '\n\n' : '') + '[用户从手机上传了附件]\n' + notes.map((n) => '- ' + n).join('\n');
+  if (body) blocks.unshift({ type: 'text', text: body });
+  return blocks;
+}
+
+/** 侧聊（不写入主对话、不带工具副作用的小问题）：子进程用 CLI 的 side_question 控制请求；其他模式起一个临时 CLI（--no-session-persistence）问一次。 */
+function sideQuestion(ws, msg) {
+  const requestId = String(msg.request_id || ('side-' + crypto.randomUUID()));
+  const question = String(msg.question || '').trim();
+  if (!question) return;
+  const history = Array.isArray(msg.history) ? msg.history.filter((h) => h && typeof h.question === 'string').map((h) => ({ question: String(h.question), response: String(h.response || '') })) : [];
+  const fresh = msg.fresh === true; // 旁聊「新对话」：不继承主会话上下文（也不走主 child 的 side_question）
+  if (!fresh && attachMode === 'child' && child && childReady && sessionInfo.session_id) {
+    const ok = cliControl({ subtype: 'side_question', question, history }, { prefix: 'side', clientReq: requestId, question });
+    if (ok) return;
+  }
+  // 真同步 / 只读 / 无子进程：走常驻旁聊子进程（--resume 主会话 --fork-session --no-session-persistence；fresh 时不 resume），
+  // 问题走 stdin JSON 的 side_question，带 history 可连续追问，不写入主对话转录。
+  if (sessionInfo.session_id) { askSideChild(ws, requestId, question, history, fresh); return; }
+  sendTo(ws, { type: 'sidechat_reply', request_id: requestId, question, answer: '', error: '请先打开一个会话再旁聊' });
+}
+
+// =====================================================================
+// 客户端 → 服务端
+// =====================================================================
+const MIRROR_HINT = '当前会话只读（找不到消息管道或令牌）：请在桌面端操作；或点「续接副本」创建副本后由手机控制。';
+const LIVE_HINT_INTERRUPT = '真同步模式下无法从手机中断原会话的生成，请在桌面端点停止；或在手机「续接副本」后由手机控制。';
+const LIVE_HINT_MODE = '真同步模式下，权限模式由桌面端原会话进程持有，手机端只能查看不能修改；请在桌面端切换，或点「续接副本」后在手机切换。';
+
+function handleClientMessage(ws, msg) {
+  if (!msg || typeof msg !== 'object') return;
+  switch (msg.type) {
+    case 'list_sessions':
+      sendTo(ws, sessionsPayload());
+      break;
+    case 'attach_session': {
+      const fopts = {};
+      if (typeof msg.model === 'string' && msg.model.trim()) fopts.model = msg.model.trim();
+      if (typeof msg.effort === 'string' && ['low', 'medium', 'high', 'xhigh', 'max'].includes(msg.effort.trim().toLowerCase())) fopts.effort = msg.effort.trim().toLowerCase();
+      if (typeof msg.ultracode === 'boolean') fopts.ultracode = msg.ultracode;
+      attachSession(String(msg.session_id || ''), !!msg.fork, fopts);
+      break;
+    }
+    case 'load_history': {
+      const beforeSeq = Number(msg.before_seq) || 0;
+      const limit = Math.max(20, Math.min(500, Number(msg.limit) || INITIAL_HISTORY_EVENTS));
+      sendTo(ws, { type: 'history_more', session_id: sessionInfo.session_id, ...historyPage({ beforeSeq, limit }) });
+      break;
+    }
+    case 'new_session':
+      startNewSession(typeof msg.cwd === 'string' ? msg.cwd : '', {
+        model: typeof msg.model === 'string' && msg.model ? msg.model : '',
+        effort: typeof msg.effort === 'string' && msg.effort ? msg.effort : '',
+        ultracode: !!msg.ultracode,
+        permissionMode: typeof msg.permission_mode === 'string' ? msg.permission_mode : '',
+        name: typeof msg.name === 'string' ? msg.name.trim().slice(0, 120) : '',
+      });
+      break;
+    case 'user_message': {
+      const text = typeof msg.text === 'string' ? msg.text.trim() : '';
+      const attachments = Array.isArray(msg.attachments) ? msg.attachments.filter((a) => a && typeof a.data === 'string' && a.data.length <= 16 * 1024 * 1024) : [];
+      if (!text && !attachments.length) return;
+      if (attachMode === 'waiting') { sendTo(ws, { type: 'notice', text: WAIT_HINT }); return; }
+      if (attachMode === 'mirror') { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); return; }
+      const attMeta = attachments.map((a) => ({ name: String(a.name || '附件').slice(0, 120), kind: a.kind === 'image' || /^image\//.test(String(a.mime || '')) ? 'image' : 'file' }));
+      if (attachMode === 'live') {
+        if (!mirror || !mirror.token) { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); return; }
+        try { desktopCache.at = 0; } catch {}
+        const dmNow = desktopMetaFor(sessionInfo.session_id) || {};
+        const livePerm = dmNow.permissionMode || sessionInfo.permission_mode || '';
+        if (livePerm && livePerm !== sessionInfo.permission_mode) { sessionInfo.permission_mode = livePerm; emitSessionEvent(); }
+        if (livePerm === 'bypassPermissions') {
+          sendTo(ws, { type: 'notice', text: '提示：桌面端当前是「绕过权限 (bypassPermissions)」模式，跨会话消息会被桌面端扣留（held）。请在桌面端切到「自动判断 / 接受编辑 / 默认审批」放行，或点「Fork 副本」由手机接管。' });
+        }
+        let liveText = text;
+        if (attachments.length) {
+          const notes = [];
+          attachments.forEach((a, i) => { const saved = saveAttachment(mirror.root || winRoot(), sessionInfo.session_id, a, i); if (saved) notes.push((attMeta[i].kind === 'image' ? '图片' : '文件') + '「' + saved.name + '」已保存到：' + saved.path); });
+          liveText = (liveText ? liveText + '\n\n' : '') + '[用户从手机上传了附件]\n' + notes.map((n) => '- ' + n).join('\n');
+        }
+        if (attMeta.length) broadcast({ type: 'user', text: liveText, attachments: attMeta });
+        turnAnchor = Date.now();
+        if (!runningTools.size) emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor });
+        pipeInject(mirror, liveText).then((r) => {
+          if (r.ok) {
+            log('已通过管道向原会话注入消息:', liveText.slice(0, 40));
+            // 不回显 notice：原会话会把这条消息记成 queued_command attachment，镜像轮询会把它转成 user 事件广播给所有客户端
+          } else {
+            log('管道注入失败:', r.error);
+            broadcast({ type: 'notice', text: '发送到原会话失败：' + (r.error || '未知错误') + '。可点「续接副本」后由手机控制。' });
+          }
+        });
+        return;
+      }
+      if (attachMode !== 'child') { sendTo(ws, { type: 'notice', text: '请先在会话列表里选择一个会话' }); return; }
+      if (!child) spawnChild({ resume: sessionInfo.session_id || undefined, cwd: sessionInfo.cwd, model: sessionInfo.model || undefined, permissionMode: sessionInfo.permission_mode || PERMISSION_MODE, effort: sessionInfo.effort || undefined, root: childRoot || winRoot() });
+      busy = true;
+      turnAnchor = Date.now();
+      emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor });
+      const content = buildUserContent(childRoot || winRoot(), sessionInfo.session_id, text, attachments);
+      const msgUuid = UUID_RE.test(String(msg.client_id || '')) ? String(msg.client_id) : crypto.randomUUID();
+      broadcast({ type: 'user', text: text || (attMeta.length ? '（已发送附件）' : ''), attachments: attMeta, msg_id: msgUuid });
+      rememberMark(msgUuid, '', text || '', attMeta.length > 0);
+      const ok = writeCli({ type: 'user', uuid: msgUuid, message: { role: 'user', content } });
+      if (!ok) broadcast({ type: 'notice', text: '发送失败：Claude 进程未就绪' });
+      broadcast({ type: 'status', state: 'busy' });
+      break;
+    }
+    case 'message_action':
+      handleMessageAction(ws, msg);
+      break;
+    case 'permission_response': {
+      const id = msg.request_id;
+      const pending = pendingPermissions.get(id);
+      if (!pending) return;
+      pendingPermissions.delete(id);
+      const allow = !!msg.allow;
+      if (pending.source === 'hook') {
+        // 真同步：把手机端的决定作为 PermissionRequest hook 的决策返回给桌面端 CLI
+        let decision = buildHookDecision(pending, msg, allow);
+        // 手机端先前在模式菜单里选过新权限模式：顺带在下一次允许决策里下发 setMode（若桌面端会话允许）
+        if (allow && mirror && mirror.desiredMode && !(decision.updatedPermissions || []).some((x) => x && x.type === 'setMode')) {
+          decision.updatedPermissions = [...(decision.updatedPermissions || []), { type: 'setMode', mode: mirror.desiredMode, destination: 'session' }];
+          sessionInfo.permission_mode = mirror.desiredMode;
+          mirror.desiredMode = '';
+          emitSessionEvent();
+          broadcast({ type: 'notice', text: `已随审批下发权限模式切换 → ${sessionInfo.permission_mode}` });
+        }
+        try { pending.respond(decision); } catch (e) { log('回写 hook 决策失败:', e.message); }
+        broadcast({ type: 'permission_resolved', request_id: id, allow });
+        break;
+      }
+      let response;
+      if (allow) {
+        let updatedInput = (msg.updated_input && typeof msg.updated_input === 'object') ? msg.updated_input : pending.input;
+        if (pending.tool_name === 'AskUserQuestion' && msg.answers && typeof msg.answers === 'object') {
+          updatedInput = { ...pending.input, answers: msg.answers };
+        }
+        response = { behavior: 'allow', updatedInput };
+        if (msg.use_suggestions && pending.suggestions && pending.suggestions.length) response.updatedPermissions = pending.suggestions;
+      } else {
+        response = { behavior: 'deny', message: typeof msg.message === 'string' && msg.message ? msg.message : '用户在远程端拒绝了此操作' };
+      }
+      writeCli({ type: 'control_response', response: { subtype: 'success', request_id: id, response } });
+      broadcast({ type: 'permission_resolved', request_id: id, allow });
+      if (allow && pending.tool_name === 'ExitPlanMode') {
+        // 批准计划后切到“自动接受编辑”，与桌面端 / Paseo 的行为一致
+        const rid = 'mode-' + crypto.randomUUID();
+        pendingControl.set(rid, { subtype: 'set_permission_mode', mode: 'acceptEdits' });
+        writeCli({ type: 'control_request', request_id: rid, request: { subtype: 'set_permission_mode', mode: 'acceptEdits' } });
+      }
+      break;
+    }
+    case 'permission_release': {
+      // “在桌面端处理”：释放 hook 审批（回 {}，不做决策），桌面端会弹原生审批框
+      const pending = pendingPermissions.get(msg.request_id);
+      if (!pending || pending.source !== 'hook') return;
+      pendingPermissions.delete(msg.request_id);
+      try { pending.respond(null); } catch {}
+      broadcast({ type: 'permission_resolved', request_id: msg.request_id, allow: false, released: true });
+      break;
+    }
+    case 'interrupt': {
+      if (attachMode === 'waiting') { sendTo(ws, { type: 'notice', text: WAIT_HINT }); break; }
+      if (attachMode === 'mirror') { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); break; }
+      if (attachMode === 'live') {
+        if (!mirror || !mirror.token) { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); break; }
+        // 1) 有等待手机确认的 hook 审批：直接以 deny + interrupt 结束这一轮，并释放 hook
+        const hookPending = [...pendingPermissions.entries()].filter(([, p]) => p.source === 'hook');
+        if (hookPending.length) {
+          for (const [id, p] of hookPending) {
+            pendingPermissions.delete(id);
+            try { p.respond({ behavior: 'deny', message: '用户已从手机端中断了当前任务', interrupt: true }); } catch {}
+            broadcast({ type: 'permission_resolved', request_id: id, allow: false, interrupted: true });
+          }
+          broadcast({ type: 'notice', text: '已中断当前任务' });
+          break;
+        }
+        // 2) 否则通过消息管道发 priority:"now" 帧：CLI 会立即中止正在生成的回合
+        mirror.lastStopText = REMOTE_STOP_TEXT;
+        pipeInject(mirror, REMOTE_STOP_TEXT, { priority: 'now' }).then((r) => {
+          if (r.ok) { log('已通过管道发送中断（priority=now）'); broadcast({ type: 'notice', text: '已发送中断请求' }); }
+          else { log('中断发送失败:', r.error); broadcast({ type: 'notice', text: '中断发送失败：' + (r.error || '未知错误') }); }
+        });
+        break;
+      }
+      if (attachMode !== 'child' || !child) { sendTo(ws, { type: 'notice', text: '当前没有可中断的会话' }); break; }
+      const request_id = 'int-' + crypto.randomUUID();
+      pendingControl.set(request_id, { subtype: 'interrupt' });
+      writeCli({ type: 'control_request', request_id, request: { subtype: 'interrupt' } });
+      broadcast({ type: 'notice', text: '已发送中断请求' });
+      break;
+    }
+    case 'set_permission_mode': {
+      if (attachMode === 'waiting') { sendTo(ws, { type: 'notice', text: WAIT_HINT }); break; }
+      if (attachMode === 'mirror') { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); break; }
+      const mode = String(msg.mode || '');
+      if (!PERMISSION_MODES.includes(mode)) { sendTo(ws, { type: 'notice', text: '不支持的权限模式: ' + mode }); break; }
+      if (attachMode === 'live') {
+        // 原会话的权限模式由桌面端进程自己持有：cc-msg 管道只能注入用户消息，没有“改模式”的控制帧，
+        // 也不能靠让原会话里的 Claude 调 set_session_permission_mode 工具（桌面端不把它开放给模型自动调用）。
+        // 唯一可靠的通道是 PermissionRequest hook 的决策：先记下目标模式，在下一次手机端批准的审批里
+        // 随 updatedPermissions:[{type:'setMode'}] 下发给 CLI；CLI 接受后下一轮转录会带上实际的 permissionMode。
+        if (!mirror || !mirror.token || !mirror.isDesktop) { sendTo(ws, { type: 'notice', text: LIVE_HINT_MODE }); break; }
+        if (mode === sessionInfo.permission_mode && !mirror.desiredMode) { sendTo(ws, { type: 'notice', text: `当前已是 ${mode} 模式` }); break; }
+        mirror.desiredMode = mode;
+        log('真同步：记下目标权限模式', mode, '（下次手机端批准的审批随 hook 决策下发）');
+        broadcast({ type: 'notice', text: `已设为待生效：权限模式 ${mode} 会在下一次手机端批准的审批中下发给原会话。真同步下原会话的模式由桌面端进程持有，若桌面端拒绝该切换（尤其是 bypassPermissions），请到桌面端确认，或点「续接副本」在手机端直接切换。` });
+        emitSessionEvent(); // 标签回到真实模式（待生效的目标模式不会提前显示成已切换）
+        break;
+      }
+      if (attachMode !== 'child' || !child) { sendTo(ws, { type: 'notice', text: '当前没有可切换模式的会话' }); break; }
+      const request_id = 'mode-' + crypto.randomUUID();
+      pendingControl.set(request_id, { subtype: 'set_permission_mode', mode });
+      writeCli({ type: 'control_request', request_id, request: { subtype: 'set_permission_mode', mode } });
+      break;
+    }
+    case 'list_projects':
+      sendTo(ws, listProjects());
+      break;
+    case 'get_git': {
+      const cwd = (typeof msg.cwd === 'string' && msg.cwd) || sessionInfo.cwd || CWD;
+      const root = (typeof msg.cwd === 'string' && msg.cwd) ? (findRootForCwd(cwd) || winRoot()) : sessionRootFor(cwd);
+      sendTo(ws, gitInfoFor(root, cwd));
+      break;
+    }
+    case 'list_files': {
+      const root = sessionRootFor(sessionInfo.cwd);
+      sendTo(ws, listFilesInSession(root, sessionInfo.cwd || CWD, typeof msg.path === 'string' ? msg.path : ''));
+      break;
+    }
+    case 'read_file': {
+      const root = sessionRootFor(sessionInfo.cwd);
+      sendTo(ws, readFileInSession(root, sessionInfo.cwd || CWD, String(msg.path || '')));
+      break;
+    }
+    case 'get_context_usage':
+      requestContextUsage();
+      break;
+    case 'rename_session': {
+      const sid = String(msg.session_id || sessionInfo.session_id || '');
+      const name = String(msg.name || '').trim().slice(0, 120);
+      if (!sid || !name) { sendTo(ws, { type: 'notice', text: '会话 ID 或标题为空' }); break; }
+      updateOverride(sid, { title: name });
+      appendCustomTitle(sid, name);
+      if (sessionInfo.session_id === sid) { sessionInfo.name = name; emitSessionEvent(); }
+      broadcast({ type: 'notice', text: `已重命名会话：${name}` });
+      broadcast(sessionsPayload(), { store: false });
+      break;
+    }
+    case 'pin_session': {
+      const sid = String(msg.session_id || sessionInfo.session_id || '');
+      if (!sid) break;
+      updateOverride(sid, { pinned: !!msg.pinned });
+      broadcast(sessionsPayload(), { store: false });
+      break;
+    }
+    case 'archive_session': {
+      const sid = String(msg.session_id || sessionInfo.session_id || '');
+      if (!sid) break;
+      updateOverride(sid, { archived: !!msg.archived });
+      broadcast(sessionsPayload(), { store: false });
+      break;
+    }
+    case 'move_session': {
+      const sid = String(msg.session_id || sessionInfo.session_id || '');
+      if (!sid) break;
+      updateOverride(sid, { group_id: String(msg.group_id || '__none') });
+      broadcast(sessionsPayload(), { store: false });
+      break;
+    }
+    case 'delete_session': {
+      const sid = String(msg.session_id || sessionInfo.session_id || '');
+      if (!sid) break;
+      updateOverride(sid, { deleted: true });
+      if (branchInfoFor(sid)) forgetBranch(sid); // 手机分支：从列表移除；磁盘转录保留
+      if (sessionInfo.session_id === sid && attachMode !== 'none') {
+        detachCurrent(); resetConversation();
+        broadcastAttached();
+      }
+      broadcast({ type: 'notice', text: '已从列表移除该会话（仅本服务隐藏，桌面端原记录与转录文件未改动）' });
+      broadcast(sessionsPayload(), { store: false });
+      break;
+    }
+    case 'fork_session': {
+      const sid = String(msg.session_id || sessionInfo.session_id || '');
+      if (!sid) break;
+      const fopts = {};
+      if (typeof msg.model === 'string' && msg.model.trim()) fopts.model = msg.model.trim();
+      if (typeof msg.effort === 'string' && ['low', 'medium', 'high', 'xhigh', 'max'].includes(msg.effort.trim().toLowerCase())) fopts.effort = msg.effort.trim().toLowerCase();
+      if (typeof msg.ultracode === 'boolean') fopts.ultracode = msg.ultracode;
+      attachSession(sid, true, fopts);
+      break;
+    }
+    case 'import_to_desktop': {
+      const sid = String(msg.session_id || sessionInfo.session_id || '');
+      if (!sid) break;
+      autoImportToDesktop(sid, { force: true, silent: false, ws });
+      break;
+    }
+    case 'set_model': {
+      const model = String(msg.model || '').trim();
+      if (!model) break;
+      if (attachMode !== 'child' || !child) { sendTo(ws, { type: 'notice', text: attachMode === 'waiting' ? WAIT_HINT : '只有手机控制的会话（续接/新建）才能切换模型；只读镜像与真同步跟随桌面端' }); break; }
+      const ok = cliControl({ subtype: 'set_model', model }, { prefix: 'model', model });
+      if (!ok) sendTo(ws, { type: 'notice', text: 'Claude 进程未就绪，无法切换模型' });
+      else { sessionInfo.model = model.replace(/\[[^\]]*\]$/, ''); emitSessionEvent(); }
+      break;
+    }
+    case 'set_effort': {
+      const effort = String(msg.effort || '').trim().toLowerCase();
+      if (!['low', 'medium', 'high', 'xhigh', 'max'].includes(effort)) { sendTo(ws, { type: 'notice', text: '不支持的思考强度: ' + effort }); break; }
+      if (attachMode !== 'child' || !child) {
+        sendTo(ws, { type: 'notice', text: attachMode === 'live' ? '真同步模式下思考强度由桌面端原会话持有，手机只能查看不能修改' : '当前会话不能修改思考强度' });
+        break;
+      }
+      const ok = sendFlagSettings({ effortLevel: effort });
+      if (!ok) sendTo(ws, { type: 'notice', text: 'Claude 进程未就绪' });
+      else { sessionInfo.effort = effort; emitSessionEvent(); }
+      break;
+    }
+    case 'set_ultracode': {
+      if (attachMode !== 'child' || !child) {
+        sendTo(ws, { type: 'notice', text: attachMode === 'live' ? '真同步模式下 Ultracode 由桌面端原会话持有，手机只能查看' : '当前会话不能切换 Ultracode' });
+        break;
+      }
+      const on = !!msg.enabled;
+      const ok = sendFlagSettings({ ultracode: on });
+      if (!ok) sendTo(ws, { type: 'notice', text: 'Claude 进程未就绪' });
+      else { sessionInfo.ultracode = on; emitSessionEvent(); }
+      break;
+    }
+    case 'sidechat_ask':
+      sideQuestion(ws, msg);
+      break;
+    case 'sidechat_new':
+      // 旁聊「新对话」：回收常驻旁聊子进程（不动主会话/主 child）；客户端清空本地旁聊历史后，下一条带 fresh:true 的问会起空白子进程
+      killSideChild();
+      sendTo(ws, { type: 'sidechat_new_ok', request_id: msg.request_id || '' });
+      break;
+    case 'ping':
+      sendTo(ws, { type: 'pong' });
+      break;
+  }
+}
+
+// ---------- HTTP + WebSocket ----------
+const PUBLIC_DIR = path.join(__dirname, 'public');
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://x');
+  if (url.pathname === '/hook/permission') {
+    handleHookHttp(req, res).catch((e) => { log('hook 处理出错:', e.message); sendJson(res, 200, {}); });
+    return;
+  }
+  if (url.pathname === '/health') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, service: 'claude-remote', pid: process.pid, followDesktop: FOLLOW_DESKTOP, scriptPath: __filename, scriptMtime: SCRIPT_MTIME, mode: attachMode, session_id: sessionInfo.session_id, busy, hasChild: !!child, hasPipe: !!(mirror && mirror.token), hookInstalled: hookInstalled(), wslHookInstalled: wslRoots().map((r) => ({ distro: r.distro, installed: hookInstalled(r) })), wslRoots: wslRoots().length, hookHits, clients: clients.size, cwd: sessionInfo.cwd || CWD, platform: process.platform }));
+    return;
+  }
+  if (url.pathname === '/shutdown' && req.method === 'POST') {
+    const remote = req.socket.remoteAddress || '';
+    const loop = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+    if (!loop) { sendJson(res, 403, { ok: false }); return; }
+    sendJson(res, 200, { ok: true });
+    log('收到本机 /shutdown 请求，正在退出…');
+    setTimeout(shutdown, 60);
+    return;
+  }
+  if (url.pathname === '/' || url.pathname === '/index.html') {
+    try {
+      const html = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'));
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(html);
+      return;
+    } catch {}
+  }
+  res.writeHead(404); res.end('not found');
+});
+
+const wss = new WebSocketServer({ server, path: '/ws' });
+server.on('upgrade', (req, socket) => { log('ws upgrade 请求:', req.url, 'from', req.socket.remoteAddress); socket.on('error', (e) => log('upgrade socket error:', e.message)); });
+wss.on('error', (e) => log('wss error:', e.message));
+
+wss.on('connection', (ws, req) => {
+  log('ws 连接建立, from', req.socket.remoteAddress);
+  ws.on('error', (e) => log('ws client error:', e.message));
+  let authed = false;
+  const authTimer = setTimeout(() => { if (!authed) ws.close(4001, 'auth timeout'); }, 10000);
+
+  ws.on('message', (data) => {
+    let msg; try { msg = JSON.parse(data.toString()); } catch { return; }
+    if (!authed) {
+      if (msg.type === 'auth' && String(msg.token) === TOKEN) {
+        authed = true; clearTimeout(authTimer); clients.add(ws);
+        log('客户端已认证, 当前在线', clients.size);
+        const mi = modelsInfo();
+        sendTo(ws, { type: 'hello', cwd: CWD, default_cwd: CWD, active: attachMode !== 'none' ? sessionInfo.session_id : null, busy, mode: attachMode, platform: process.platform, models: mi.models, efforts: mi.efforts, default_effort: mi.default_effort, default_model: mi.default_model });
+        sendTo(ws, sessionsPayload());
+        if (attachMode !== 'none') { // 服务端已有活动会话（重连或另一台设备正在使用）→ 直接进入
+          sendTo(ws, attachedPayload());
+          sendTo(ws, { type: 'history', ...historyPage() });
+          sendTo(ws, activityEvent());
+        }
+      } else {
+        sendTo(ws, { type: 'auth_failed' });
+        ws.close(4003, 'bad token');
+      }
+      return;
+    }
+    try { handleClientMessage(ws, msg); } catch (e) { log('处理客户端消息出错:', e.message); }
+  });
+  ws.on('close', () => { clearTimeout(authTimer); clients.delete(ws); if (clients.size === 0) { releaseHookPendings('手机已断开'); killSideChild(); } });
+  ws.on('error', () => { clearTimeout(authTimer); clients.delete(ws); if (clients.size === 0) { releaseHookPendings('手机已断开'); killSideChild(); } });
+});
+
+function lanAddresses() {
+  const out = [];
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const ni of list || []) {
+      if (ni.family === 'IPv4' && !ni.internal) out.push(ni.address);
+    }
+  }
+  return out;
+}
+
+let desktopWatchTimer = null;
+function startDesktopWatchdog() {
+  if (!FOLLOW_DESKTOP) return;
+  let missed = 0;
+  let checking = false;
+  log('已启用随桌面端模式（--follow-desktop）：桌面端关闭后桥接服务将同步退出');
+  desktopWatchTimer = setInterval(() => {
+    if (checking) return;
+    checking = true;
+    isClaudeDesktopRunning((running) => {
+      checking = false;
+      if (running) { missed = 0; return; }
+      missed++;
+      if (missed >= 2) {
+        log('检测到 Claude 桌面端已关闭，桥接服务同步退出');
+        shutdown();
+      }
+    });
+  }, 5000);
+  if (desktopWatchTimer.unref) desktopWatchTimer.unref();
+}
+
+server.listen(PORT, '0.0.0.0', () => {
+  const ips = lanAddresses();
+  console.log('==============================================');
+  console.log(' Claude 远程桥接服务已启动');
+  console.log(' 访问令牌 :', TOKEN, '  (手机端/浏览器里填这个)');
+  console.log(' 本机地址 : ws://127.0.0.1:' + PORT + '/ws');
+  for (const ip of ips) console.log(' 局域网   : ws://' + ip + ':' + PORT + '/ws');
+  console.log(' 浏览器测试: http://127.0.0.1:' + PORT + '/');
+  console.log(' 新会话默认目录:', CWD);
+  if (FOLLOW_DESKTOP) console.log(' 生命周期 : 随 Claude 桌面端自动启停');
+  console.log('==============================================');
+  try { restampPhoneBranches(); } catch (e) { log('启动改标手机分支失败:', e.message); }
+  startDesktopWatchdog();
+  if (SESSION_ARG) attachSession(SESSION_ARG, false);
+});
+
+function shutdown() {
+  if (desktopWatchTimer) { clearInterval(desktopWatchTimer); desktopWatchTimer = null; }
+  releaseHookPendings('桥接服务退出');
+  detachCurrent();
+  try { wss.close(); server.close(); } catch {}
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
