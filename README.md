@@ -54,7 +54,6 @@
 
 | 路径 | 说明 |
 | --- | --- |
-| `dist/ClaudeRemote-demo.apk` | 可安装的安卓 APK（debug 签名） |
 | `plugin/remote-bridge/server/server.js` | 桥接服务（单文件，内置 `public/index.html` 网页端与 `vendor/ws` 依赖；`server/server.js` 只是转发的兼容入口） |
 | `plugin/remote-bridge/server/public/index.html` | 浏览器客户端（同一服务同时提供，功能与 App 对齐） |
 | `plugin/remote-bridge/` | 自包含的 Claude Code 插件（`SessionStart` hook 自动启停桥接服务，并幂等注册 PermissionRequest hook） |
@@ -67,7 +66,7 @@
 
 [Releases](https://github.com/VII12345/claude-remote-control/releases) 页面提供两个资产：
 
-- `ClaudeRemote-demo.apk` — 安卓 App（debug 签名，Android 8.0+，仅用于试用），与 `dist/ClaudeRemote-demo.apk` 相同。
+- `ClaudeRemote-demo.apk` — 安卓 App（debug 签名，Android 8.0+，仅用于试用；APK 不入库，只放在 Release 资产里）。
 - `ClaudeRemote-bridge-v0.6.1.zip` — 自包含插件包：`plugin/remote-bridge/` 内置桥接服务、网页端与 `ws` 依赖（无需 `npm install`），外加 `server/` 兼容入口与安装脚本。解压后在该目录运行 `node plugin/install.mjs --port 8787 --token 123456` 即可（见下文「桌面端插件」）。
 
 仓库是私有的：下载 Release 资产需要登录有权限的 GitHub 账号。
@@ -289,7 +288,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 
 ## 第二步：安卓端连接
 
-1. 把 `dist/ClaudeRemote-demo.apk` 装到手机（Android 8.0+）。竖屏手机和平板都适配（横竖屏切换会重排界面）。
+1. 把 Releases 里的 `ClaudeRemote-demo.apk` 装到手机（Android 8.0+）。竖屏手机和平板都适配（横竖屏切换会重排界面）。
 2. 手机和 PC 连同一个 Wi-Fi（或 Tailscale），打开 App，填服务启动时打印的**局域网地址** `ws://<PC的IP>:8787/ws` 和令牌，点“连接”。连过一次后地址/令牌会记住，下次打开直接连。
 3. 进入**会话列表**：按桌面端分组展示；左上角菜单打开同一份会话抽屉，右上角是归档显示开关、刷新、新建对话（＋）与设置（⚙）。
 4. 对话页：见上面「界面与功能」。
@@ -399,7 +398,7 @@ $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 ..\tools\gradle-8.11.1\bin\gradle assembleDebug
 ```
 
-产物在 `android/app/build/outputs/apk/debug/app-debug.apk`。浏览器客户端直接改 `plugin/remote-bridge/server/public/index.html`，刷新即可。
+产物在 `android/app/build/outputs/apk/debug/app-debug.apk`；发布时把它作为 `ClaudeRemote-demo.apk` 上传到 GitHub Releases（APK 不入库）。浏览器客户端直接改 `plugin/remote-bridge/server/public/index.html`，刷新即可。
 
 ## 下一步值得做的
 

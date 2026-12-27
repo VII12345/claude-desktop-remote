@@ -9,6 +9,10 @@ android/local.properties
 # portable toolchains (large binaries, not source)
 tools/
 
+# release assets: APK 通过 GitHub Releases 发布，不入库
+dist/
+*.apk
+
 # runtime
 remote-work/
 *.log
