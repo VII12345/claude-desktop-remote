@@ -1308,7 +1308,9 @@ function updateScrollBtn() {
   nearBottom = (m.scrollHeight - m.scrollTop - m.clientHeight) < 90;
   btn.classList.toggle('hidden', nearBottom);
 }
+let msgTarget = null;
 function scroll(force) {
+  if (msgTarget) return;
   const m = $('#msgs'); if (!m) return;
   if (force || nearBottom) { m.scrollTop = m.scrollHeight; nearBottom = true; $('#scrollDownBtn').classList.add('hidden'); }
   else updateScrollBtn();
@@ -1316,7 +1318,18 @@ function scroll(force) {
 $('#msgs').addEventListener('scroll', updateScrollBtn, { passive: true });
 $('#scrollDownBtn').onclick = () => scroll(true);
 
-function add(el) { $('#msgs').appendChild(el); scroll(); return el; }
+function add(el) { (msgTarget || $('#msgs')).appendChild(el); scroll(); return el; }
+function setWebLoadMore(hasMore, beforeSeq, remaining) {
+  const m = $('#msgs'); if (!m) return;
+  const old = document.getElementById('loadMoreWrap'); if (old) old.remove();
+  if (!hasMore || !beforeSeq) return;
+  const wrap = el('div', 'sys'); wrap.id = 'loadMoreWrap'; wrap.style.margin = '4px 0 10px';
+  const btn = el('button', 'chip', remaining > 0 ? `加载更早的对话（还有 ${remaining} 条）` : '加载更早的对话');
+  btn.type = 'button'; btn.style.cursor = 'pointer';
+  btn.onclick = () => { btn.disabled = true; btn.textContent = '正在加载更早的对话…'; sendObj({ type: 'load_history', before_seq: beforeSeq, limit: 220 }); };
+  wrap.appendChild(btn);
+  m.insertBefore(wrap, m.firstChild);
+}
 function el(tag, cls, text) { const d = document.createElement(tag); if (cls) d.className = cls; if (text != null) d.textContent = text; return d; }
 function sys(text, cls) { if (typeof closeToolGroup === 'function') closeToolGroup(); return add(el('div', 'sys' + (cls ? ' ' + cls : ''), text)); }
 function endStream() {
@@ -1811,17 +1824,38 @@ function renderPanel() {
 function showModelMenu() {
   const models = S.models || [];
   const curBase = String(M.model || '').replace(/\[[^\]]*\]$/, '');
+  const canDirectModel = !!M.canModel;
+  const canDirectEffort = !!M.canEffort;
+  const needFork = !canDirectModel || !canDirectEffort;
   const w = menuAt($('#chipModel'), `
     <div class="mtitle">模型</div>
-    ${models.map(m => { const base = m.id.replace(/\[[^\]]*\]$/, ''); const sel = curBase && (base === curBase || m.alias === curBase); return `<div class="mi${M.canModel ? '' : ' off'}" data-m="${esc(m.id)}"><div class="grow"><b>${esc(m.label || m.name || m.id)}</b><span>${esc(m.description || m.id)}</span></div>${sel ? ic('check', 'i ck') : ''}</div>`; }).join('') || `<div class="mi off"><div class="grow"><b>${esc(M.modelName || M.model || '默认模型')}</b></div></div>`}
+    ${models.map(m => { const base = m.id.replace(/\[[^\]]*\]$/, ''); const sel = curBase && (base === curBase || m.alias === curBase); return `<div class="mi" data-m="${esc(m.id)}" data-ml="${esc(m.label || m.name || m.id)}"><div class="grow"><b>${esc(m.label || m.name || m.id)}</b><span>${esc(m.description || m.id)}</span></div>${sel ? ic('check', 'i ck') : ''}</div>`; }).join('') || `<div class="mi off"><div class="grow"><b>${esc(M.modelName || M.model || '默认模型')}</b></div></div>`}
     <div class="msep"></div><div class="mtitle">思考强度</div>
-    <div class="effs">${S.efforts.map(e => `<button type="button" data-e="${e}" class="${M.effort === e ? 'on' : ''}"${M.canEffort ? '' : ' disabled style="opacity:.45;cursor:default"'}>${EFF[e] || e}</button>`).join('')}</div>
+    <div class="effs">${S.efforts.map(e => `<button type="button" data-e="${e}" class="${M.effort === e ? 'on' : ''}">${EFF[e] || e}</button>`).join('')}</div>
     <div class="msep"></div>
-    <div class="mi${M.canEffort ? '' : ' off'}" id="ucToggle"><div class="grow"><b>Ultracode</b><span>大任务：让 Claude 规划和运行工作流</span></div><span class="switch ${M.ultracode ? 'on' : ''}"${M.canEffort ? '' : ' style="opacity:.45;cursor:default"'}></span></div>
-    ${(!M.canModel || !M.canEffort) ? '<div class="mtitle" style="font-weight:400;white-space:normal;line-height:1.45">真同步 / 只读：原会话由桌面端进程持有，模型、思考强度与 Ultracode 无法从网页直接改（可在桌面端改，或点「Fork 副本」分出网页对话后改）</div>' : ''}`);
-  if (M.canModel) w.querySelectorAll('[data-m]').forEach(mi => mi.onclick = () => { sendObj({ type: 'set_model', model: mi.dataset.m }); w.remove(); });
-  if (M.canEffort) w.querySelectorAll('[data-e]').forEach(b => b.onclick = () => { sendObj({ type: 'set_effort', effort: b.dataset.e }); w.remove(); });
-  if (M.canEffort) w.querySelector('#ucToggle').onclick = () => { sendObj({ type: 'set_ultracode', enabled: !M.ultracode }); w.remove(); };
+    <div class="mi" id="ucToggle"><div class="grow"><b>Ultracode</b><span>大任务：让 Claude 规划和运行工作流</span></div><span class="switch ${M.ultracode ? 'on' : ''}"></span></div>
+    ${needFork ? '<div class="mtitle" style="font-weight:400;white-space:normal;line-height:1.45">桌面端运行中：点击任意项将自动 Fork 副本并直接应用新配置（原会话不受影响；首轮对话后会自动同步到桌面端侧栏）</div>' : ''}`);
+  const forkSwitch = (desc, payload) => {
+    if (!activeSid) return;
+    if (confirm(`桌面端正在运行此会话，将自动 Fork 副本并应用「${desc}」（桌面端原会话不受影响），继续吗？`)) {
+      sendObj({ type: 'fork_session', session_id: activeSid, ...payload });
+    }
+  };
+  w.querySelectorAll('[data-m]').forEach(mi => mi.onclick = () => {
+    const id = mi.dataset.m, label = mi.dataset.ml || id; w.remove();
+    if (canDirectModel) sendObj({ type: 'set_model', model: id });
+    else forkSwitch('模型 ' + label, { model: id });
+  });
+  w.querySelectorAll('[data-e]').forEach(b => b.onclick = () => {
+    const e = b.dataset.e; w.remove();
+    if (canDirectEffort) sendObj({ type: 'set_effort', effort: e });
+    else forkSwitch('思考强度 ' + (EFF[e] || e), { effort: e });
+  });
+  w.querySelector('#ucToggle').onclick = () => {
+    const next = !M.ultracode; w.remove();
+    if (canDirectEffort) sendObj({ type: 'set_ultracode', enabled: next });
+    else forkSwitch('Ultracode ' + (next ? '开启' : '关闭'), { ultracode: next });
+  };
 }
 
 /* ==================== 用户消息操作：Fork / 回退 / 编辑 / 复制 ==================== */
@@ -2097,7 +2131,7 @@ function applyAttached(ev) {
   $('#mode').style.display = canSetMode ? '' : 'none';
   $('#int').style.display = canInterrupt ? '' : 'none';
   $('#in').disabled = !writable; $('#send').disabled = !writable;
-  $('#in').placeholder = waiting ? '等待桌面端继续…（桌面端发出下一条消息后自动同步）' : readonly ? '只读镜像：点右上「⋯」→ Fork 副本 后在网页输入' : live ? '输入消息…（真同步到桌面端原会话）' : '输入消息…（Enter 发送，Shift+Enter 换行）';
+  $('#in').placeholder = waiting ? '等待桌面端继续…（桌面端发出下一条消息后自动同步）' : readonly ? '只读镜像：点右上「⋯」→ Fork 副本 后在网页输入' : (live && (ev.permission_mode === 'bypassPermissions')) ? '桌面端为绕过权限模式：跨会话消息会被扣留，请先切模式或 Fork 副本' : live ? '输入消息…（真同步到桌面端原会话）' : '输入消息…（Enter 发送，Shift+Enter 换行）';
   $('#chipCtx').className = 'chip';
   $('#chipCtx').querySelector('span').textContent = '上下文 —';
   $('#chipBranch').querySelector('span').textContent = 'branch';
@@ -2135,7 +2169,35 @@ function render(ev, replay) {
       S.projects = ev.items || [];
       break;
     case 'attached': applyAttached(ev); break;
-    case 'history': endStream(); toolEls.clear(); lastToolKey = ''; toolGroup = null; for (const item of ev.items || []) render(item, true); scroll(true); break;
+    case 'history': {
+      endStream(); toolEls.clear(); lastToolKey = ''; toolGroup = null;
+      const oldMore = document.getElementById('loadMoreWrap'); if (oldMore) oldMore.remove();
+      for (const item of ev.items || []) render(item, true);
+      endStream(); closeToolGroup();
+      setWebLoadMore(!!ev.has_more, ev.before_seq || 0, ev.remaining || 0);
+      scroll(true);
+      break;
+    }
+    case 'history_more': {
+      if (ev.session_id && activeSid && ev.session_id !== activeSid) break;
+      const m = $('#msgs');
+      const prevH = m.scrollHeight, prevTop = m.scrollTop;
+      const savedCur = cur, savedTg = toolGroup, savedLastKey = lastToolKey;
+      cur = null; toolGroup = null; lastToolKey = '';
+      const frag = document.createDocumentFragment();
+      msgTarget = frag;
+      try {
+        for (const item of ev.items || []) render(item, true);
+        endStream(); closeToolGroup();
+      } finally { msgTarget = null; }
+      cur = savedCur; toolGroup = savedTg; lastToolKey = savedLastKey;
+      const oldMore = document.getElementById('loadMoreWrap');
+      if (oldMore && oldMore.parentNode === m) m.insertBefore(frag, oldMore.nextSibling);
+      else m.insertBefore(frag, m.firstChild);
+      setWebLoadMore(!!ev.has_more, ev.before_seq || 0, ev.remaining || 0);
+      m.scrollTop = prevTop + (m.scrollHeight - prevH);
+      break;
+    }
     case 'session':
       if (ev.session_id) activeSid = ev.session_id;
       if (ev.name != null && ev.name !== '') M.name = ev.name;

@@ -41,6 +41,7 @@ import java.util.concurrent.TimeUnit
 class MainActivity : Activity() {
 
     private val main = Handler(Looper.getMainLooper())
+    private val wsExec = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val http = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
         .connectTimeout(8, TimeUnit.SECONDS)
@@ -155,8 +156,20 @@ class MainActivity : Activity() {
             main.postDelayed(this, 1000L)
         }
     }
-    // 历史批量回放期间暂停逐条自动滚动，回放结束后滚一次
+    // 历史批量回放期间暂停逐条自动滚动与入场动画，回放结束后滚一次
     private var bulkReplay = false
+    private var msgTargetBox: LinearLayout? = null
+    private var historyHasMore = false
+    private var historyBeforeSeq = 0L
+    private var historyRemaining = 0
+    private var historyLoading = false
+    private var historyLoadMoreRow: View? = null
+    private val localOlderHistory = ArrayList<JSONObject>()
+    private var historyLocalTruncated = false
+    private val INITIAL_RENDER_EVENTS = 180
+    private val MAX_LOCAL_HISTORY_EVENTS = 600
+
+    private fun msgContainer(): LinearLayout = msgTargetBox ?: msgBox
 
     // 抽屉 / 右侧面板引用
     private var drawerScrim: FrameLayout? = null
@@ -223,8 +236,8 @@ class MainActivity : Activity() {
     // 连续工具调用分组：一段没有正文隔开的工具调用收成一个折叠组，默认只留一行（见 ToolGroup）
     private var toolGroup: ToolGroup? = null
 
-    /** 可折叠的工具调用行：头部单行（图标 + 名称 + 摘要 + 箭头），点开显示输入/输出全文。 */
-    private inner class ToolRow(val id: String, val root: LinearLayout, val head: LinearLayout, val arrow: ImageView, val body: LinearLayout, val inputView: TextView, val resultView: TextView, val resultLabel: TextView) {
+    /** 可折叠的工具调用行：头部单行（图标 + 名称 + 摘要 + 箭头），点开时才懒创建输入/输出视图，避免历史回放一次性建上万个隐藏 TextView。 */
+    private inner class ToolRow(val id: String, val root: LinearLayout, val head: LinearLayout, val arrow: ImageView, val body: LinearLayout) {
         var expanded = false
         var input = ""
         var result = ""
@@ -232,8 +245,50 @@ class MainActivity : Activity() {
         var hasResult = false
         var toolName = ""
         var group: ToolGroup? = null
+        private var bodyBuilt = false
+        private var inputLabel: TextView? = null
+        private var inputView: TextView? = null
+        private var resultLabel: TextView? = null
+        private var resultView: TextView? = null
+
+        private fun ensureBody() {
+            if (bodyBuilt) return
+            bodyBuilt = true
+            val il = closeable(text("输入", 11f, color(R.color.extra_muted), medium = true))
+            val iv = text("", 12f, color(R.color.muted), mono = true, selectable = true).apply {
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = rounded(color(R.color.surface2), 9, dp(1), color(R.color.border))
+                setLineSpacing(dpf(2f), 1f)
+            }
+            val rl = closeable(text("输出", 11f, color(R.color.extra_muted), medium = true))
+            val rv = text("", 12f, color(R.color.muted), mono = true, selectable = true).apply {
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = rounded(color(R.color.surface2), 9, dp(1), color(R.color.border))
+                setLineSpacing(dpf(2f), 1f)
+            }
+            body.addView(il, lp(start = 2, top = 2, bottom = 3))
+            body.addView(iv, lp(width = -1))
+            body.addView(rl, lp(start = 2, top = 8, bottom = 3))
+            body.addView(rv, lp(bottom = 2, width = -1))
+            inputLabel = il
+            inputView = iv
+            resultLabel = rl
+            resultView = rv
+        }
+
         fun applyExpanded(v: Boolean) {
             expanded = v
+            if (v) {
+                ensureBody()
+                refresh()
+            }
+            if (bulkReplay) {
+                body.visibility = if (v) View.VISIBLE else View.GONE
+                body.alpha = 1f
+                body.translationY = 0f
+                arrow.rotation = if (v) 180f else 0f
+                return
+            }
             if (v) {
                 body.visibility = View.VISIBLE
                 body.alpha = 0f
@@ -244,15 +299,23 @@ class MainActivity : Activity() {
             }
             arrow.animate().rotation(if (v) 180f else 0f).setDuration(220).setInterpolator(m3Standard).start()
         }
+
         fun refresh() {
-            inputView.visibility = if (input.isNotEmpty()) View.VISIBLE else View.GONE
-            inputView.text = input
+            if (!bodyBuilt) return
+            val il = inputLabel ?: return
+            val iv = inputView ?: return
+            val rl = resultLabel ?: return
+            val rv = resultView ?: return
+            val showIn = input.isNotEmpty()
+            il.visibility = if (showIn) View.VISIBLE else View.GONE
+            iv.visibility = if (showIn) View.VISIBLE else View.GONE
+            if (showIn) iv.text = input
             val showRes = hasResult && (showToolResult || isError)
-            resultLabel.visibility = if (showRes) View.VISIBLE else View.GONE
-            resultView.visibility = if (showRes) View.VISIBLE else View.GONE
+            rl.visibility = if (showRes) View.VISIBLE else View.GONE
+            rv.visibility = if (showRes) View.VISIBLE else View.GONE
             if (showRes) {
-                resultView.text = result
-                resultView.setTextColor(if (isError) color(R.color.err) else color(R.color.muted))
+                rv.text = result
+                rv.setTextColor(if (isError) color(R.color.err) else color(R.color.muted))
             }
         }
     }
@@ -319,6 +382,14 @@ class MainActivity : Activity() {
         fun applyGroupExpanded(v: Boolean) {
             if (rows.size < 2) return
             expanded = v
+            if (bulkReplay) {
+                body.visibility = if (v) View.VISIBLE else View.GONE
+                body.alpha = 1f
+                body.translationY = 0f
+                arrow.rotation = if (v) 180f else 0f
+                for (t in rows) t.applyExpanded(v && toolDefaultExpanded)
+                return
+            }
             if (v) {
                 body.visibility = View.VISIBLE
                 body.alpha = 0f
@@ -373,7 +444,7 @@ class MainActivity : Activity() {
             maxLines = 1
         }
         val g = ToolGroup(headText)
-        msgBox.addView(g.root, lp(width = -1))
+        msgContainer().addView(g.root, lp(width = -1))
         fadeIn(g.root, 6f)
         toolGroup = g
         return g
@@ -513,6 +584,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         wantConnected = false
         ws?.close(1000, "bye")
+        wsExec.shutdownNow()
         super.onDestroy()
     }
 
@@ -533,8 +605,9 @@ class MainActivity : Activity() {
     private val m3Standard = android.view.animation.PathInterpolator(0.2f, 0.0f, 0.0f, 1.0f)
     private val m3Spring = android.view.animation.OvershootInterpolator(1.15f)
 
-    /** 淡入：新加入的消息 / 气泡 / 工具行（M3 Emphasized Decelerate 轻微上浮）。 */
+    /** 淡入：新加入的消息 / 气泡 / 工具行（M3 Emphasized Decelerate 轻微上浮；历史批量回放时不启动动画）。 */
     private fun fadeIn(v: View, dy: Float = 14f, delay: Long = 0) {
+        if (bulkReplay) return
         v.alpha = 0f
         v.translationY = dpf(dy)
         v.animate().alpha(1f).translationY(0f).setStartDelay(delay).setDuration(280).setInterpolator(m3EmphasizedDecel).start()
@@ -1412,26 +1485,28 @@ class MainActivity : Activity() {
         card.addView(closeable(text("模型", 12f, color(R.color.muted), medium = true)), lp(start = 8, bottom = 4))
         val modelsArr = models
         val curBase = sessionModel.replace(Regex("\\[[^\\]]*\\]$"), "")
+        val canForkNow = activeSid.isNotEmpty()
         if (modelsArr != null && modelsArr.length() > 0) {
             for (i in 0 until modelsArr.length()) {
                 val m = modelsArr.getJSONObject(i)
                 val id = m.optString("id")
+                val label = m.optString("label").ifEmpty { m.optString("name", id) }
                 val base = id.replace(Regex("\\[[^\\]]*\\]$"), "")
                 val selected = curBase.isNotEmpty() && (base == curBase || m.optString("alias") == curBase)
-                val canPickModel = canChangeModel
+                val clickable = canChangeModel || canForkNow
                 val r = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(10), dp(8), dp(10), dp(8))
-                    background = if (canPickModel) rippleBg(if (selected) color(R.color.surface2) else Color.TRANSPARENT, 10) else rounded(if (selected) color(R.color.surface2) else Color.TRANSPARENT, 10)
-                    isClickable = canPickModel; isFocusable = canPickModel
-                    alpha = if (canPickModel) 1f else 0.55f
-                    if (canPickModel) setOnClickListener {
+                    background = if (clickable) rippleBg(if (selected) color(R.color.surface2) else Color.TRANSPARENT, 10) else rounded(if (selected) color(R.color.surface2) else Color.TRANSPARENT, 10)
+                    isClickable = clickable; isFocusable = clickable
+                    if (clickable) setOnClickListener {
                         hideOverlay()
-                        send(JSONObject().put("type", "set_model").put("model", id))
+                        if (canChangeModel) send(JSONObject().put("type", "set_model").put("model", id))
+                        else showForkWithConfigDialog("模型 $label") { it.put("model", id) }
                     }
                 }
                 val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                col.addView(closeable(text(m.optString("label").ifEmpty { m.optString("name", id) }, 14f, color(R.color.text), medium = selected)))
+                col.addView(closeable(text(label, 14f, color(R.color.text), medium = selected)))
                 val desc = m.optString("description")
                 col.addView(closeable(text(if (desc.isNotEmpty()) desc else id, 11f, color(R.color.muted))).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END })
                 r.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
@@ -1444,16 +1519,20 @@ class MainActivity : Activity() {
         card.addView(divider(), lp(top = 8, bottom = 8, width = -1, height = 1))
         card.addView(closeable(text("思考强度", 12f, color(R.color.muted), medium = true)), lp(start = 8, bottom = 4))
         val effortRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(4), 2, dp(4), 4) }
-        val canPickEffort = canChangeEffort
+        val clickableEffort = canChangeEffort || canForkNow
         for (e in efforts) {
             val selected = sessionEffort == e
-            val b = text(effortLabels[e] ?: e, 13f, if (selected) color(R.color.text) else color(R.color.muted), medium = selected).apply {
+            val elabel = effortLabels[e] ?: e
+            val b = text(elabel, 13f, if (selected) color(R.color.text) else color(R.color.muted), medium = selected).apply {
                 gravity = Gravity.CENTER
                 setPadding(dp(4), dp(8), dp(4), dp(8))
-                background = if (selected) rounded(color(R.color.surface2), 10, dp(1), color(R.color.accent_bright)) else if (canPickEffort) rippleBg(Color.TRANSPARENT, 10, dp(1), color(R.color.border)) else rounded(Color.TRANSPARENT, 10, dp(1), color(R.color.border))
-                alpha = if (canPickEffort) 1f else 0.55f
-                isClickable = canPickEffort; isFocusable = canPickEffort
-                if (canPickEffort) setOnClickListener { hideOverlay(); send(JSONObject().put("type", "set_effort").put("effort", e)) }
+                background = if (selected) rounded(color(R.color.surface2), 10, dp(1), color(R.color.accent_bright)) else if (clickableEffort) rippleBg(Color.TRANSPARENT, 10, dp(1), color(R.color.border)) else rounded(Color.TRANSPARENT, 10, dp(1), color(R.color.border))
+                isClickable = clickableEffort; isFocusable = clickableEffort
+                if (clickableEffort) setOnClickListener {
+                    hideOverlay()
+                    if (canChangeEffort) send(JSONObject().put("type", "set_effort").put("effort", e))
+                    else showForkWithConfigDialog("思考强度 $elabel") { it.put("effort", e) }
+                }
             }
             effortRow.addView(b, LinearLayout.LayoutParams(0, -2, 1f).apply { if (e != efforts.first()) leftMargin = dp(4) })
         }
@@ -1465,14 +1544,18 @@ class MainActivity : Activity() {
         val ucRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = if (canPickEffort) rippleBg(Color.TRANSPARENT, 10) else rounded(Color.TRANSPARENT, 10)
-            alpha = if (canPickEffort) 1f else 0.55f
-            isClickable = canPickEffort; isFocusable = canPickEffort
-            if (canPickEffort) setOnClickListener {
+            background = if (clickableEffort) rippleBg(Color.TRANSPARENT, 10) else rounded(Color.TRANSPARENT, 10)
+            isClickable = clickableEffort; isFocusable = clickableEffort
+            if (clickableEffort) setOnClickListener {
                 if (ucBusy) return@setOnClickListener
-                ucBusy = true
-                // 先让开关滑到新状态再收起弹层、发请求
-                animateSwitch(sw, !sessionUltracode) { ucBusy = false; hideOverlay(); send(JSONObject().put("type", "set_ultracode").put("enabled", !sessionUltracode)) }
+                val next = !sessionUltracode
+                if (canChangeEffort) {
+                    ucBusy = true
+                    animateSwitch(sw, next) { ucBusy = false; hideOverlay(); send(JSONObject().put("type", "set_ultracode").put("enabled", next)) }
+                } else {
+                    hideOverlay()
+                    showForkWithConfigDialog("Ultracode " + if (next) "开启" else "关闭") { it.put("ultracode", next) }
+                }
             }
         }
         val ucCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1481,7 +1564,7 @@ class MainActivity : Activity() {
         ucRow.addView(ucCol, LinearLayout.LayoutParams(0, -2, 1f))
         ucRow.addView(sw, lp(start = 8, width = SW_W, height = SW_H))
         card.addView(ucRow, lp(width = -1))
-        if (!canChangeModel || !canChangeEffort) card.addView(closeable(text("真同步/只读：原会话由桌面端进程持有，模型、思考强度与 Ultracode 无法从手机直接改（在桌面端改，或点「Fork 副本」分出手机对话后可改）", 11f, color(R.color.extra_muted))), lp(start = 10, top = 6, end = 10, bottom = 2, width = -1))
+        if (!canChangeModel || !canChangeEffort) card.addView(closeable(text("桌面端运行中：点击任意项将自动 Fork 副本并直接应用新配置（原会话不受影响；首轮对话后自动同步到桌面端侧栏）", 11f, color(R.color.extra_muted))), lp(start = 10, top = 6, end = 10, bottom = 2, width = -1))
 
         val menuW = minOf(screenW - dp(24), dp(340))
         card.measure(View.MeasureSpec.makeMeasureSpec(menuW, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED))
@@ -1491,6 +1574,47 @@ class MainActivity : Activity() {
         val left = (locBtn[0] - locRoot[0]).coerceIn(margin, maxOf(margin, screenW - menuW - margin))
         val top = maxOf(margin, locBtn[1] - locRoot[1] - card.measuredHeight - dp(8))
         scrim.addView(card, FrameLayout.LayoutParams(menuW, -2, Gravity.TOP or Gravity.START).apply { leftMargin = left; topMargin = top })
+        rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        overlay = scrim
+        popIn(card)
+    }
+
+    /** 真同步 / 只读会话点击切换模型/思考强度/Ultracode：确认后一键 Fork 副本并直接应用新配置。 */
+    private fun showForkWithConfigDialog(desc: String, applyParams: (JSONObject) -> Unit) {
+        if (activeSid.isEmpty()) return
+        hideOverlay()
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(if (palette.light) 0x66000000 else 0x99000000.toInt())
+            isClickable = true; setOnClickListener { hideOverlay() }
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(20), dp(20), dp(16))
+            background = rounded(color(R.color.panel), 22, dp(1), color(R.color.border_accent))
+            elevation = dpf(10f)
+            isClickable = true; setOnClickListener { }
+        }
+        card.addView(closeable(text("切换为「$desc」", 17f, color(R.color.text), medium = true)), lp(width = -1))
+        card.addView(closeable(text("桌面端正在运行此会话，原进程不支持直接修改模型配置。点「Fork 并切换」将自动从当前进度派生手机副本并应用新配置，桌面端原会话不受影响；发出第一条消息后会自动同步到桌面端侧栏。", 13.5f, color(R.color.muted)).apply {
+            setLineSpacing(dpf(3f), 1f)
+        }), lp(top = 10, width = -1))
+        val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.END or Gravity.CENTER_VERTICAL }
+        actions.addView(text("取消", 14f, color(R.color.text), medium = true).apply {
+            gravity = Gravity.CENTER; setPadding(dp(16), 0, dp(16), 0); background = rippleBg(color(R.color.surface2), 999)
+            isClickable = true; isFocusable = true; setOnClickListener { hideOverlay() }
+        }, lp(height = 38, width = -2))
+        actions.addView(text("Fork 并切换", 14f, onAccent(), medium = true).apply {
+            gravity = Gravity.CENTER; setPadding(dp(18), 0, dp(18), 0); background = rippleBg(color(R.color.accent), 999)
+            isClickable = true; isFocusable = true
+            setOnClickListener {
+                hideOverlay()
+                val req = JSONObject().put("type", "fork_session").put("session_id", activeSid)
+                applyParams(req)
+                send(req)
+            }
+        }, lp(start = 8, height = 38, width = -2))
+        card.addView(actions, lp(top = 18, width = -1))
+        scrim.addView(card, FrameLayout.LayoutParams(minOf(screenW - dp(40), dp(420)), -2, Gravity.CENTER))
         rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
         overlay = scrim
         popIn(card)
@@ -1802,6 +1926,12 @@ class MainActivity : Activity() {
         action(R.drawable.ic_folder, "移动到分组", if (sessionGroupName.isNotEmpty()) "当前：$sessionGroupName" else "按桌面端分组归类") { showGroupPicker(sid, if (sessionGroupName.isEmpty()) "" else it_groupId()) }
         action(R.drawable.ic_git_branch, "Fork 副本（在手机续接）", "用 --resume --fork-session 复制一份，手机完全控制，不影响桌面端") {
             send(JSONObject().put("type", "fork_session").put("session_id", sid))
+        }
+        if (activeKind == "child") {
+            action(R.drawable.ic_refresh, "同步到桌面端侧栏", "首轮对话后会自动导入；如桌面端当时未启动，可在此手动重试") {
+                send(JSONObject().put("type", "import_to_desktop").put("session_id", sid))
+                closeRightPanel()
+            }
         }
         action(R.drawable.ic_chat, "旁聊 Sidechat", "问一个不影响主对话的小问题（不写入对话、不带工具）") { rightTab = "sidechat"; renderRightPanel() }
         action(R.drawable.ic_trash, "删除会话", "从列表移除（仅本服务隐藏，不改桌面端文件）", danger = true) {
@@ -2149,7 +2279,15 @@ class MainActivity : Activity() {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                main.post { onServerMessage(text) }
+                wsExec.execute {
+                    val ev = try {
+                        parseServerPayload(text)
+                    } catch (t: Throwable) {
+                        main.post { if (webSocket === ws) addSystem("消息体积过大或解析失败：${t.javaClass.simpleName}", err = true) }
+                        null
+                    } ?: return@execute
+                    main.post { if (webSocket === ws) render(ev) }
+                }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -2208,6 +2346,103 @@ class MainActivity : Activity() {
     }
 
     /** 抽屉里的会话行点击：切到该会话并关闭抽屉（列表主界面直接走 attach）。 */
+
+    /** 后台线程解析服务端消息：遇到超大历史帧（如旧版 server.js 一次推几十 MB）走 JsonReader 流式窗口解析，避免 JSONObject(raw) OOM。 */
+    private fun parseServerPayload(raw: String): JSONObject? {
+        if (raw.length > 512_000) {
+            val headIdx = raw.indexOf("\"history\"")
+            if (headIdx in 0..240) return parseLargeHistoryStreaming(raw, MAX_LOCAL_HISTORY_EVENTS)
+        }
+        return try { JSONObject(raw) } catch (_: Exception) { null }
+    }
+
+    private fun parseLargeHistoryStreaming(raw: String, maxKeep: Int): JSONObject {
+        val out = JSONObject().put("type", "history")
+        val ring = ArrayDeque<JSONObject>(minOf(maxKeep + 1, 64))
+        var seen = 0
+        var serverHasMore = false
+        var serverBeforeSeq = 0L
+        var serverRemaining = 0
+        var serverTotal = 0
+        val reader = android.util.JsonReader(java.io.StringReader(raw))
+        reader.isLenient = true
+        try {
+            reader.beginObject()
+            while (reader.hasNext()) {
+                when (reader.nextName()) {
+                    "type" -> out.put("type", reader.nextString())
+                    "has_more" -> serverHasMore = reader.nextBoolean()
+                    "before_seq" -> serverBeforeSeq = reader.nextLong()
+                    "remaining" -> serverRemaining = reader.nextInt()
+                    "total" -> serverTotal = reader.nextInt()
+                    "items" -> {
+                        reader.beginArray()
+                        while (reader.hasNext()) {
+                            val item = readJsonValue(reader)
+                            if (item is JSONObject) {
+                                seen++
+                                ring.addLast(item)
+                                if (ring.size > maxKeep) ring.removeFirst()
+                            }
+                        }
+                        reader.endArray()
+                    }
+                    else -> reader.skipValue()
+                }
+            }
+            reader.endObject()
+        } finally {
+            try { reader.close() } catch (_: Exception) {}
+        }
+        val arr = JSONArray()
+        for (o in ring) arr.put(o)
+        out.put("items", arr)
+        out.put("total", maxOf(serverTotal, seen))
+        val dropped = seen - ring.size
+        if (dropped > 0) {
+            out.put("has_more", true)
+            out.put("remaining", dropped + serverRemaining)
+            out.put("local_truncated", true)
+            out.put("before_seq", if (ring.isNotEmpty()) ring.first().optLong("seq", serverBeforeSeq) else serverBeforeSeq)
+        } else {
+            out.put("has_more", serverHasMore)
+            out.put("remaining", serverRemaining)
+            out.put("before_seq", serverBeforeSeq)
+        }
+        return out
+    }
+
+    private fun readJsonValue(r: android.util.JsonReader): Any? = when (r.peek()) {
+        android.util.JsonToken.BEGIN_OBJECT -> {
+            val o = JSONObject()
+            r.beginObject()
+            while (r.hasNext()) {
+                val k = r.nextName()
+                val v = readJsonValue(r)
+                if (v == null) o.put(k, JSONObject.NULL) else o.put(k, v)
+            }
+            r.endObject()
+            o
+        }
+        android.util.JsonToken.BEGIN_ARRAY -> {
+            val a = JSONArray()
+            r.beginArray()
+            while (r.hasNext()) {
+                val v = readJsonValue(r)
+                a.put(v ?: JSONObject.NULL)
+            }
+            r.endArray()
+            a
+        }
+        android.util.JsonToken.STRING -> r.nextString()
+        android.util.JsonToken.BOOLEAN -> r.nextBoolean()
+        android.util.JsonToken.NULL -> { r.nextNull(); null }
+        android.util.JsonToken.NUMBER -> {
+            val s = r.nextString()
+            s.toLongOrNull() ?: s.toDoubleOrNull() ?: s
+        }
+        else -> { r.skipValue(); null }
+    }
 
     private fun onServerMessage(raw: String) {
         val ev = try { JSONObject(raw) } catch (e: Exception) { return }
@@ -2312,16 +2547,57 @@ class MainActivity : Activity() {
             "history" -> {
                 clearStreaming()
                 val items = ev.optJSONArray("items") ?: return
+                val all = ArrayList<JSONObject>(items.length())
+                for (i in 0 until items.length()) {
+                    val it = items.optJSONObject(i) ?: continue
+                    val type = it.optString("type")
+                    if (type == "permission_request" || type == "permission_resolved" || type == "status" || type == "hello" || type == "history") continue
+                    all.add(it)
+                }
+                localOlderHistory.clear()
+                historyLoading = false
+                historyHasMore = ev.optBoolean("has_more", false)
+                historyBeforeSeq = ev.optLong("before_seq", 0L)
+                historyRemaining = ev.optInt("remaining", 0)
+                historyLocalTruncated = ev.optBoolean("local_truncated", false)
+
+                var start = maxOf(0, all.size - INITIAL_RENDER_EVENTS)
+                var back = 0
+                while (start > 0 && back < 30 && all[start].optString("type") == "tool_result") {
+                    start--
+                    back++
+                }
+                if (start > 0) {
+                    for (i in 0 until start) localOlderHistory.add(all[i])
+                }
                 bulkReplay = true
                 try {
+                    for (i in start until all.size) renderHistoryItem(all[i])
+                    clearStreaming()
+                    endToolGroup()
+                } finally { bulkReplay = false }
+                updateLoadMoreBanner()
+                if (all.size > start) scrollBottom()
+            }
+            "history_more" -> {
+                val sid = ev.optString("session_id", "")
+                if (sid.isNotEmpty() && activeSid.isNotEmpty() && sid != activeSid) return
+                historyLoading = false
+                historyHasMore = ev.optBoolean("has_more", false)
+                historyBeforeSeq = ev.optLong("before_seq", 0L)
+                historyRemaining = ev.optInt("remaining", 0)
+                val items = ev.optJSONArray("items")
+                val list = ArrayList<JSONObject>()
+                if (items != null) {
                     for (i in 0 until items.length()) {
-                        val it = items.getJSONObject(i)
+                        val it = items.optJSONObject(i) ?: continue
                         val type = it.optString("type")
                         if (type == "permission_request" || type == "permission_resolved" || type == "status" || type == "hello" || type == "history") continue
-                        renderHistoryItem(it)
+                        list.add(it)
                     }
-                } finally { bulkReplay = false }
-                if (items.length() > 0) { endToolGroup(); scrollBottom() }
+                }
+                if (list.isNotEmpty()) prependHistoryItems(list)
+                updateLoadMoreBanner()
             }
             "session" -> {
                 if (ev.optString("session_id").isNotEmpty()) activeSid = ev.optString("session_id")
@@ -2420,15 +2696,20 @@ class MainActivity : Activity() {
                 val chev = icon(R.drawable.ic_chevron_down, 13, color(R.color.extra_muted)).apply { rotation = if (open) 180f else 0f }
                 head.addView(chev, lp(start = 6, width = 13, height = 13))
                 val sep = divider().apply { visibility = if (open) View.VISIBLE else View.GONE }
-                val v = text("", 13f, color(R.color.muted), selectable = true).apply {
+                val v = text("", 13f, color(R.color.muted), selectable = open).apply {
                     setPadding(dp(12), dp(8), dp(12), dp(10))
                     setLineSpacing(dpf(2.5f), 1f)
                     visibility = if (open) View.VISIBLE else View.GONE
+                    tag = StringBuilder()
                 }
                 head.setOnClickListener {
                     open = !open
                     sep.visibility = if (open) View.VISIBLE else View.GONE
                     v.visibility = if (open) View.VISIBLE else View.GONE
+                    if (open) {
+                        if (!v.isTextSelectable) { v.setTextIsSelectable(true); v.isClickable = false }
+                        v.text = (v.tag as? StringBuilder)?.toString() ?: ""
+                    }
                     chev.animate().rotation(if (open) 180f else 0f).setDuration(160).start()
                     scrollBottom()
                 }
@@ -2436,12 +2717,14 @@ class MainActivity : Activity() {
                 card.addView(sep, lp(width = -1, height = 1))
                 card.addView(v, lp(width = -1))
                 endToolGroup()
-                msgBox.addView(card, lp(top = 6, bottom = 2, width = -1))
+                msgContainer().addView(card, lp(top = 6, bottom = 2, width = -1))
                 thinkRow = card
                 thinkText = v
                 v
             }
-            tv.text = if (live) tv.text.toString() + t else t
+            val buf = (tv.tag as? StringBuilder) ?: StringBuilder().also { tv.tag = it }
+            if (live) buf.append(t) else { buf.setLength(0); buf.append(t) }
+            if (tv.visibility == View.VISIBLE) tv.text = buf.toString()
             scrollBottom()
         } else {
             if (thinkingMode == "collapsed") {
@@ -2459,7 +2742,7 @@ class MainActivity : Activity() {
                     highlightColor = Color.TRANSPARENT
                 }
                 endToolGroup()
-                msgBox.addView(v, lp(top = 10, bottom = 4, width = -1))
+                msgContainer().addView(v, lp(top = 10, bottom = 4, width = -1))
                 textBubble = v
                 textRaw.setLength(0)
                 textLastRender = 0L
@@ -2528,7 +2811,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(dp(8), dp(4), dp(8), dp(4))
         }
-        msgBox.addView(tv, lp(top = 8, bottom = 4, width = -1))
+        msgContainer().addView(tv, lp(top = 8, bottom = 4, width = -1))
         scrollBottom()
     }
 
@@ -2581,34 +2864,17 @@ class MainActivity : Activity() {
         val arrow = icon(R.drawable.ic_chevron_down, 13, color(R.color.extra_muted))
         head.addView(arrow, lp(start = 6, width = 13, height = 13))
 
-        // 展开区：输入 + 输出（默认隐藏；整行默认收成一行，和桌面端一致）
+        // 展开区容器（默认空且隐藏，点开时才由 ToolRow.ensureBody() 懒创建内部输入/输出视图）
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(dp(8), 0, dp(8), dp(8)) }
-        val inputLabel = closeable(text("输入", 11f, color(R.color.extra_muted), medium = true))
-        val inputView = text("", 12f, color(R.color.muted), mono = true, selectable = true).apply {
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = rounded(color(R.color.surface2), 9, dp(1), color(R.color.border))
-            setLineSpacing(dpf(2f), 1f)
-        }
-        val resultLabel = closeable(text("输出", 11f, color(R.color.extra_muted), medium = true))
-        val resultView = text("", 12f, color(R.color.muted), mono = true, selectable = true).apply {
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = rounded(color(R.color.surface2), 9, dp(1), color(R.color.border))
-            setLineSpacing(dpf(2f), 1f)
-        }
-        body.addView(inputLabel, lp(start = 2, top = 2, bottom = 3))
-        body.addView(inputView, lp(width = -1))
-        body.addView(resultLabel, lp(start = 2, top = 8, bottom = 3))
-        body.addView(resultView, lp(bottom = 2, width = -1))
         row.addView(head, lp(width = -1))
         row.addView(body, lp(width = -1))
 
-        val tr = ToolRow(id, row, head, arrow, body, inputView, resultView, resultLabel)
+        val tr = ToolRow(id, row, head, arrow, body)
         tr.input = input
         tr.toolName = name
         if (id.isNotEmpty()) toolViews[id] = tr
         lastToolId = id
         head.setOnClickListener { tr.applyExpanded(!tr.expanded); scrollBottom() }
-        tr.refresh()
         // 连续的工具调用收进同一个折叠组（组头一行）；中间出现正文/思考/用户消息时会开新组
         val g = toolGroup ?: openToolGroup()
         g.add(tr)
@@ -2666,7 +2932,7 @@ class MainActivity : Activity() {
         }
         val p = lp(top = 14, bottom = 8)
         p.gravity = Gravity.END
-        msgBox.addView(wrap, p)
+        msgContainer().addView(wrap, p)
         fadeIn(wrap, 10f)
         scrollBottom()
     }
@@ -2799,7 +3065,7 @@ class MainActivity : Activity() {
                 highlightColor = Color.TRANSPARENT
             }
             tv.text = Markdown.render(s, mdStyle(), 15f)
-            msgBox.addView(tv, lp(top = 6, width = -1))
+            msgContainer().addView(tv, lp(top = 6, width = -1))
             fadeIn(tv, 8f)
             scrollBottom()
         }
@@ -2910,7 +3176,7 @@ class MainActivity : Activity() {
             }
         }
         endToolGroup()
-        msgBox.addView(card, lp(top = 12, bottom = 8, width = -1))
+        msgContainer().addView(card, lp(top = 12, bottom = 8, width = -1))
         fadeIn(card, 14f)
         scrollBottom()
     }
@@ -3154,7 +3420,7 @@ class MainActivity : Activity() {
         row.addView(icon(R.drawable.ic_spark, 13, if (ev.optBoolean("is_error")) color(R.color.err) else color(R.color.accent_bright)), lp(end = 6, width = 13, height = 13))
         row.addView(closeable(text(parts.joinToString(" · "), 12f, if (ev.optBoolean("is_error")) color(R.color.err) else color(R.color.extra_muted))))
         row.addView(View(this).apply { setBackgroundColor(color(R.color.border)) }, LinearLayout.LayoutParams(0, dp(1), 1f).apply { leftMargin = dp(10) })
-        msgBox.addView(row, lp(width = -1))
+        msgContainer().addView(row, lp(width = -1))
         scrollBottom()
     }
 
@@ -3752,12 +4018,7 @@ class MainActivity : Activity() {
         sendBtn.isEnabled = writable
         sendBtn.background = rippleCircle(if (writable) color(R.color.accent) else color(R.color.surface2))
         sendIcon.setColorFilter(if (writable) onAccent() else color(R.color.extra_muted))
-        input.hint = when {
-            waiting -> "等待桌面端继续…（桌面端发出下一条消息后自动同步）"
-            readonly -> "只读镜像：点右上「⋯」→ Fork 副本后在手机输入"
-            live -> "输入消息…（真同步到桌面端原会话）"
-            else -> "输入消息…"
-        }
+        refreshInputHint()
         modeBtn.visibility = if (canSetMode) View.VISIBLE else View.GONE
         // 「续接副本」条默认隐藏（没什么用）；只有设置里打开开关才显示（需求 7）
         roBar.visibility = if ((readonly || live || waiting) && showForkButton) View.VISIBLE else View.GONE
@@ -3780,6 +4041,116 @@ class MainActivity : Activity() {
         intBtn.visibility = if (running && canInterruptMode) View.VISIBLE else View.GONE
     }
 
+    /** 在消息顶部维护「加载更早的对话」按钮（支持新版服务端分页和旧版服务端本地分批）。 */
+    private fun updateLoadMoreBanner() {
+        historyLoadMoreRow?.let { old -> (old.parent as? ViewGroup)?.removeView(old) }
+        historyLoadMoreRow = null
+        val localCount = localOlderHistory.size
+        val canLoadLocal = localCount > 0
+        val canLoadRemote = !canLoadLocal && historyHasMore && !historyLocalTruncated && historyBeforeSeq > 0L
+        if (!canLoadLocal && !canLoadRemote) {
+            if (historyLocalTruncated) {
+                val hint = text("已显示最近 $MAX_LOCAL_HISTORY_EVENTS 条记录（更新/重启服务端后支持完整分页）", 12f, color(R.color.extra_muted)).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(dp(12), dp(8), dp(12), dp(8))
+                }
+                msgBox.addView(hint, 0, lp(top = 4, bottom = 6, width = -1))
+                historyLoadMoreRow = hint
+            }
+            return
+        }
+        val totalLeft = localCount + (if (historyHasMore) historyRemaining else 0)
+        val label = when {
+            historyLoading -> "正在加载更早的对话…"
+            totalLeft > 0 -> "加载更早的对话（还有 $totalLeft 条）"
+            else -> "加载更早的对话"
+        }
+        val wrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(6), 0, dp(10))
+        }
+        val btn = text(label, 12.5f, color(R.color.accent_bright), medium = true).apply {
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            background = rippleBg(color(R.color.surface2), 999, dp(1), color(R.color.border))
+            isClickable = !historyLoading
+            isFocusable = !historyLoading
+            alpha = if (historyLoading) 0.6f else 1f
+            setOnClickListener {
+                if (historyLoading) return@setOnClickListener
+                if (localOlderHistory.isNotEmpty()) {
+                    var split = maxOf(0, localOlderHistory.size - INITIAL_RENDER_EVENTS)
+                    var back = 0
+                    while (split > 0 && back < 30 && localOlderHistory[split].optString("type") == "tool_result") {
+                        split--
+                        back++
+                    }
+                    val chunk = ArrayList<JSONObject>(localOlderHistory.subList(split, localOlderHistory.size))
+                    localOlderHistory.subList(split, localOlderHistory.size).clear()
+                    prependHistoryItems(chunk)
+                    updateLoadMoreBanner()
+                } else if (historyHasMore && historyBeforeSeq > 0L) {
+                    historyLoading = true
+                    updateLoadMoreBanner()
+                    send(JSONObject().put("type", "load_history").put("before_seq", historyBeforeSeq).put("limit", INITIAL_RENDER_EVENTS))
+                }
+            }
+        }
+        wrap.addView(btn, lp(width = -2))
+        msgBox.addView(wrap, 0, lp(width = -1))
+        historyLoadMoreRow = wrap
+    }
+
+    /** 把更早一页历史插入消息区顶部，同时保持当前可见位置不跳动。 */
+    private fun prependHistoryItems(items: List<JSONObject>) {
+        if (items.isEmpty()) return
+        val savedBubble = textBubble
+        val savedRaw = textRaw.toString()
+        val savedThink = thinkText
+        val savedThinkRow = thinkRow
+        val savedGroup = toolGroup
+        val savedLastTool = lastToolId
+
+        textBubble = null
+        textRaw.setLength(0)
+        thinkText = null
+        thinkRow = null
+        toolGroup = null
+        lastToolId = ""
+
+        val chunkBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        msgTargetBox = chunkBox
+        bulkReplay = true
+        try {
+            for (it in items) renderHistoryItem(it)
+            clearStreaming()
+            endToolGroup()
+        } finally {
+            bulkReplay = false
+            msgTargetBox = null
+            textBubble = savedBubble
+            textRaw.setLength(0)
+            textRaw.append(savedRaw)
+            thinkText = savedThink
+            thinkRow = savedThinkRow
+            toolGroup = savedGroup
+            lastToolId = savedLastTool
+        }
+        if (chunkBox.childCount == 0) return
+
+        val oldH = msgBox.height
+        val oldY = msgScroll.scrollY
+        val insertIdx = if (historyLoadMoreRow != null && historyLoadMoreRow?.parent === msgBox) 1 else 0
+        msgBox.addView(chunkBox, insertIdx, lp(width = -1))
+        msgBox.viewTreeObserver.addOnGlobalLayoutListener(object : android.view.ViewTreeObserver.OnGlobalLayoutListener {
+            override fun onGlobalLayout() {
+                msgBox.viewTreeObserver.removeOnGlobalLayoutListener(this)
+                val delta = msgBox.height - oldH
+                if (delta > 0) msgScroll.scrollTo(0, oldY + delta)
+            }
+        })
+    }
+
     private fun clearMessages() {
         msgBox.removeAllViews()
         toolViews.clear()
@@ -3787,6 +4158,13 @@ class MainActivity : Activity() {
         toolGroup = null
         permCards.clear()
         permActions.clear()
+        historyHasMore = false
+        historyBeforeSeq = 0L
+        historyRemaining = 0
+        historyLoading = false
+        historyLoadMoreRow = null
+        localOlderHistory.clear()
+        historyLocalTruncated = false
         clearStreaming()
         // 新会话/切换前先收起活动状态行；随后的 attached 会带上服务端当前的活动状态
         activityOn = false
@@ -3804,9 +4182,20 @@ class MainActivity : Activity() {
         dot.background = oval(c)
     }
 
+    private fun refreshInputHint() {
+        input.hint = when {
+            waitingMode -> "等待桌面端继续…（桌面端发出下一条消息后自动同步）"
+            readonlyMode -> "只读镜像：点右上「⋯」→ Fork 副本后在手机输入"
+            liveMode && serverMode == "bypassPermissions" -> "桌面端为绕过权限模式：跨会话消息会被扣留，请先切模式或 Fork 副本"
+            liveMode -> "输入消息…（真同步到桌面端原会话）"
+            else -> "输入消息…"
+        }
+    }
+
     private fun updateModeLabel(mode: String) {
         val i = modes.indexOf(mode)
         modeLabel.text = if (i >= 0) modeLabels[i] else mode
+        refreshInputHint()
     }
 
     private fun scrollBottom() {
