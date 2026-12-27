@@ -18,6 +18,8 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
@@ -148,6 +150,7 @@ class MainActivity : Activity() {
     private var activityAt = 0L
     private var activityDots: List<View> = emptyList()
     private var activityAnims: List<android.animation.Animator> = emptyList()
+    private var dotAnim: android.animation.Animator? = null
     private val activityTick = object : Runnable {
         override fun run() {
             if (!activityOn) return
@@ -289,11 +292,16 @@ class MainActivity : Activity() {
                 arrow.rotation = if (v) 180f else 0f
                 return
             }
+            body.animate().cancel()
             if (v) {
                 body.visibility = View.VISIBLE
                 body.alpha = 0f
                 body.translationY = -dpf(4f)
                 body.animate().alpha(1f).translationY(0f).setDuration(200).setInterpolator(m3EmphasizedDecel).start()
+            } else if (body.visibility == View.VISIBLE) {
+                body.animate().alpha(0f).translationY(-dpf(4f)).setDuration(140).setInterpolator(m3EmphasizedAccel).withEndAction {
+                    if (!expanded) { body.visibility = View.GONE; body.alpha = 1f; body.translationY = 0f }
+                }.start()
             } else {
                 body.visibility = View.GONE
             }
@@ -390,11 +398,16 @@ class MainActivity : Activity() {
                 for (t in rows) t.applyExpanded(v && toolDefaultExpanded)
                 return
             }
+            body.animate().cancel()
             if (v) {
                 body.visibility = View.VISIBLE
                 body.alpha = 0f
                 body.translationY = -dpf(6f)
                 body.animate().alpha(1f).translationY(0f).setDuration(220).setInterpolator(m3EmphasizedDecel).start()
+            } else if (body.visibility == View.VISIBLE) {
+                body.animate().alpha(0f).translationY(-dpf(6f)).setDuration(150).setInterpolator(m3EmphasizedAccel).withEndAction {
+                    if (!expanded) { body.visibility = View.GONE; body.alpha = 1f; body.translationY = 0f }
+                }.start()
             } else {
                 body.visibility = View.GONE
             }
@@ -493,17 +506,38 @@ class MainActivity : Activity() {
         paletteMap[R.color.border_focus] = palette.borderFocus
     }
 
+    @Suppress("DEPRECATION")
     private fun applySystemBars() {
-        window.statusBarColor = color(R.color.bg)
-        window.navigationBarColor = color(R.color.bg)
-        val v = window.decorView
-        var flags = v.systemUiVisibility
-        flags = if (palette.light) {
-            flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = Color.TRANSPARENT
+            window.isNavigationBarContrastEnforced = false
+            val appearance = if (palette.light) {
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            } else {
+                0
+            }
+            window.insetsController?.setSystemBarsAppearance(
+                appearance,
+                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
+            )
         } else {
-            flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv() and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+            window.statusBarColor = color(R.color.bg)
+            window.navigationBarColor = color(R.color.bg)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                window.isNavigationBarContrastEnforced = false
+            }
+            val v = window.decorView
+            var flags = v.systemUiVisibility
+            flags = if (palette.light) {
+                flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+            } else {
+                flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv() and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+            }
+            v.systemUiVisibility = flags
         }
-        v.systemUiVisibility = flags
+        window.decorView.requestApplyInsets()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -563,6 +597,7 @@ class MainActivity : Activity() {
         val tok = tokenEdit.text.toString()
         computeSizes()
         applyPalette(Prefs.settings(this).getString(Prefs.THEME, ThemePalette.GOOGLE_DARK.id) ?: ThemePalette.GOOGLE_DARK.id)
+        stopActivityAnim(); stopDotAnim()
         setContentView(buildUi())
         applySystemBars()
         urlEdit.setText(url)
@@ -582,6 +617,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        stopActivityAnim(); stopDotAnim()
         wantConnected = false
         ws?.close(1000, "bye")
         wsExec.shutdownNow()
@@ -632,15 +668,21 @@ class MainActivity : Activity() {
         v.animate().translationX(0f).setDuration(300).setInterpolator(m3EmphasizedDecel).start()
     }
 
-    /** 底部抽屉滑入（M3 Modal Bottom Sheet）。 */
+    /** 底部抽屉滑入（M3 Modal Bottom Sheet，同时淡入遮罩）。 */
     private fun slideUpIn(v: View) {
+        (v.parent as? View)?.let { p ->
+            if (p == overlay) { p.alpha = 0f; p.animate().alpha(1f).setDuration(200).setInterpolator(m3Standard).start() }
+        }
         v.alpha = 0f
         v.translationY = dpf(72f)
         v.animate().alpha(1f).translationY(0f).setDuration(280).setInterpolator(m3EmphasizedDecel).start()
     }
 
-    /** 弹层卡片：M3 缩放 + 轻微上浮淡入。 */
+    /** 弹层卡片：M3 缩放 + 轻微上浮淡入（同时淡入遮罩）。 */
     private fun popIn(v: View) {
+        (v.parent as? View)?.let { p ->
+            if (p == overlay) { p.alpha = 0f; p.animate().alpha(1f).setDuration(180).setInterpolator(m3Standard).start() }
+        }
         v.alpha = 0f
         v.scaleX = 0.92f; v.scaleY = 0.92f
         v.translationY = dpf(8f)
@@ -733,6 +775,7 @@ class MainActivity : Activity() {
             addView(icon(res, iconSize, tint), FrameLayout.LayoutParams(dp(iconSize), dp(iconSize), Gravity.CENTER))
         }
         f.layoutParams = LinearLayout.LayoutParams(dp(size), dp(size))
+        addPressScale(f, 0.92f)
         return f
     }
 
@@ -752,19 +795,37 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 关掉当前弹层（带平滑淡出动画）。 */
+    /** 关掉当前弹层（底部抽屉向下滑出，居中卡片/菜单缩放淡出）。 */
     private fun hideOverlay(instant: Boolean = false) {
         val ov = overlay ?: return
         overlay = null
         if (instant) { (ov.parent as? ViewGroup)?.removeView(ov); return }
-        (ov as? ViewGroup)?.getChildAt(0)?.animate()?.scaleX(0.95f)?.scaleY(0.95f)?.alpha(0f)?.setDuration(150)?.setInterpolator(m3EmphasizedAccel)?.start()
-        ov.animate().alpha(0f).setDuration(160).setInterpolator(m3EmphasizedAccel).withEndAction {
+        val child = (ov as? ViewGroup)?.getChildAt(0)
+        val isSheet = ((child?.layoutParams as? FrameLayout.LayoutParams)?.gravity ?: 0) and Gravity.BOTTOM == Gravity.BOTTOM
+        child?.animate()?.cancel()
+        if (isSheet) {
+            child?.animate()?.translationY(dpf(72f))?.alpha(0f)?.setDuration(180)?.setInterpolator(m3EmphasizedAccel)?.start()
+        } else {
+            child?.animate()?.scaleX(0.94f)?.scaleY(0.94f)?.alpha(0f)?.setDuration(150)?.setInterpolator(m3EmphasizedAccel)?.start()
+        }
+        ov.animate().cancel()
+        ov.animate().alpha(0f).setDuration(if (isSheet) 190 else 160).setInterpolator(m3EmphasizedAccel).withEndAction {
             (ov.parent as? ViewGroup)?.removeView(ov)
         }.start()
     }
 
     // ---------------------------------------------------------------- UI 构建
     private fun buildUi(): View {
+        val safeRoot = FrameLayout(this)
+        safeRoot.setBackgroundColor(color(R.color.bg))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            safeRoot.setOnApplyWindowInsetsListener { v, insets ->
+                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                val ime = insets.getInsets(WindowInsets.Type.ime())
+                v.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+                WindowInsets.CONSUMED
+            }
+        }
         val root = FrameLayout(this)
         rootHost = root
         overlay = null
@@ -781,7 +842,8 @@ class MainActivity : Activity() {
         root.addView(listView, FrameLayout.LayoutParams(-1, -1))
         root.addView(chatView, FrameLayout.LayoutParams(-1, -1))
         root.addView(settingsHost, FrameLayout.LayoutParams(-1, -1))
-        return root
+        safeRoot.addView(root, FrameLayout.LayoutParams(-1, -1))
+        return safeRoot
     }
 
     /** 抽屉 / 右侧面板都挂在 rootHost 最上层；showScreen 会清掉旧引用。 */
@@ -791,7 +853,7 @@ class MainActivity : Activity() {
         hideOverlay(instant = true)
         closeDrawer(instant = true)
         closeRightPanel(instant = true)
-        if (s != "chat") { activityOn = false; main.removeCallbacks(activityTick); stopActivityAnim() }
+        if (s != "chat") { activityOn = false; main.removeCallbacks(activityTick); stopActivityAnim(); stopDotAnim() }
         screen = s
         loginView.visibility = if (s == "login") View.VISIBLE else View.GONE
         listView.visibility = if (s == "list") View.VISIBLE else View.GONE
@@ -799,6 +861,7 @@ class MainActivity : Activity() {
         settingsHost.visibility = if (s == "settings") View.VISIBLE else View.GONE
         val target = when (s) { "login" -> loginView; "list" -> listView; "chat" -> chatView; "settings" -> settingsHost; else -> null }
         if (target != null) {
+            target.animate().cancel()
             target.alpha = 0f
             target.translationY = dpf(10f)
             target.animate().alpha(1f).translationY(0f).setDuration(260).setInterpolator(m3EmphasizedDecel).start()
@@ -1079,6 +1142,7 @@ class MainActivity : Activity() {
         modeLabel = closeable(text(modeLabels[0], 13f, color(R.color.muted), medium = true))
         modeBtn.addView(modeLabel)
         modeBtn.addView(icon(R.drawable.ic_chevron_down, 14, color(R.color.muted)), lp(start = 3))
+        addPressScale(modeBtn, 0.94f)
         toolbar.addView(modeBtn, lp(start = 4))
         toolbar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
 
@@ -1129,6 +1193,7 @@ class MainActivity : Activity() {
             d.setBounds(0, 0, dp(13), dp(13))
             tv.setCompoundDrawables(d, null, null, null)
             tv.compoundDrawablePadding = dp(6)
+            addPressScale(tv, 0.94f)
             return tv
         }
         chipFolder = chip(R.drawable.ic_folder, "项目", { openRightPanel("files") })
@@ -1196,7 +1261,8 @@ class MainActivity : Activity() {
         val locBtn = IntArray(2); modeBtn.getLocationInWindow(locBtn)
         val locRoot = IntArray(2); rootHost.getLocationInWindow(locRoot)
         val margin = dp(8)
-        val left = (locBtn[0] - locRoot[0]).coerceIn(margin, maxOf(margin, screenW - menuW - margin))
+        val hostW = if (rootHost.width > 0) rootHost.width else screenW
+        val left = (locBtn[0] - locRoot[0]).coerceIn(margin, maxOf(margin, hostW - menuW - margin))
         val top = maxOf(margin, locBtn[1] - locRoot[1] - card.measuredHeight - dp(6))
         scrim.addView(card, FrameLayout.LayoutParams(menuW, -2, Gravity.TOP or Gravity.START).apply { leftMargin = left; topMargin = top })
         rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
@@ -1571,7 +1637,8 @@ class MainActivity : Activity() {
         val locBtn = IntArray(2); (chipModel ?: chipBranch ?: rootHost).getLocationInWindow(locBtn)
         val locRoot = IntArray(2); rootHost.getLocationInWindow(locRoot)
         val margin = dp(8)
-        val left = (locBtn[0] - locRoot[0]).coerceIn(margin, maxOf(margin, screenW - menuW - margin))
+        val hostW = if (rootHost.width > 0) rootHost.width else screenW
+        val left = (locBtn[0] - locRoot[0]).coerceIn(margin, maxOf(margin, hostW - menuW - margin))
         val top = maxOf(margin, locBtn[1] - locRoot[1] - card.measuredHeight - dp(8))
         scrim.addView(card, FrameLayout.LayoutParams(menuW, -2, Gravity.TOP or Gravity.START).apply { leftMargin = left; topMargin = top })
         rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
@@ -1880,6 +1947,10 @@ class MainActivity : Activity() {
             "context" -> renderContextTab(body)
             "sidechat" -> renderSideChatTab(body)
         }
+        body.animate().cancel()
+        body.alpha = 0.55f
+        body.translationY = dpf(6f)
+        body.animate().alpha(1f).translationY(0f).setDuration(180).setInterpolator(m3EmphasizedDecel).start()
     }
 
     private fun renderActionsTab(body: LinearLayout) {
@@ -2704,13 +2775,24 @@ class MainActivity : Activity() {
                 }
                 head.setOnClickListener {
                     open = !open
-                    sep.visibility = if (open) View.VISIBLE else View.GONE
-                    v.visibility = if (open) View.VISIBLE else View.GONE
+                    v.animate().cancel()
                     if (open) {
+                        sep.visibility = View.VISIBLE
+                        v.visibility = View.VISIBLE
                         if (!v.isTextSelectable) { v.setTextIsSelectable(true); v.isClickable = false }
                         v.text = (v.tag as? StringBuilder)?.toString() ?: ""
+                        v.alpha = 0f
+                        v.translationY = -dpf(4f)
+                        v.animate().alpha(1f).translationY(0f).setDuration(200).setInterpolator(m3EmphasizedDecel).start()
+                    } else if (v.visibility == View.VISIBLE) {
+                        v.animate().alpha(0f).translationY(-dpf(4f)).setDuration(140).setInterpolator(m3EmphasizedAccel).withEndAction {
+                            if (!open) { sep.visibility = View.GONE; v.visibility = View.GONE; v.alpha = 1f; v.translationY = 0f }
+                        }.start()
+                    } else {
+                        sep.visibility = View.GONE
+                        v.visibility = View.GONE
                     }
-                    chev.animate().rotation(if (open) 180f else 0f).setDuration(160).start()
+                    chev.animate().rotation(if (open) 180f else 0f).setDuration(200).setInterpolator(m3Standard).start()
                     scrollBottom()
                 }
                 card.addView(head, lp(width = -1))
@@ -2718,6 +2800,7 @@ class MainActivity : Activity() {
                 card.addView(v, lp(width = -1))
                 endToolGroup()
                 msgContainer().addView(card, lp(top = 6, bottom = 2, width = -1))
+                fadeIn(card, 8f)
                 thinkRow = card
                 thinkText = v
                 v
@@ -2743,6 +2826,7 @@ class MainActivity : Activity() {
                 }
                 endToolGroup()
                 msgContainer().addView(v, lp(top = 10, bottom = 4, width = -1))
+                fadeIn(v, 8f)
                 textBubble = v
                 textRaw.setLength(0)
                 textLastRender = 0L
@@ -2812,6 +2896,7 @@ class MainActivity : Activity() {
             setPadding(dp(8), dp(4), dp(8), dp(4))
         }
         msgContainer().addView(tv, lp(top = 8, bottom = 4, width = -1))
+        fadeIn(tv, 6f)
         scrollBottom()
     }
 
@@ -4037,8 +4122,26 @@ class MainActivity : Activity() {
 
     private fun updateBusyUi(state: String) {
         lastStatus = state
-        val running = state == "busy" || state == "starting"
-        intBtn.visibility = if (running && canInterruptMode) View.VISIBLE else View.GONE
+        // 新建会话时服务端会先发 starting（等待首条消息前 CLI 不会发 init），此时并未生成回复，不应显示停止按钮
+        val showStop = state == "busy" && canInterruptMode
+        intBtn.animate().cancel()
+        if (showStop) {
+            if (intBtn.visibility != View.VISIBLE) {
+                intBtn.visibility = View.VISIBLE
+                intBtn.alpha = 0f
+                intBtn.scaleX = 0.6f; intBtn.scaleY = 0.6f
+                intBtn.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(220).setInterpolator(m3Spring).start()
+            }
+        } else if (intBtn.visibility == View.VISIBLE) {
+            intBtn.animate().alpha(0f).scaleX(0.6f).scaleY(0.6f).setDuration(150).setInterpolator(m3EmphasizedAccel).withEndAction {
+                if (lastStatus != "busy" || !canInterruptMode) {
+                    intBtn.visibility = View.GONE
+                    intBtn.alpha = 1f; intBtn.scaleX = 1f; intBtn.scaleY = 1f
+                }
+            }.start()
+        } else {
+            intBtn.visibility = View.GONE
+        }
     }
 
     /** 在消息顶部维护「加载更早的对话」按钮（支持新版服务端分页和旧版服务端本地分批）。 */
@@ -4173,6 +4276,12 @@ class MainActivity : Activity() {
         activityRow?.visibility = View.GONE
     }
 
+    private fun stopDotAnim() {
+        try { dotAnim?.cancel() } catch (_: Exception) {}
+        dotAnim = null
+        if (::dot.isInitialized) { dot.alpha = 1f; dot.scaleX = 1f; dot.scaleY = 1f }
+    }
+
     private fun updateStatusDot(state: String) {
         val c = when (state) {
             "ready" -> color(R.color.dot_success)
@@ -4180,6 +4289,26 @@ class MainActivity : Activity() {
             else -> color(R.color.extra_muted)
         }
         dot.background = oval(c)
+        if (state == "busy") {
+            if (dotAnim == null) {
+                val aAlpha = android.animation.ObjectAnimator.ofFloat(dot, "alpha", 1f, 0.42f).apply {
+                    duration = 850L; repeatCount = android.animation.ValueAnimator.INFINITE; repeatMode = android.animation.ValueAnimator.REVERSE
+                }
+                val aSx = android.animation.ObjectAnimator.ofFloat(dot, "scaleX", 1f, 1.25f).apply {
+                    duration = 850L; repeatCount = android.animation.ValueAnimator.INFINITE; repeatMode = android.animation.ValueAnimator.REVERSE
+                }
+                val aSy = android.animation.ObjectAnimator.ofFloat(dot, "scaleY", 1f, 1.25f).apply {
+                    duration = 850L; repeatCount = android.animation.ValueAnimator.INFINITE; repeatMode = android.animation.ValueAnimator.REVERSE
+                }
+                dotAnim = android.animation.AnimatorSet().apply {
+                    playTogether(aAlpha, aSx, aSy)
+                    interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+                    start()
+                }
+            }
+        } else {
+            stopDotAnim()
+        }
     }
 
     private fun refreshInputHint() {
@@ -4201,11 +4330,13 @@ class MainActivity : Activity() {
     private fun scrollBottom() {
         if (bulkReplay) return
         // 不要用 fullScroll(FOCUS_DOWN)：它会 focusSearch + requestFocus，主对话来新消息时会把焦点从旁聊输入框抢走；
-        // 这里直接滚到底，不碰焦点。
+        // 这里直接滚到底，不碰焦点。距离较近时平滑滚动，距离很远时直接跳转避免拖慢。
         msgScroll.post {
             val child = msgScroll.getChildAt(0) ?: return@post
             val target = maxOf(0, child.height - msgScroll.height)
-            if (msgScroll.scrollY != target) msgScroll.scrollTo(0, target)
+            val dist = kotlin.math.abs(target - msgScroll.scrollY)
+            if (dist == 0) return@post
+            if (dist < dp(600)) msgScroll.smoothScrollTo(0, target) else msgScroll.scrollTo(0, target)
         }
     }
 
@@ -4257,7 +4388,14 @@ class MainActivity : Activity() {
             activityOn = false
             main.removeCallbacks(activityTick)
             stopActivityAnim()
-            row.visibility = View.GONE
+            if (row.visibility == View.VISIBLE) {
+                row.animate().cancel()
+                row.animate().alpha(0f).translationY(dpf(6f)).setDuration(160).setInterpolator(m3EmphasizedAccel).withEndAction {
+                    if (!activityOn) { row.visibility = View.GONE; row.alpha = 1f; row.translationY = 0f }
+                }.start()
+            } else {
+                row.visibility = View.GONE
+            }
             return
         }
         val kind = ev.optString("kind", "thinking")
@@ -4268,6 +4406,7 @@ class MainActivity : Activity() {
         activityAt = android.os.SystemClock.uptimeMillis()
         activityElapsed?.text = fmtElapsed(base)
         if (row.visibility != View.VISIBLE) {
+            row.animate().cancel()
             row.visibility = View.VISIBLE
             fadeIn(row, 6f)
         }
