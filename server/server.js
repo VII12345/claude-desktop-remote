@@ -2689,6 +2689,9 @@ function resetConversation() {
   busy = false;
   attachMode = 'none';
   childRoot = null;
+  // childContextUsed / childContextWindow / lastTurnModel 只属于上一个子进程的会话；
+  // 切到只读镜像/真同步（桌面端持有的进程）后不能再拿旧子进程的用量当本会话的估算值
+  childContextUsed = null; childContextWindow = null; lastTurnModel = '';
   clearDesktopWait();
   killSideChild();
 }
@@ -3083,25 +3086,41 @@ function readFileInSession(root, cwd, rel) {
   return { type: 'file', ok: true, path: rel, content: buf.toString('utf8'), size: st.size, truncated: false };
 }
 
-/** 从转录文件估算上下文占用（只读/真同步会话拿不到 CLI 的 get_context_usage 时用）：取最后一条 assistant 消息的 usage。 */
+/**
+ * 从转录文件估算上下文占用（只读/真同步会话拿不到 CLI 的 get_context_usage 时用）：
+ * 从文件末尾向前分块回扫，取最近一条非侧链、非零 usage 的 assistant 行（input + cache_read + cache_create）。
+ * 单次读 400KB 不够：长会话一行思考/工具输出就上百 KB，末尾可能只有非 usage 行，找不到就扩大块继续往前。
+ */
 function estimateContextFromTranscript(file) {
   if (!file) return null;
   let st; try { st = fs.statSync(file); } catch { return null; }
-  const len = Math.min(st.size, 400 * 1024);
-  let txt = '';
+  let fd; try { fd = fs.openSync(file, 'r'); } catch { return null; }
   try {
-    const fd = fs.openSync(file, 'r'); const buf = Buffer.alloc(len);
-    try { fs.readSync(fd, buf, 0, len, st.size - len); } finally { fs.closeSync(fd); }
-    txt = buf.toString('utf8');
-  } catch { return null; }
-  let used = null;
-  for (const line of txt.split('\n')) {
-    if (!line.includes('"usage"')) continue;
-    let j; try { j = JSON.parse(line); } catch { continue; }
-    const u = j && j.type === 'assistant' && j.message && j.message.usage;
-    if (u && typeof u.input_tokens === 'number') used = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
-  }
-  return used;
+    let pos = st.size;
+    let chunk = 400 * 1024;
+    while (pos > 0) {
+      const start = Math.max(0, pos - chunk);
+      const len = pos - start;
+      const buf = Buffer.alloc(len);
+      let n = 0; try { n = fs.readSync(fd, buf, 0, len, start); } catch { break; }
+      let txt = buf.toString('utf8', 0, n);
+      // 从中间截断时第一行不完整，丢掉（块按换行对齐后下一轮会完整读到）
+      if (start > 0) { const nl = txt.indexOf('\n'); txt = nl >= 0 ? txt.slice(nl + 1) : ''; }
+      const lines = txt.split('\n');
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i];
+        if (!line.includes('"usage"')) continue;
+        let j; try { j = JSON.parse(line); } catch { continue; }
+        const u = j && !j.isSidechain && j.type === 'assistant' && j.message && j.message.usage;
+        if (!u || typeof u.input_tokens !== 'number') continue;
+        const sum = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0);
+        if (sum > 0) return sum; // 全零 usage 的合成/占位行不算
+      }
+      pos = start;
+      chunk = Math.min(chunk * 4, 16 * 1024 * 1024);
+    }
+  } finally { try { fs.closeSync(fd); } catch {} }
+  return null;
 }
 
 function ledgerFor(sid) {
@@ -3155,12 +3174,14 @@ function buildContextUsageFromCli(data) {
 function estimateContextUsage() {
   const sid = sessionInfo.session_id;
   const file = (mirror && mirror.file) || (attachMode === 'waiting' && wait && wait.file) || (sid ? findTranscript(sid, sessionInfo.cwd || '') : null);
-  let used = childContextUsed;
+  // childContextUsed/childContextWindow 只对 child 模式有意义（本服务自己的子进程在 result 里报）；
+  // 只读镜像/真同步是桌面端的进程，只能从转录估算，不能沿用上一个子进程的残留值
+  let used = attachMode === 'child' ? childContextUsed : null;
   if (used == null && file) used = estimateContextFromTranscript(file);
   if (used == null) used = 0;
   const model = String(sessionInfo.model || lastTurnModel || NEW_SESSION_MODEL);
   const autoMax = autoCompactWindowFor(model);
-  const max = autoMax || childContextWindow || (model.includes('[1m]') ? 1000000 : 500000);
+  const max = autoMax || (attachMode === 'child' ? childContextWindow : null) || (model.includes('[1m]') ? 1000000 : 500000);
   return {
     type: 'context_usage', estimated: true,
     used, max, percent: max ? Math.min(100, Math.round(used / max * 100)) : 0,
