@@ -1439,7 +1439,7 @@ function openSettingsModal() {
         <span class="switch" id="swTool"></span>
       </div>
       <div class="set-row">
-        <div class="sr-txt"><b>显示每轮用时与费用</b><span>在每轮回复末尾显示耗时与费用统计</span></div>
+        <div class="sr-txt"><b>显示每轮用时与 token</b><span>在每轮回复末尾显示耗时与 token 消耗</span></div>
         <span class="switch" id="swMeta"></span>
       </div>
       <div class="set-row">
@@ -1950,7 +1950,9 @@ function renderPanel() {
     }
     if (CTX.ledger) {
       const L = CTX.ledger;
-      h(`<div class="psec">桌面端账本（本会话累计）</div><div class="sub num" style="margin:0 0 8px">花费 $${(L.cost_usd || 0).toFixed(4)} · ${L.turns || 0} 轮 · 输入 ${fmtTokens(L.input)} / 输出 ${fmtTokens(L.output)} / 缓存读 ${fmtTokens(L.cache_read)}</div>`);
+      const totalTok = (L.input || 0) + (L.output || 0) + (L.cache_read || 0) + (L.cache_write || 0);
+      const cw = L.cache_write ? ` / 缓存写 ${fmtTokens(L.cache_write)}` : '';
+      h(`<div class="psec">桌面端账本（本会话累计）</div><div class="sub num" style="margin:0 0 8px">共 ${fmtTokens(totalTok)} tokens · ${L.turns || 0} 轮 · 输入 ${fmtTokens(L.input)} / 输出 ${fmtTokens(L.output)} / 缓存读 ${fmtTokens(L.cache_read)}${cw}</div>`);
       if ((L.tools || []).length) h(`<div style="display:flex;flex-wrap:wrap;gap:6px">${L.tools.slice(0, 8).map(t => `<span class="badge neutral">${esc(t.name)} ×${t.count}</span>`).join('')}</div>`);
     }
     h(`<div class="sub" style="margin-top:12px">${CTX.estimated ? '只读镜像 / 真同步会话拿不到 CLI 的实时统计，这里按转录里最近一次请求的用量估算；Fork 到网页或新建会话后为实时值。' : '数据来自 CLI 的 get_context_usage 控制请求。'}</div>`);
@@ -2578,8 +2580,12 @@ function render(ev, replay) {
     case 'turn_end': {
       endStream(); closeToolGroup();
       const parts = [];
-      if (ev.cost_usd != null) parts.push(`$${ev.cost_usd.toFixed(4)}`);
       if (ev.duration_ms != null) parts.push(`${(ev.duration_ms / 1000).toFixed(1)}s`);
+      if (ev.input_tokens != null || ev.output_tokens != null) {
+        let tok = `输入 ${fmtTokens(ev.input_tokens || 0)} / 输出 ${fmtTokens(ev.output_tokens || 0)}`;
+        if (ev.cache_read_tokens) tok += ` / 缓存读 ${fmtTokens(ev.cache_read_tokens)}`;
+        parts.push(tok);
+      }
       if (ev.is_error) parts.push('错误');
       if (ev.is_error && ev.result) sys('错误: ' + String(ev.result).slice(0, 300), 'err');
       const tm = el('div', 'turnmeta' + (!PREFS.showMeta ? ' hidden-pref' : ''));

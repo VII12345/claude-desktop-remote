@@ -2428,8 +2428,14 @@ class MainActivity : Activity() {
         }
         val ledger = c.optJSONObject("ledger")
         if (ledger != null) {
+            val inTok = ledger.optLong("input", 0)
+            val outTok = ledger.optLong("output", 0)
+            val crTok = ledger.optLong("cache_read", 0)
+            val cwTok = ledger.optLong("cache_write", 0)
+            val totalTok = inTok + outTok + crTok + cwTok
+            val cwText = if (cwTok > 0) " / 缓存写 ${fmtTokens(cwTok)}" else ""
             body.addView(closeable(text("桌面端账本（本会话累计）", 12f, color(R.color.muted), medium = true)), lp(top = 14, bottom = 4))
-            body.addView(closeable(text(String.format("花费 $%.4f  ·  %d 轮  ·  输入 %s / 输出 %s / 缓存读 %s", ledger.optDouble("cost_usd", 0.0), ledger.optInt("turns", 0), fmtTokens(ledger.optLong("input", 0)), fmtTokens(ledger.optLong("output", 0)), fmtTokens(ledger.optLong("cache_read", 0))), 12f, color(R.color.muted))), lp(bottom = 6))
+            body.addView(closeable(text("共 ${fmtTokens(totalTok)} tokens  ·  ${ledger.optInt("turns", 0)} 轮  ·  输入 ${fmtTokens(inTok)} / 输出 ${fmtTokens(outTok)} / 缓存读 ${fmtTokens(crTok)}$cwText", 12f, color(R.color.muted))), lp(bottom = 6))
             val tools = ledger.optJSONArray("tools") ?: JSONArray()
             val fl = FlowLayout(this)
             for (i in 0 until minOf(tools.length(), 8)) {
@@ -3979,8 +3985,18 @@ class MainActivity : Activity() {
         }
         val parts = ArrayList<String>()
         if (!ev.isNull("duration_ms")) parts.add("用时 ${String.format("%.1fs", ev.optDouble("duration_ms") / 1000.0)}")
-        if (!ev.isNull("cost_usd")) parts.add(String.format("\$%.4f", ev.optDouble("cost_usd")))
-        if (ev.isNull("duration_ms") && ev.isNull("cost_usd") && !ev.optBoolean("is_error")) parts.add("本轮结束")
+        val hasTok = !ev.isNull("input_tokens") || !ev.isNull("output_tokens")
+        if (hasTok) {
+            val inTok = ev.optLong("input_tokens", 0)
+            val outTok = ev.optLong("output_tokens", 0)
+            val crTok = ev.optLong("cache_read_tokens", 0)
+            val tokText = buildString {
+                append("输入 ${fmtTokens(inTok)} / 输出 ${fmtTokens(outTok)}")
+                if (crTok > 0) append(" / 缓存读 ${fmtTokens(crTok)}")
+            }
+            parts.add(tokText)
+        }
+        if (parts.isEmpty() && !ev.optBoolean("is_error")) parts.add("本轮结束")
         if (ev.optBoolean("is_error")) {
             parts.add("错误")
             val r = ev.optString("result")
@@ -4600,7 +4616,7 @@ class MainActivity : Activity() {
                 renderSettings()
             }, lp(width = -1))
             card.addView(divider(), lp(top = 2, bottom = 2, width = -1, height = 1))
-            card.addView(toggleRow("显示每轮用时与费用", "回复结束时显示本轮用时、花费与 token 用量", showMeta) { v ->
+            card.addView(toggleRow("显示每轮用时与 token", "回复结束时显示本轮用时与 token 消耗", showMeta) { v ->
                 showMeta = v
                 sp.edit().putBoolean(Prefs.SHOW_META, v).apply()
                 renderSettings()

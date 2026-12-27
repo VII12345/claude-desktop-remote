@@ -1339,6 +1339,29 @@ function emitSessionEvent() {
   });
 }
 
+// 桌面端转录里一轮对话有多条 assistant 行：工具调用的中间响应 + 最终 end_turn；且同一条回复（相同 message.id）
+// 会拆成多行（thinking / text / 多个并行 tool_use）并重复携带同一份 usage。按回合 + message.id 去重累加，
+// 每个 id 取该回复最新的 usage，end_turn 时汇总上报，口径与子进程 result.usage 的整轮用量一致。
+let desktopTurnUsage = null; // Map<message_id, {inTok,outTok,crTok,cwTok}>；无 id 的行各自算一条
+function resetDesktopTurnUsage() { desktopTurnUsage = null; }
+function addDesktopTurnUsage(id, u) {
+  if (!u || typeof u !== 'object') return;
+  const inTok = typeof u.input_tokens === 'number' ? u.input_tokens : 0;
+  const outTok = typeof u.output_tokens === 'number' ? u.output_tokens : 0;
+  const crTok = typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : 0;
+  const cwTok = typeof u.cache_creation_input_tokens === 'number' ? u.cache_creation_input_tokens : 0;
+  if (!(inTok + outTok + crTok + cwTok > 0)) return;
+  if (!desktopTurnUsage) desktopTurnUsage = new Map();
+  const key = id || ('anon:' + desktopTurnUsage.size);
+  const prev = desktopTurnUsage.get(key);
+  desktopTurnUsage.set(key, {
+    inTok: Math.max(prev ? prev.inTok : 0, inTok),
+    outTok: Math.max(prev ? prev.outTok : 0, outTok),
+    crTok: Math.max(prev ? prev.crTok : 0, crTok),
+    cwTok: Math.max(prev ? prev.cwTok : 0, cwTok),
+  });
+}
+
 /** 把桌面端转录的一行转换成手机端事件（可能 0 个或多个）。 */
 function convertDesktopLine(j) {
   const out = [];
@@ -1359,7 +1382,7 @@ function convertDesktopLine(j) {
         if (humanOrigin) {
           const echo = commandEchoText(c);
           const t = echo || stripSystemReminders(c);
-          if (t) out.push({ type: 'user', text: t, msg_id: j.uuid || '', parent_id: j.parentUuid || '' });
+          if (t) { resetDesktopTurnUsage(); out.push({ type: 'user', text: t, msg_id: j.uuid || '', parent_id: j.parentUuid || '' }); }
         }
         break;
       }
@@ -1390,7 +1413,8 @@ function convertDesktopLine(j) {
             humanText += echo || stripSystemReminders(b.text || '');
           }
         }
-        if (humanText.trim()) out.push({ type: 'user', text: humanText.trim(), msg_id: j.uuid || '', parent_id: j.parentUuid || '', att: hasAtt || undefined });
+        if (humanText.trim()) { resetDesktopTurnUsage(); out.push({ type: 'user', text: humanText.trim(), msg_id: j.uuid || '', parent_id: j.parentUuid || '', att: hasAtt || undefined }); }
+        else if (humanOrigin && hasAtt) resetDesktopTurnUsage();
       }
       break;
     }
@@ -1412,7 +1436,22 @@ function convertDesktopLine(j) {
           }
         }
       }
-      if (m.stop_reason === 'end_turn') out.push({ type: 'turn_end', is_error: false, cost_usd: null, duration_ms: null });
+      addDesktopTurnUsage(m.id, m.usage);
+      if (m.stop_reason === 'end_turn') {
+        const acc = { inTok: 0, outTok: 0, crTok: 0, cwTok: 0 };
+        if (desktopTurnUsage) for (const v of desktopTurnUsage.values()) {
+          acc.inTok += v.inTok; acc.outTok += v.outTok; acc.crTok += v.crTok; acc.cwTok += v.cwTok;
+        }
+        const has = !!desktopTurnUsage && desktopTurnUsage.size > 0;
+        desktopTurnUsage = null;
+        out.push({
+          type: 'turn_end', is_error: false, duration_ms: null,
+          input_tokens: has ? acc.inTok : null,
+          output_tokens: has ? acc.outTok : null,
+          cache_read_tokens: has ? acc.crTok : null,
+          cache_write_tokens: has ? acc.cwTok : null,
+        });
+      }
       if (m.model && m.model !== '<synthetic>' && m.model !== sessionInfo.model) {
         sessionInfo.model = m.model;
         out.push({ type: 'session', session_id: sessionInfo.session_id, cwd: sessionInfo.cwd, model: m.model, name: sessionInfo.name, permission_mode: sessionInfo.permission_mode, env: sessionInfo.env || '' });
@@ -1439,7 +1478,7 @@ function convertDesktopLine(j) {
             }
           }
           text = text.trim();
-          if (text || att) out.push({ type: 'user', text, peer: kind !== 'human', msg_id: j.uuid || '', parent_id: j.parentUuid || '', source_id: a.source_uuid || '', att: att || undefined });
+          if (text || att) { resetDesktopTurnUsage(); out.push({ type: 'user', text, peer: kind !== 'human', msg_id: j.uuid || '', parent_id: j.parentUuid || '', source_id: a.source_uuid || '', att: att || undefined }); }
         }
       }
       break;
@@ -1471,6 +1510,7 @@ function noteUserEvent(ev) {
 
 /** 把转录文件整段回放进 transcript（旧实现，保留备用：线性回放整棵树）。 */
 function loadHistoryFromTranscript(file) {
+  resetDesktopTurnUsage();
   let txt;
   try { txt = fs.readFileSync(file, 'utf8'); } catch { return; }
   for (const line of txt.split('\n')) {
@@ -1537,6 +1577,7 @@ function ancestryWithSiblings(lines, map, leaf) {
 }
 /** 历史会话（child 续接 / 桌面 fork 副本）：按祖先链回放完整对话（主链 + 并行兄弟 + 被引用的结果）。 */
 function loadHistoryByAncestry(file) {
+  resetDesktopTurnUsage();
   const ti = transcriptIndex(file);
   if (!ti) return 0;
   const keep = ancestryWithSiblings(ti.lines, ti.map, ti.leaf);
@@ -1669,6 +1710,7 @@ function resolveAnchor(file, msgId) {
 
 /** 把转录文件里「切点及它的祖先链」按文件顺序回放进 transcript（等同于 CLI --resume-session-at 拷出的前缀）。 */
 function loadHistoryAtCut(file, cut) {
+  resetDesktopTurnUsage();
   if (!cut) return 0;
   const ti = transcriptIndex(file);
   if (!ti || !ti.map.has(cut)) return 0;
@@ -1734,6 +1776,7 @@ function applyTranscriptLine(j, silent) {
 }
 /** 从转录文件按祖先链重建 mirror 的 transcript 与活动状态（每次 rebuild 前先清空；只包含当前分支）。 */
 function rebuildMirrorHistory(m) {
+  resetDesktopTurnUsage();
   const ti = transcriptIndex(m.file);
   if (!ti) return false;
   clearTranscript(); activityClear(true);
@@ -2969,14 +3012,22 @@ function onCliMessage(m) {
       const lastUsage = m.modelUsage && typeof m.modelUsage === 'object' ? Object.values(m.modelUsage)[0] : null;
       const win = lastUsage && typeof lastUsage.contextWindow === 'number' ? lastUsage.contextWindow : null;
       if (typeof win === 'number' && win > 0) childContextWindow = win;
-      const used = m.usage && typeof m.usage.input_tokens === 'number' ? (m.usage.input_tokens + (m.usage.cache_read_input_tokens || 0) + (m.usage.cache_creation_input_tokens || 0)) : null;
+      const u = m.usage && typeof m.usage === 'object' ? m.usage : null;
+      const inTok = u && typeof u.input_tokens === 'number' ? u.input_tokens : null;
+      const outTok = u && typeof u.output_tokens === 'number' ? u.output_tokens : null;
+      const cacheReadTok = u && typeof u.cache_read_input_tokens === 'number' ? u.cache_read_input_tokens : null;
+      const cacheWriteTok = u && typeof u.cache_creation_input_tokens === 'number' ? u.cache_creation_input_tokens : null;
+      const used = inTok != null ? (inTok + (cacheReadTok || 0) + (cacheWriteTok || 0)) : null;
       if (used != null) childContextUsed = used;
       broadcast({
         type: 'turn_end',
         is_error: !!m.is_error,
         subtype: m.subtype || '',
         result: typeof m.result === 'string' ? m.result.slice(0, 4000) : '',
-        cost_usd: typeof m.total_cost_usd === 'number' ? m.total_cost_usd : null,
+        input_tokens: inTok,
+        output_tokens: outTok,
+        cache_read_tokens: cacheReadTok,
+        cache_write_tokens: cacheWriteTok,
         duration_ms: typeof m.duration_ms === 'number' ? m.duration_ms : null,
         num_turns: typeof m.num_turns === 'number' ? m.num_turns : null,
         context_used: used, context_window: win,
@@ -3108,6 +3159,7 @@ function resetConversation() {
   pendingControl.clear();
   pendingAttach = null; // 任何切换都会作废尚未生效的分支派生
   busy = false;
+  resetDesktopTurnUsage();
   attachMode = 'none';
   childRoot = null;
   // childContextUsed / childContextWindow / lastTurnModel 只属于上一个子进程的会话；
