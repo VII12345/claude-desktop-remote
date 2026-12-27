@@ -114,6 +114,7 @@ class MainActivity : Activity() {
     private var showArchived = false
     private var listFilter = ""
     private var drawerFilter = ""
+    private var chatLoadingView: LinearLayout? = null
 
     // 斜杠命令（/）自动补全：会话 attached/session 里下发的命令表；slashEnabled = 当前会话由手机子进程控制（会执行 / 命令）
     private var slashCommands: List<Pair<String, String>> = emptyList()
@@ -1122,7 +1123,8 @@ class MainActivity : Activity() {
         col.addView(headerWrap, LinearLayout.LayoutParams(-1, dp(60)))
         col.addView(divider(), lp(width = -1, height = 1))
 
-        // 消息区
+        // 消息区 + 居中加载动画遮罩
+        val msgArea = FrameLayout(this)
         msgScroll = tidyScroll(ScrollView(this).apply { isFillViewport = true })
         val frame = FrameLayout(this)
         msgBox = LinearLayout(this).apply {
@@ -1131,7 +1133,24 @@ class MainActivity : Activity() {
         }
         frame.addView(msgBox, fplp(chatW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 0))
         msgScroll.addView(frame, ViewGroup.LayoutParams(-1, -2))
-        col.addView(msgScroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        msgArea.addView(msgScroll, FrameLayout.LayoutParams(-1, -1))
+        val loadingBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(20), dp(24), dp(20))
+            background = rounded(color(R.color.panel), 16, dp(1), color(R.color.border))
+            elevation = dpf(2f)
+            visibility = View.GONE
+        }
+        val spinner = android.widget.ProgressBar(this).apply {
+            isIndeterminate = true
+            indeterminateTintList = ColorStateList.valueOf(color(R.color.accent_bright))
+        }
+        loadingBox.addView(spinner, lp(width = 32, height = 32))
+        loadingBox.addView(text("正在加载对话…", 13f, color(R.color.muted), medium = true), lp(top = 10))
+        chatLoadingView = loadingBox
+        msgArea.addView(loadingBox, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        col.addView(msgArea, LinearLayout.LayoutParams(-1, 0, 1f))
 
         // 底部：活动状态行（正在做什么 + 已用时）+ 只读提示（设置里开启时才显示）+ 附件预览 + 胶囊输入框 + 底部 chips
         val footerWrap = FrameLayout(this)
@@ -1476,6 +1495,36 @@ class MainActivity : Activity() {
         val panel = scrim.getChildAt(0)
         panel?.animate()?.translationX(-dpf(340f))?.setDuration(220)?.setInterpolator(m3EmphasizedAccel)?.start()
         scrim.animate().alpha(0f).setDuration(220).setInterpolator(m3EmphasizedAccel).withEndAction { (scrim.parent as? ViewGroup)?.removeView(scrim) }.start()
+    }
+
+    private fun showChatLoading(title: String = "") {
+        showScreen("chat")
+        if (::titleText.isInitialized) titleText.text = title.ifEmpty { "加载中…" }
+        if (::meta.isInitialized) meta.text = "正在加载对话…"
+        clearMessages()
+        val lv = chatLoadingView ?: return
+        lv.animate().cancel()
+        lv.alpha = 0f
+        lv.visibility = View.VISIBLE
+        lv.animate().alpha(1f).setDuration(160).setInterpolator(m3Standard).start()
+    }
+
+    private fun hideChatLoading() {
+        val lv = chatLoadingView ?: return
+        lv.animate().cancel()
+        if (lv.visibility == View.VISIBLE) {
+            lv.animate().alpha(0f).setDuration(140).setInterpolator(m3Standard).withEndAction {
+                lv.visibility = View.GONE
+                lv.alpha = 1f
+            }.start()
+        } else {
+            lv.visibility = View.GONE
+        }
+    }
+
+    private fun cancelChatLoading() {
+        hideChatLoading()
+        if (::meta.isInitialized && meta.text.toString() == "正在加载对话…") meta.text = ""
     }
 
     private fun renderDrawer() {
@@ -2590,6 +2639,7 @@ class MainActivity : Activity() {
     }
 
     private fun onDisconnected(msg: String) {
+        cancelChatLoading()
         val wasAuthed = authed
         authed = false
         connectBtn.isEnabled = true
@@ -2949,6 +2999,7 @@ class MainActivity : Activity() {
                 }
                 if (isResume) {
                     pendingFullHistoryClear = false
+                    hideChatLoading()
                     if (!ev.optBoolean("has_delta", false)) {
                         val ls = ev.optLong("last_seq", 0L)
                         if (ls > lastEventSeq) lastEventSeq = ls
@@ -3007,6 +3058,7 @@ class MainActivity : Activity() {
                 send(JSONObject().put("type", "get_git"))
                 send(JSONObject().put("type", "get_context_usage"))
             }
+            "attach_failed" -> cancelChatLoading()
             "auth_failed" -> {
                 wantConnected = false
                 ws?.close(4003, "bad token")
@@ -3054,6 +3106,7 @@ class MainActivity : Activity() {
                     clearStreaming()
                     endToolGroup()
                 } finally { bulkReplay = false }
+                hideChatLoading()
                 updateLoadMoreBanner()
                 if (all.size > start) scrollBottom()
             }
@@ -4120,7 +4173,15 @@ class MainActivity : Activity() {
             isClickable = true; isFocusable = true
             setOnClickListener {
                 if (drawerScrim != null) closeDrawer(instant = true)
-                send(JSONObject().put("type", "attach_session").put("session_id", sid))
+                val needLoading = sid != activeSid || screen != "chat"
+                if (needLoading) {
+                    val nm = it.optString("name").ifEmpty { "会话 " + sid.take(8) }
+                    showChatLoading(nm)
+                }
+                if (!send(JSONObject().put("type", "attach_session").put("session_id", sid)) && needLoading) {
+                    cancelChatLoading()
+                    android.widget.Toast.makeText(this, "连接已断开，请稍后重试", android.widget.Toast.LENGTH_SHORT).show()
+                }
             }
         }
         // 父行左侧的展开箭头（有 fork 子行才显示）
@@ -4291,7 +4352,11 @@ class MainActivity : Activity() {
             setOnClickListener {
                 val cwd = edit.text.toString().trim()
                 hideOverlay()
-                send(JSONObject().put("type", "new_session").put("cwd", cwd).put("effort", defaultEffort).put("model", defaultModel))
+                showChatLoading("新建对话")
+                if (!send(JSONObject().put("type", "new_session").put("cwd", cwd).put("effort", defaultEffort).put("model", defaultModel))) {
+                    cancelChatLoading()
+                    android.widget.Toast.makeText(this, "连接已断开，请稍后重试", android.widget.Toast.LENGTH_SHORT).show()
+                }
             }
         }
         actions.addView(cancel, lp(height = 38, width = -2))

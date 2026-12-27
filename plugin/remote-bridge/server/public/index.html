@@ -389,6 +389,10 @@ try {
 
   /* ==================== 对话区域 ==================== */
   #chatWrap { flex: 1; min-height: 0; position: relative; display: flex; flex-direction: column; }
+  #chatLoading { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; background: var(--bg); color: var(--muted); font-size: 13.5px; z-index: 6; animation: fadeIn .16s ease; }
+  #chatLoading.hidden { display: none; }
+  .spin-ring { width: 28px; height: 28px; border-radius: 50%; border: 2.5px solid var(--border); border-top-color: var(--accent-bright); animation: spin .75s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
   #msgs { flex: 1; overflow-y: auto; padding: 14px 18px 28px; display: flex; flex-direction: column; }
 
   /* 回到底部浮动按钮 */
@@ -1045,6 +1049,7 @@ try {
     </header>
     <div id="chatWrap">
       <div id="msgs"></div>
+      <div id="chatLoading" class="hidden"><div class="spin-ring"></div><span>正在加载对话…</span></div>
       <button id="scrollDownBtn" class="hidden" type="button"><svg class="i"><use href="#i-down"/></svg><span>回到底部</span></button>
     </div>
     <div id="composer">
@@ -1309,6 +1314,20 @@ document.addEventListener('click', e => {
 
 function sendObj(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
 function show(view) { for (const id of ['#login', '#listView', '#chatView']) $(id).classList.toggle('hidden', id !== view); }
+function setChatLoading(on, title) {
+  const el = $('#chatLoading');
+  if (on) {
+    show('#chatView');
+    if (title) $('#title').textContent = title;
+    $('#meta').textContent = '正在加载对话…';
+    endStream(); toolEls.clear(); lastToolKey = ''; toolGroup = null;
+    $('#msgs').textContent = ''; perms.clear(); nearBottom = true;
+    if (el) el.classList.remove('hidden');
+  } else if (el) {
+    el.classList.add('hidden');
+    if ($('#meta').textContent === '正在加载对话…') $('#meta').textContent = '';
+  }
+}
 function setStatus(state) {
   const busy = state === 'busy' || state === 'starting';
   $('#dot').className = 'dot ' + (busy ? 'busy' : state === 'ready' ? 'on' : '');
@@ -1635,7 +1654,15 @@ function sessionRow(it, opt) {
   const more = el('div', 'more'); more.innerHTML = ic('more'); more.title = '更多操作';
   more.onclick = e => { e.stopPropagation(); showSessionMenu(it, more); };
   row.appendChild(more);
-  row.onclick = () => { closeDrawer(); sendObj({ type: 'attach_session', session_id: it.session_id }); };
+  row.onclick = () => {
+    closeDrawer();
+    const loading = it.session_id !== activeSid || $('#chatView').classList.contains('hidden');
+    if (loading) {
+      if (!ws || ws.readyState !== 1) { toast('连接已断开，请稍后重试'); return; }
+      setChatLoading(true, it.name || it.session_id.slice(0, 8));
+    }
+    sendObj({ type: 'attach_session', session_id: it.session_id });
+  };
   return row;
 }
 function renderSessionDirs(box, dirs) {
@@ -1780,7 +1807,12 @@ function showNewSessionModal() {
   };
   fill(); if (!S.projects.length) sendObj({ type: 'list_projects' });
   w.querySelector('#nsCancel').onclick = () => w.remove();
-  w.querySelector('#nsOk').onclick = () => { const cwd = inp.value.trim(); w.remove(); sendObj({ type: 'new_session', cwd, model: S.defaultModel || '', effort: S.defaultEffort || '' }); };
+  w.querySelector('#nsOk').onclick = () => {
+    const cwd = inp.value.trim();
+    if (!ws || ws.readyState !== 1) { toast('连接已断开，请稍后重试'); return; }
+    w.remove(); setChatLoading(true, '新建对话');
+    sendObj({ type: 'new_session', cwd, model: S.defaultModel || '', effort: S.defaultEffort || '' });
+  };
 }
 
 /* ==================== 抽屉 / 右侧面板 ==================== */
@@ -2285,6 +2317,7 @@ function applyAttached(ev) {
   hideSlashPanel();
   if (isResume) {
     pendingFullClear = false;
+    setChatLoading(false);
     if (!ev.has_delta && Number(ev.last_seq) > lastEventSeq) lastEventSeq = Number(ev.last_seq);
   } else if (sameSid && hasMsgs) {
     pendingFullClear = true;
@@ -2417,6 +2450,7 @@ function render(ev, replay) {
       }
       lastEventSeq = maxSeq;
       endStream(); closeToolGroup();
+      setChatLoading(false);
       setWebLoadMore(!!ev.has_more, ev.before_seq || 0, ev.remaining || 0);
       scroll(true);
       break;
@@ -2579,6 +2613,7 @@ function render(ev, replay) {
       break;
     }
     case 'activity': updateActivity(ev); break;
+    case 'attach_failed': setChatLoading(false); break;
     case 'notice': sys(ev.text); break;
     case 'auth_failed':
       manualClose = true; clearTimeout(reconnTimer);
@@ -2620,6 +2655,7 @@ function connect(isAuto) {
   };
   ws.onmessage = (e) => { let m; try { m = JSON.parse(e.data); } catch { return; } if (m.type === 'auth_failed') { render(m); ws.close(); return; } render(m); };
   ws.onclose = () => {
+    setChatLoading(false);
     setStatus('');
     if (!manualClose && authedOnce) scheduleReconnect();
   };

@@ -3368,9 +3368,15 @@ function reconcileDesktopForkLinks() {
   return patched;
 }
 
+/** 附会话 / 新建会话被拒绝：通知客户端收起加载遮罩并展示原因（否则遮罩会一直停在“正在加载对话…”）。 */
+function failAttach(text) {
+  broadcast({ type: 'attach_failed' }, { store: false });
+  broadcast({ type: 'notice', text }, { store: false });
+}
+
 /** 手机端打开某个会话。live 桌面会话 → 只读镜像；fork=true → 派生副本由手机控制；历史会话 → 直接续接。 */
 function attachSession(sid, fork, opts = {}, ws = null, resumeReq = null) {
-  if (!sid) return;
+  if (!sid) { failAttach('会话 ID 为空，无法打开'); return; }
   // 桌面端 Rewind / Fork 之后旧 cli id 会被换掉（记在记录的 priorCliSessionIds / rewindEdges 里）：
   // 点的是旧 id 时自动跳到该桌面会话现在正在用的 cli 会话
   try {
@@ -3395,13 +3401,13 @@ function attachSession(sid, fork, opts = {}, ws = null, resumeReq = null) {
   const pendNow = !desktopLive ? pendingRewindOf(recOwn, liveNow) : null;
   if (pendNow && recOwn) {
     const dmp = desktopMetaFor(sid);
-    if (dmp && dmp.deleted) { broadcast({ type: 'notice', text: '该会话已被删除' }, { store: false }); return; }
+    if (dmp && dmp.deleted) { failAttach('该会话已被删除'); return; }
     if (fork) {
       // 等待窗口里点「Fork 副本 / 在手机续接（副本）」：从桌面端回退后的位置（切点）派生一个由手机控制的副本
       const cwd = recOwn.cwd || recOwn.originCwd || CWD;
       const root = findRootForCwd(cwd) || (pendNow.file ? rootOfFile(pendNow.file) : null) || winRoot();
-      if (!pendNow.file || !fs.existsSync(pendNow.file)) { broadcast({ type: 'notice', text: '找不到这条会话的回退切点转录，暂时无法派生副本' }, { store: false }); return; }
-      if (!cwdExistsIn(root, cwd)) { broadcast({ type: 'notice', text: '会话目录不存在，无法打开: ' + cwd }, { store: false }); return; }
+      if (!pendNow.file || !fs.existsSync(pendNow.file)) { failAttach('找不到这条会话的回退切点转录，暂时无法派生副本'); return; }
+      if (!cwdExistsIn(root, cwd)) { failAttach('会话目录不存在，无法打开: ' + cwd); return; }
       branchToChild({
         mode: 'waiting', sid: pendNow.leaf, resumeSid: pendNow.parent || recOwn.cli || pendNow.leaf, file: pendNow.file, root, cwd,
         model: opts.model || recOwn.model || '', name: recOwn.title || '', permissionMode: recOwn.permissionMode || PERMISSION_MODE,
@@ -3426,7 +3432,7 @@ function attachSession(sid, fork, opts = {}, ws = null, resumeReq = null) {
     const cwd = bi.cwd || CWD;
     const ownFile = findTranscriptInRoot(root, sid, cwd) || findTranscript(sid, cwd);
     const srcFile = bi.file && fs.existsSync(bi.file) ? bi.file : '';
-    if (!ownFile && !srcFile && bi.kind !== 'new') { broadcast({ type: 'notice', text: '这个手机分支的来源转录已不存在，无法恢复' }, { store: false }); return; }
+    if (!ownFile && !srcFile && bi.kind !== 'new') { failAttach('这个手机分支的来源转录已不存在，无法恢复'); return; }
     detachCurrent(); resetConversation();
     attachMode = 'child';
     childRoot = root;
@@ -3456,7 +3462,7 @@ function attachSession(sid, fork, opts = {}, ws = null, resumeReq = null) {
   }
 
   const dm = desktopMetaFor(sid);
-  if (dm && dm.deleted) { broadcast({ type: 'notice', text: '该会话已被删除' }, { store: false }); return; }
+  if (dm && dm.deleted) { failAttach('该会话已被删除'); return; }
   let histFile = (live && live._root && findTranscriptInRoot(live._root, sid, live.cwd)) || findTranscript(sid, live ? live.cwd : '');
   let meta = { cwd: live ? live.cwd : '', name: live ? (live.name || '') : '', model: null, firstPrompt: '' };
   if (histFile) {
@@ -3468,7 +3474,7 @@ function attachSession(sid, fork, opts = {}, ws = null, resumeReq = null) {
 
   if (live && !fork) {
     detachCurrent(); resetConversation();
-    if (!startMirror(live)) { broadcast({ type: 'notice', text: '找不到该会话的转录文件' }, { store: false }); broadcast(sessionsPayload(), { store: false }); return; }
+    if (!startMirror(live)) { failAttach('找不到该会话的转录文件'); broadcast(sessionsPayload(), { store: false }); return; }
     log('客户端打开会话（只读镜像）:', live.name || sid);
     broadcastAttached();
     return;
@@ -3478,7 +3484,7 @@ function attachSession(sid, fork, opts = {}, ws = null, resumeReq = null) {
   const cwd = meta.cwd || CWD;
   // 会话属于哪个根：先看运行中的进程，再看 cwd 是不是 WSL 里的 Linux 路径，最后看转录文件在哪
   const root = (live && live._root) || findRootForCwd(cwd) || (histFile && rootOfFile(histFile)) || winRoot();
-  if (!cwdExistsIn(root, cwd)) { broadcast({ type: 'notice', text: '会话目录不存在，无法打开: ' + cwd }, { store: false }); return; }
+  if (!cwdExistsIn(root, cwd)) { failAttach('会话目录不存在，无法打开: ' + cwd); return; }
   // 同一会话在别的根（如本机 ssh 存根）也有转录时，回放改用所选根里的那份
   if (!histFile || !histFile.startsWith(root.claude)) {
     const p = findTranscriptInRoot(root, sid, cwd);
@@ -3531,7 +3537,7 @@ function startNewSession(cwdArg, opts = {}) {
   // Linux 风格的路径（/home/...）表示在 WSL 里新建会话；Windows 路径按本机处理
   const root = raw.startsWith('/') ? findRootForCwd(raw) : winRoot();
   const cwd = raw.startsWith('/') ? raw : path.resolve(raw || CWD || os.homedir());
-  if (!root || !cwdExistsIn(root, cwd)) { broadcast({ type: 'notice', text: '目录不存在: ' + cwd }, { store: false }); return; }
+  if (!root || !cwdExistsIn(root, cwd)) { failAttach('目录不存在: ' + cwd); return; }
   const wslEnv = root.kind === 'wsl' ? ('WSL · ' + root.distro) : '';
   const model = opts.model || NEW_SESSION_MODEL;
   const effort = opts.effort || modelsInfo().default_effort;
