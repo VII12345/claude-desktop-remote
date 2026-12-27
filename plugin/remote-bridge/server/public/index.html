@@ -1682,7 +1682,8 @@ function renderInto(box, collapsedSet, redraw, query, opts) {
   const items = filterItems(all, query);
   if (!items.length) {
     const e = el('div', ''); e.id = 'empty';
-    e.innerHTML = `<div class="empty-ic">${ic(query ? 'search' : 'chat')}</div><div>${query ? '没有匹配的会话' : '还没有会话记录'}</div>`;
+    const loading = !sessionsLoaded && !query;
+    e.innerHTML = `<div class="empty-ic">${ic(query ? 'search' : 'chat')}</div><div>${query ? '没有匹配的会话' : loading ? '加载中…' : '还没有会话记录'}</div>`;
     box.appendChild(e); return;
   }
   const forceOpen = !!String(query || '').trim();

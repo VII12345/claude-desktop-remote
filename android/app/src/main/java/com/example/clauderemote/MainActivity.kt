@@ -615,9 +615,8 @@ class MainActivity : Activity() {
         pendingOpenSid = sid
         initialAutoOpenPending = false
         if (authed) {
-            val target = pendingOpenSid
-            pendingOpenSid = ""
-            send(JSONObject().put("type", "attach_session").put("session_id", target))
+            // 发送失败时保留 pendingOpenSid，等重连 hello 后再补发 attach
+            if (send(JSONObject().put("type", "attach_session").put("session_id", sid))) pendingOpenSid = ""
         } else if (!wantConnected && urlEdit.text.isNotEmpty() && tokenEdit.text.isNotEmpty()) {
             startConnect()
         }
@@ -1482,7 +1481,7 @@ class MainActivity : Activity() {
         box.removeAllViews()
         val items = lastSessionsItems
         if (items == null || items.length() == 0) {
-            box.addView(text("没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
+            box.addView(text(if (items == null) "加载中…" else "没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
             return
         }
         // 过滤掉已归档对话，仅按分组归类活跃/历史对话
@@ -3978,7 +3977,7 @@ class MainActivity : Activity() {
         sessionsBox.removeAllViews()
         if (items == null) {
             if (lastSessionDirs != null && lastSessionDirs!!.length() > 0) { renderSessionDirs(lastSessionDirs); return }
-            sessionsBox.addView(text("没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
+            sessionsBox.addView(text("加载中…", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
             return
         }
         if (items.length() == 0) {
