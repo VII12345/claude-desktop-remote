@@ -1673,7 +1673,8 @@ function renderInto(box, collapsedSet, redraw, query, opts) {
   const defaultCollapsed = !!(opts && opts.defaultCollapsed);
   const expandedSet = opts && opts.expandedSet;
   const dirsOnly = !!(opts && opts.dirsOnly);
-  const includeArchived = opts && opts.includeArchived !== undefined ? !!opts.includeArchived : showArchived;
+  const hasQuery = !!String(query || '').trim();
+  const includeArchived = hasQuery || (opts && opts.includeArchived !== undefined ? !!opts.includeArchived : showArchived);
   if (!sessionsLoaded && !defaultCollapsed && S.dirs.length) {
     renderSessionDirs(box, S.dirs);
     return;
@@ -1686,7 +1687,7 @@ function renderInto(box, collapsedSet, redraw, query, opts) {
     e.innerHTML = `<div class="empty-ic">${ic(query ? 'search' : 'chat')}</div><div>${query ? '没有匹配的会话' : loading ? '加载中…' : '还没有会话记录'}</div>`;
     box.appendChild(e); return;
   }
-  const forceOpen = !!String(query || '').trim();
+  const forceOpen = hasQuery;
   for (const g of buildGroups(items, includeArchived)) {
     const isC = !forceOpen && (defaultCollapsed ? !expandedSet.has(g.key) : collapsedSet.has(g.key));
     const h = el('div', 'group' + (isC ? ' collapsed' : ''));

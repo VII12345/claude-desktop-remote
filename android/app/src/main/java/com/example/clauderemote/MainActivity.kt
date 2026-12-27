@@ -112,6 +112,8 @@ class MainActivity : Activity() {
     private var listCollapsed = HashSet<String>()
     private var rowCollapsed = HashSet<String>()   // fork 父行展开状态（key = "k:" + sid；不在集合里 = 展开）
     private var showArchived = false
+    private var listFilter = ""
+    private var drawerFilter = ""
 
     // 斜杠命令（/）自动补全：会话 attached/session 里下发的命令表；slashEnabled = 当前会话由手机子进程控制（会执行 / 命令）
     private var slashCommands: List<Pair<String, String>> = emptyList()
@@ -1060,6 +1062,10 @@ class MainActivity : Activity() {
         col.addView(headerWrap, LinearLayout.LayoutParams(-1, dp(60)))
         col.addView(divider(), lp(width = -1, height = 1))
 
+        val searchWrap = FrameLayout(this)
+        searchWrap.addView(buildSearchBox("搜索会话名称、项目或环境…", listFilter) { q -> listFilter = q; renderSessions(lastSessionsItems) }, fplp(listW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 8, bottom = 4, start = 10, end = 10))
+        col.addView(searchWrap, LinearLayout.LayoutParams(-1, -2))
+
         val scroll = tidyScroll(ScrollView(this).apply { isFillViewport = true })
         val frame = FrameLayout(this)
         sessionsBox = LinearLayout(this).apply {
@@ -1432,6 +1438,7 @@ class MainActivity : Activity() {
         head.addView(iconBtn(R.drawable.ic_x, color(R.color.muted), size = 36, iconSize = 18) { closeDrawer() })
         panel.addView(head, LinearLayout.LayoutParams(-1, -2))
         panel.addView(divider(), lp(width = -1, height = 1))
+        panel.addView(buildSearchBox("搜索对话（含已归档）…", drawerFilter, compact = true) { q -> drawerFilter = q; renderDrawer() }, lp(start = 4, end = 4, top = 8, bottom = 4, width = -1))
         val sv = tidyScroll(ScrollView(this).apply { isFillViewport = true })
         drawerSessions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(6), 0, dp(14)) }
         sv.addView(drawerSessions, ViewGroup.LayoutParams(-1, -2))
@@ -1464,7 +1471,7 @@ class MainActivity : Activity() {
 
     private fun closeDrawer(instant: Boolean = false) {
         val scrim = drawerScrim ?: return
-        drawerScrim = null; drawerBox = null; drawerSessions = null
+        drawerScrim = null; drawerBox = null; drawerSessions = null; drawerFilter = ""
         if (instant) { (scrim.parent as? ViewGroup)?.removeView(scrim); return }
         val panel = scrim.getChildAt(0)
         panel?.animate()?.translationX(-dpf(340f))?.setDuration(220)?.setInterpolator(m3EmphasizedAccel)?.start()
@@ -1476,7 +1483,55 @@ class MainActivity : Activity() {
         renderGroupedSessions(box, drawerExpanded, inDrawer = true)
     }
 
-    /** 把未归档会话按桌面端分组渲染到对话记录抽屉（默认全部折叠，不加载已归档对话）。 */
+    private fun filterSessions(list: List<JSONObject>, query: String): List<JSONObject> {
+        val kw = query.trim().lowercase()
+        if (kw.isEmpty()) return list
+        return list.filter {
+            it.optString("name").lowercase().contains(kw) ||
+            it.optString("project").lowercase().contains(kw) ||
+            it.optString("cwd").lowercase().contains(kw) ||
+            it.optString("env").lowercase().contains(kw)
+        }
+    }
+
+    private fun buildSearchBox(hint: String, initial: String, compact: Boolean = false, onQuery: (String) -> Unit): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = rounded(color(R.color.surface2), if (compact) 10 else 12, dp(1), color(R.color.border))
+            setPadding(dp(10), dp(if (compact) 4 else 6), dp(6), dp(if (compact) 4 else 6))
+        }
+        box.addView(icon(R.drawable.ic_search, if (compact) 15 else 16, color(R.color.extra_muted)), lp(end = 8, width = if (compact) 15 else 16, height = if (compact) 15 else 16))
+        val et = EditText(this).apply {
+            this.hint = hint
+            setText(initial)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (compact) 13f else 13.5f)
+            setTextColor(color(R.color.text))
+            setHintTextColor(color(R.color.extra_muted))
+            background = null
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        val clearBtn = iconBtn(R.drawable.ic_x, color(R.color.muted), size = if (compact) 26 else 28, iconSize = 14) { et.setText("") }.apply {
+            visibility = if (initial.isNotEmpty()) View.VISIBLE else View.GONE
+        }
+        et.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                val q = s?.toString() ?: ""
+                clearBtn.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
+                onQuery(q)
+            }
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
+        box.addView(et, LinearLayout.LayoutParams(0, -2, 1f))
+        box.addView(clearBtn)
+        return box
+    }
+
+    /** 把会话按桌面端分组渲染到对话记录抽屉（默认全部折叠、不加载已归档；搜索时包含已归档并自动展开）。 */
     private fun renderGroupedSessions(box: LinearLayout, expanded: HashSet<String>, inDrawer: Boolean) {
         box.removeAllViews()
         val items = lastSessionsItems
@@ -1484,29 +1539,33 @@ class MainActivity : Activity() {
             box.addView(text(if (items == null) "加载中…" else "没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
             return
         }
-        // 过滤掉已归档对话，仅按分组归类活跃/历史对话
-        val all = ArrayList<JSONObject>()
+        val query = if (inDrawer) drawerFilter else listFilter
+        val hasQuery = query.trim().isNotEmpty()
+        // 默认过滤掉已归档对话；搜索时纳入已归档以便搜出历史归档会话
+        val raw = ArrayList<JSONObject>()
         for (i in 0 until items.length()) {
             val obj = items.getJSONObject(i)
-            if (!obj.optBoolean("archived")) all.add(obj)
+            if (hasQuery || !obj.optBoolean("archived")) raw.add(obj)
         }
+        val all = filterSessions(raw, query)
         if (all.isEmpty()) {
-            box.addView(text("没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
+            box.addView(text(if (hasQuery) "没有匹配的会话" else "没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
             return
         }
-        val pinned = all.filter { it.optBoolean("pinned") }
+        val pinned = all.filter { it.optBoolean("pinned") && !it.optBoolean("archived") }
+        val archived = if (hasQuery) all.filter { it.optBoolean("archived") } else emptyList()
         val sections = ArrayList<Pair<String, String>>() // (group_id, name)
         val sec = lastSections
         if (sec != null) for (i in 0 until sec.length()) { val s = sec.getJSONObject(i); if (s.optString("kind") == "manual" && s.optString("name").isNotEmpty()) sections.add(s.optString("id") to s.optString("name")) }
         val grp = lastGroups
         if (sections.isEmpty() && grp != null) for (i in 0 until grp.length()) { val g = grp.getJSONObject(i); sections.add(g.optString("id") to g.optString("name")) }
         val groupedIds = sections.map { it.first }.toSet()
-        val ungrouped = all.filter { !it.optBoolean("pinned") && (it.optString("group_id").isEmpty() || !groupedIds.contains(it.optString("group_id"))) }
+        val ungrouped = all.filter { !it.optBoolean("archived") && !it.optBoolean("pinned") && (it.optString("group_id").isEmpty() || !groupedIds.contains(it.optString("group_id"))) }
 
         fun sorted(list: List<JSONObject>): List<JSONObject> = list.sortedWith(compareByDescending<JSONObject> { it.optBoolean("live") }.thenByDescending { it.optLong("updated_at", 0) })
         fun addGroup(key: String, title: String, iconRes: Int, list: List<JSONObject>, count: Int = list.size) {
             if (list.isEmpty()) return
-            val isCollapsed = !expanded.contains(key)
+            val isCollapsed = !hasQuery && !expanded.contains(key)
             val head = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(8), dp(12), dp(8), dp(6))
@@ -1528,7 +1587,7 @@ class MainActivity : Activity() {
 
         addGroup("pinned", "置顶", R.drawable.ic_pin, pinned)
         for ((gid, name) in sections) {
-            val list = all.filter { !it.optBoolean("pinned") && it.optString("group_id") == gid }
+            val list = all.filter { !it.optBoolean("archived") && !it.optBoolean("pinned") && it.optString("group_id") == gid }
             addGroup("g:" + gid, name, R.drawable.ic_folder, list)
         }
         val buckets = folderBuckets(ungrouped)
@@ -1538,6 +1597,7 @@ class MainActivity : Activity() {
         } else {
             addGroup("sessions", if (pinned.isEmpty() && sections.isEmpty()) "会话" else "未分组", R.drawable.ic_clock, ungrouped)
         }
+        if (archived.isNotEmpty()) addGroup("archived", "已归档", R.drawable.ic_archive, archived)
     }
 
     /** 某个会话的「⋯」操作菜单：重命名 / 置顶 / 归档 / 移动到分组 / Fork / 删除。 */
@@ -3984,8 +4044,15 @@ class MainActivity : Activity() {
             sessionsBox.addView(text("没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
             return
         }
-        val all = ArrayList<JSONObject>()
-        for (i in 0 until items.length()) all.add(items.getJSONObject(i))
+        val hasQuery = listFilter.trim().isNotEmpty()
+        val includeArchived = hasQuery || showArchived
+        val raw = ArrayList<JSONObject>()
+        for (i in 0 until items.length()) raw.add(items.getJSONObject(i))
+        val all = filterSessions(raw, listFilter)
+        if (all.isEmpty()) {
+            sessionsBox.addView(text(if (hasQuery) "没有匹配的会话" else "没有找到会话", 14f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 48, width = -1))
+            return
+        }
         val pinned = all.filter { it.optBoolean("pinned") && !it.optBoolean("archived") }
         val archived = all.filter { it.optBoolean("archived") }
         val sections = ArrayList<Pair<String, String>>()
@@ -3996,7 +4063,7 @@ class MainActivity : Activity() {
         fun sorted(list: List<JSONObject>) = list.sortedWith(compareByDescending<JSONObject> { it.optBoolean("live") }.thenByDescending { it.optLong("updated_at", 0) })
         fun addGroup(key: String, title: String, iconRes: Int, list: List<JSONObject>, count: Int = list.size, forceCollapsed: Boolean = false, accent: Boolean = false) {
             if (list.isEmpty() && !forceCollapsed) return
-            val isCollapsed = listCollapsed.contains(key)
+            val isCollapsed = !hasQuery && listCollapsed.contains(key)
             val gh = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -4031,8 +4098,8 @@ class MainActivity : Activity() {
         } else {
             addGroup("sessions", "未分组", R.drawable.ic_clock, ungrouped)
         }
-        if (archived.isNotEmpty() && showArchived) addGroup("archived", "已归档", R.drawable.ic_archive, archived, forceCollapsed = false)
-        // 归档保持折叠，只有点顶栏归档按钮才展开（showArchived=true 时默认展开）
+        if (archived.isNotEmpty() && includeArchived) addGroup("archived", "已归档", R.drawable.ic_archive, archived, forceCollapsed = false)
+        // 归档平时折叠隐藏，点顶栏归档按钮或输入搜索词时自动显示
     }
 
     private fun buildSessionRow(it: JSONObject, depth: Int = 0, hasKids: Boolean = false, expanded: Boolean = true, onToggle: (() -> Unit)? = null): View {
