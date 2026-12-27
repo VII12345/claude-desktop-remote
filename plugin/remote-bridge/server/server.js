@@ -605,7 +605,8 @@ function desktopPrefs() {
           }
         }
       } else if (/dframe-local-slice$/.test(k)) {
-        for (const scope of Object.values(v)) {
+        if (Array.isArray(v.pinnedOrder) && !pinnedOrder.length) pinnedOrder = v.pinnedOrder.slice();
+        else for (const scope of Object.values(v)) {
           if (scope && Array.isArray(scope.pinnedOrder) && !pinnedOrder.length) pinnedOrder = scope.pinnedOrder.slice();
         }
       }
@@ -660,11 +661,23 @@ function folderGroupInfo(rec, cwd, envLabel) {
   const presets = desktopPresets();
   const target = cwd || (rec && (rec.cwd || rec.originCwd)) || '';
   const isWsl = /^WSL\b/.test(String(envLabel || '')) || target.startsWith('/');
+  const wslDistro = (rec && rec.distro) || ((/^WSL\s*·\s*(.+)$/.exec(String(envLabel || '')) || [])[1] || '');
   let env = null;
   if (rec && rec.startedEnv) env = presets.find((p) => p.id === rec.startedEnv) || null;
   if (!env && rec && rec.envScope) env = presets.find((p) => p.id === rec.envScope) || null;
-  // 注意：预设目录命中 cwd 也算「已保存环境」（需要 rec 存在）；没有桌面端记录的历史会话按普通文件夹桶
-  if (!env && rec && target) env = presets.find((p) => p.kind === 'local' && !p.wslDistro && normCwd(p.cwd) === normCwd(target)) || null;
+  // 预设目录命中 cwd 或其 git 根即归入对应的「已保存环境」（含 WSL 预设与手机分支，避免同一目录被拆成环境桶+文件夹桶两个）
+  if (!env && target) {
+    const root = gitRootOf(target);
+    const nt = normCwd(target), nr = normCwd(root);
+    env = presets.find((p) => {
+      if (!p.cwd) return false;
+      const pWsl = !!p.wslDistro || p.kind === 'wsl' || p.cwd.startsWith('/');
+      if (pWsl !== isWsl) return false;
+      if (isWsl && p.wslDistro && wslDistro && p.wslDistro.toLowerCase() !== wslDistro.toLowerCase()) return false;
+      const pc = normCwd(p.cwd);
+      return pc === nt || pc === nr;
+    }) || null;
+  }
   if (env) return { kind: 'env', id: env.id, name: env.name || baseNameOf(env.cwd) || env.id.slice(0, 8), wsl: !!env.wslDistro || isWsl };
   if (!target || /scratch-workspaces/i.test(target)) return { kind: 'none', id: 'default', name: 'This computer', wsl: false };
   const root = gitRootOf(target);
@@ -915,6 +928,12 @@ function findTranscript(sessionId, cwd) {
 function stripSystemReminders(s) {
   return String(s).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
 }
+function stripPeerNotice(s) {
+  return stripSystemReminders(s)
+    .replace(/^Another Claude session sent a message:\s*\n/, '')
+    .replace(/\n*This came from another Claude session\s*[—\-][\s\S]*?permission laundering\.?/gi, '')
+    .trim();
+}
 /** 转录里 CLI 的斜杠命令回显（`<command-name>/effort</command-name>...<command-args>high</command-args>`）还原成输入框里的 `/effort high`。 */
 function commandEchoText(s) {
   const raw = String(s || '');
@@ -1058,7 +1077,13 @@ function buildSessions() {
       model: bi.model || '', effort: bi.effort || '', ultracode: !!bi.ultracode,
     });
   }
-  for (const h of listHistorySessions()) if (!out.has(h.session_id)) out.set(h.session_id, h);
+  // 有 Claude Desktop 本地会话存储时，以桌面端记录 + 运行中会话 + 手机分支为准，不再把 ~/.claude/projects 下
+  // 孤立的 CLI / 临时测试 .jsonl 全部扫进来（避免侧栏混入 rc-slash* 等电脑端没有的历史目录）；
+  // 纯无头服务器（无桌面端记录）时仍回退扫描 listHistorySessions()。
+  const ds = desktopStore();
+  if (!ds.records.length) {
+    for (const h of listHistorySessions()) if (!out.has(h.session_id)) out.set(h.session_id, h);
+  }
   // 桌面端 Rewind / Fork 换下来的旧 cli 转录不单独列出（它们和现在接管它的那条是同一个会话）；桌面端自己派生出的副本照常列出
   const superseded = supersededCliSet();
   for (const old of superseded) if (!out.get(old)?.live) out.delete(old);
@@ -1066,8 +1091,8 @@ function buildSessions() {
   const psup = phoneSupersededSet();
   for (const old of psup) if (!out.get(old)?.live) out.delete(old);
 
-  // 桌面端存储里有记录、但转录还没被扫进历史列表的会话（例如刚建的、刚回退还没继续的）也补进来
-  for (const rec of desktopStore().records) {
+  // 桌面端存储里的会话记录
+  for (const rec of ds.records) {
     const cliNow = rec.cli ? (rewindLeafOf(rec) || rec.cli) : '';
     if (!cliNow || out.has(cliNow)) continue;
     out.set(cliNow, {
@@ -1489,12 +1514,14 @@ function convertDesktopLine(j) {
       if (j.origin && (j.origin.kind === 'task-notification' || j.origin.kind === 'system')) break; // 任务通知不是人发的
       const c = j.message && j.message.content;
       const origin = (j.origin && j.origin.kind) || '';
-      const humanOrigin = origin === 'human' || origin === '';
+      const isPeer = origin === 'peer' || origin === 'remote' || origin === 'cross-session';
+      const userOrigin = origin === 'human' || origin === '' || isPeer;
+      const cleanUserText = isPeer ? stripPeerNotice : stripSystemReminders;
       if (typeof c === 'string') {
-        if (humanOrigin) {
+        if (userOrigin) {
           const echo = commandEchoText(c);
-          const t = echo || stripSystemReminders(c);
-          if (t) { resetDesktopTurnUsage(); out.push({ type: 'user', text: t, msg_id: j.uuid || '', parent_id: j.parentUuid || '' }); }
+          const t = echo || cleanUserText(c);
+          if (t) { resetDesktopTurnUsage(); out.push({ type: 'user', text: t, peer: isPeer || undefined, msg_id: j.uuid || '', parent_id: j.parentUuid || '' }); }
         }
         break;
       }
@@ -1522,13 +1549,13 @@ function convertDesktopLine(j) {
             out.push({ type: 'tool_result', tool_use_id: b.tool_use_id, is_error: !!b.is_error, preview: text.slice(0, 500), truncated: text.length > 500, full: text.slice(0, 4000) });
             const pev = planToolResult(b.tool_use_id, text, !!b.is_error);
             if (pev) out.push(pev);
-          } else if (b.type === 'text' && humanOrigin) {
+          } else if (b.type === 'text' && userOrigin) {
             const echo = commandEchoText(b.text || '');
-            humanText += echo || stripSystemReminders(b.text || '');
+            humanText += echo || cleanUserText(b.text || '');
           }
         }
-        if (humanText.trim()) { resetDesktopTurnUsage(); out.push({ type: 'user', text: humanText.trim(), msg_id: j.uuid || '', parent_id: j.parentUuid || '', att: hasAtt || undefined }); }
-        else if (humanOrigin && hasAtt) resetDesktopTurnUsage();
+        if (humanText.trim()) { resetDesktopTurnUsage(); out.push({ type: 'user', text: humanText.trim(), peer: isPeer || undefined, msg_id: j.uuid || '', parent_id: j.parentUuid || '', att: hasAtt || undefined }); }
+        else if (userOrigin && hasAtt) resetDesktopTurnUsage();
       }
       break;
     }
@@ -1586,12 +1613,13 @@ function convertDesktopLine(j) {
         const kind = (a.origin && a.origin.kind) || '';
         if (kind === 'peer' || kind === 'remote' || kind === 'cross-session' || kind === 'human') {
           let text = ''; let att = false;
-          if (typeof a.prompt === 'string') text = a.prompt;
+          const clean = kind !== 'human' ? stripPeerNotice : stripSystemReminders;
+          if (typeof a.prompt === 'string') text = clean(a.prompt);
           else if (Array.isArray(a.prompt)) {
             for (const b of a.prompt) {
               if (!b || typeof b !== 'object') continue;
               if (b.type === 'image' || b.type === 'document') att = true;
-              else if (b.type === 'text' && typeof b.text === 'string') text += stripSystemReminders(b.text);
+              else if (b.type === 'text' && typeof b.text === 'string') text += clean(b.text);
             }
           }
           text = text.trim();
@@ -1702,7 +1730,7 @@ function loadHistoryByAncestry(file) {
   for (const j of ti.lines) {
     if (!j || j.isSidechain || typeof j.uuid !== 'string' || !j.uuid || !keep.has(j.uuid)) continue;
     const since = tsOfLine(j);
-    for (const ev of convertDesktopLine(j)) { if (ev.type === 'plan') continue; noteUserEvent(ev); record(ev); trackLiveEvent(ev, since, true); n++; }
+    for (const ev of convertDesktopLine(j)) { if (ev.type === 'plan') continue; if (isDupMirrorUser(ev)) { noteUserEvent(ev); continue; } noteUserEvent(ev); record(ev); trackLiveEvent(ev, since, true); n++; }
   }
   return n;
 }
@@ -1875,6 +1903,22 @@ function readNewTranscript(silent = false) {
     applyTranscriptLine(j, silent);
   }
 }
+/** 防止同一条 peer 消息同时被写成 queued_command 和 user 行（或带附件时预广播过）导致手机端出现双气泡。 */
+function isDupMirrorUser(ev) {
+  if (!ev || ev.type !== 'user') return false;
+  for (let i = transcript.length - 1; i >= 0; i--) {
+    const prev = transcript[i];
+    if (!prev) continue;
+    if (prev.type === 'delta' || prev.type === 'tool_use' || prev.type === 'turn_end') return false;
+    if (prev.type === 'user') {
+      if (ev.msg_id && prev.source_id && prev.source_id === ev.msg_id) return true;
+      if (ev.source_id && prev.msg_id && prev.msg_id === ev.source_id) return true;
+      if (ev.text && prev.text === ev.text && (ev.peer || prev.peer || prev.attachments)) return true;
+      return false;
+    }
+  }
+  return false;
+}
 function applyTranscriptLine(j, silent) {
   if (j.type === 'call-started') { onCallStarted(j, silent); return; }
   if (j.type === 'api-request') {
@@ -1887,6 +1931,7 @@ function applyTranscriptLine(j, silent) {
   const q = !!silent;
   for (const ev of convertDesktopLine(j)) {
     if (ev.type === 'plan') { if (!silent) broadcast(ev, { store: false }); continue; } // 计划表不进历史（attached.plan 给当前状态）
+    if (isDupMirrorUser(ev)) { noteUserEvent(ev); continue; }
     noteUserEvent(ev);
     if (q) record(ev); else broadcast(ev);
     trackLiveEvent(ev, tsOfLine(j), q);
@@ -1905,7 +1950,7 @@ function rebuildMirrorHistory(m) {
     if (j.type === 'api-request') { const t = tsOfLine(j); if (!turnAnchor) turnAnchor = t; if (!runningTools.size) emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor }, true); continue; }
     if (j.isSidechain || typeof j.uuid !== 'string' || !j.uuid || !keep.has(j.uuid)) continue;
     const since = tsOfLine(j);
-    for (const ev of convertDesktopLine(j)) { if (ev.type === 'plan') continue; noteUserEvent(ev); record(ev); trackLiveEvent(ev, since, true); }
+    for (const ev of convertDesktopLine(j)) { if (ev.type === 'plan') continue; if (isDupMirrorUser(ev)) { noteUserEvent(ev); continue; } noteUserEvent(ev); record(ev); trackLiveEvent(ev, since, true); }
   }
   for (const id of [...callStarted.keys()]) if (!runningTools.has(id)) callStarted.delete(id);
   return true;
@@ -4090,13 +4135,14 @@ function handleClientMessage(ws, msg) {
           attachments.forEach((a, i) => { const saved = saveAttachment(mirror.root || winRoot(), sessionInfo.session_id, a, i); if (saved) notes.push((attMeta[i].kind === 'image' ? '图片' : '文件') + '「' + saved.name + '」已保存到：' + saved.path); });
           liveText = (liveText ? liveText + '\n\n' : '') + '[用户从手机上传了附件]\n' + notes.map((n) => '- ' + n).join('\n');
         }
-        if (attMeta.length) broadcast({ type: 'user', text: liveText, attachments: attMeta });
         turnAnchor = Date.now();
         if (!runningTools.size) emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor });
         pipeInject(mirror, liveText).then((r) => {
           if (r.ok) {
             log('已通过管道向原会话注入消息:', liveText.slice(0, 40));
-            // 不回显 notice：原会话会把这条消息记成 queued_command attachment，镜像轮询会把它转成 user 事件广播给所有客户端
+            // 立即回显用户气泡（带去重）：避免 CLI 延迟落盘或不同版本转录格式差异导致手机端看不见已发消息
+            const ev = { type: 'user', text: liveText, peer: true, ...(attMeta.length ? { attachments: attMeta } : {}) };
+            if (!isDupMirrorUser(ev)) broadcast(ev);
           } else {
             log('管道注入失败:', r.error);
             broadcast({ type: 'notice', text: '发送到原会话失败：' + (r.error || '未知错误') + '。可点「续接副本」后由手机控制。' });
