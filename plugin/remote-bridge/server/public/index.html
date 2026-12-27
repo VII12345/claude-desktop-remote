@@ -1093,7 +1093,7 @@ const THEMES = [
   { id: 'claude',   label: 'Claude 暖橙', bg: '#1C1B19', side: '#161514', card: '#2D2B28', fg: '#FAF9F6', accent: '#D97757' },
   { id: 'light',    label: '浅色',       bg: '#F7F8FA', side: '#EAEEF5', card: '#FFFFFF', fg: '#171A21', accent: '#D46B48' },
 ];
-const defaultPrefs = { theme: 'ink', thinking: 'collapsed', toolExpanded: false, showMeta: true, font: 'normal' };
+const defaultPrefs = { theme: 'ink', thinking: 'collapsed', toolExpanded: false, showMeta: true, font: 'normal', notify: true };
 let PREFS = (() => {
   try { return { ...defaultPrefs, ...JSON.parse(localStorage.getItem('cr_prefs') || '{}') }; } catch { return { ...defaultPrefs }; }
 })();
@@ -1423,6 +1423,10 @@ function openSettingsModal() {
         <div class="sr-txt"><b>显示每轮用时与费用</b><span>在每轮回复末尾显示耗时与费用统计</span></div>
         <span class="switch" id="swMeta"></span>
       </div>
+      <div class="set-row">
+        <div class="sr-txt"><b>对话完成提醒</b><span id="notifyHint">页面在后台时会话完成或出错时弹出系统通知</span></div>
+        <span class="switch" id="swNotify"></span>
+      </div>
     </div>
     <div id="setHostsSec"></div>
   </div>`);
@@ -1471,6 +1475,31 @@ function openSettingsModal() {
   w.querySelectorAll('#segFont button').forEach(b => b.onclick = () => { PREFS.font = b.dataset.v; savePrefs(); applyPrefs(); syncControls(); });
   w.querySelector('#swTool').onclick = () => { PREFS.toolExpanded = !PREFS.toolExpanded; savePrefs(); syncControls(); };
   w.querySelector('#swMeta').onclick = () => { PREFS.showMeta = !PREFS.showMeta; savePrefs(); applyPrefs(); syncControls(); };
+
+  // 系统通知开关：需在用户手势里向浏览器申请权限；已授权时只切换本地偏好
+  const swNotify = w.querySelector('#swNotify'), notifyHint = w.querySelector('#notifyHint');
+  const notifSupported = typeof Notification !== 'undefined';
+  const syncNotify = () => {
+    const perm = notifSupported ? Notification.permission : 'denied';
+    swNotify.classList.toggle('on', notifSupported && perm === 'granted' && PREFS.notify !== false);
+    if (!notifSupported) notifyHint.textContent = '当前浏览器不支持系统通知';
+    else if (perm === 'denied') notifyHint.textContent = '浏览器已禁止本页面的通知，请在站点设置中允许';
+    else if (perm === 'default') notifyHint.textContent = '点击开启，需要浏览器授予通知权限';
+    else notifyHint.textContent = '页面在后台时会话完成或出错时弹出系统通知';
+  };
+  syncNotify();
+  swNotify.onclick = () => {
+    if (!notifSupported) { syncNotify(); return; }
+    if (Notification.permission === 'granted') {
+      PREFS.notify = PREFS.notify === false;
+      savePrefs(); syncNotify();
+    } else if (Notification.permission === 'default') {
+      Notification.requestPermission().then(() => {
+        if (Notification.permission === 'granted') { PREFS.notify = true; savePrefs(); }
+        syncNotify();
+      });
+    } else syncNotify();
+  };
 
   // 已保存主机管理
   const hostSec = w.querySelector('#setHostsSec');
@@ -2360,7 +2389,7 @@ function render(ev, replay) {
       renderSessions();
       break;
     case 'session_completed':
-      if (ev.session_id && document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      if (ev.session_id && document.hidden && PREFS.notify !== false && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         const title = ev.is_error ? '对话执行出错' : '对话已完成';
         const body = (ev.name || ('会话 ' + String(ev.session_id).slice(0, 8))) + (ev.project ? ' · ' + ev.project : '');
         const n = new Notification(title, { body, tag: 'done-' + ev.session_id });
