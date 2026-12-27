@@ -8,8 +8,8 @@
 - **底部信息胶囊**：项目 · 位置（本地 / WSL · Debian）· 当前分支 · 模型（点开可切模型 / 思考强度 / Ultracode）· 上下文用量百分比。
 - **新建对话可选项目**：列出最近的项目（带是否运行、WSL 标记、会话数），点一下填进目录。
 - **附件**：输入框左侧「＋」可拍照、选图片（可多选，自动压缩）、选任意文件，图片以 base64 直接作为 image 内容块发给 Claude。
-- **5 套主题（无绿色）**：石墨蓝（默认）、锌灰、午夜蓝、Claude 暖橙、浅色；界面带淡入/滑入/弹层动画，适配竖屏手机。
-- **桥接服务可装成 Claude Code 插件**（`plugin/`），**跟随桌面端会话自动启动**，不需要手动开服务。
+- **8 套 Material 3 主题**：默认「Google 深色」，另有 Google 浅色、Material 青翠、石墨蓝、锌灰、午夜蓝、Claude 暖橙、暖橙浅色（网页端 5 套）；界面带 Material 3 动效（按压反馈、淡入/滑入/弹层动画）与 edge-to-edge 系统栏，适配竖屏手机。
+- **桥接服务可装成 Claude Code 插件**（`plugin/`，v0.6.0 自包含：服务端、网页端与 `ws` 依赖都内置在插件里），**随 Claude 桌面端自动启停**（桌面端运行时拉起，桌面端关闭后同步退出），不需要手动开服务。
 
 ```
 安卓 App ──WebSocket──▶ 桥接服务 server.js（Windows / Debian / Linux / macOS 均可运行）
@@ -39,7 +39,7 @@
 | --- | --- | --- |
 | <img src="docs/screenshots/app-sidechat.png" width="230"> | <img src="docs/screenshots/app-attach-menu.png" width="230"> | <img src="docs/screenshots/app-settings-light.png" width="230"> |
 
-| 用户消息长按操作（Fork / 回退 / 编辑 / 复制） | 回退后原文填回输入框 | 真同步下模型菜单只读置灰 |
+| 用户消息长按操作（Fork / 回退 / 编辑 / 复制） | 回退后原文填回输入框 | 桌面端运行中 · 模型菜单（点选自动 Fork 并切换） |
 | --- | --- | --- |
 | <img src="docs/screenshots/app-message-actions.png" width="230"> | <img src="docs/screenshots/app-rewind.png" width="230"> | <img src="docs/screenshots/app-model-menu-readonly.png" width="230"> |
 
@@ -54,10 +54,11 @@
 | 路径 | 说明 |
 | --- | --- |
 | `dist/ClaudeRemote-demo.apk` | 可安装的安卓 APK（debug 签名） |
-| `server/server.js` | 桥接服务（Node.js + ws，单文件） |
-| `server/public/index.html` | 浏览器客户端（同一服务同时提供，功能与 App 对齐） |
+| `plugin/remote-bridge/server/server.js` | 桥接服务（单文件，内置 `public/index.html` 网页端与 `vendor/ws` 依赖；`server/server.js` 只是转发的兼容入口） |
+| `plugin/remote-bridge/server/public/index.html` | 浏览器客户端（同一服务同时提供，功能与 App 对齐） |
+| `plugin/remote-bridge/` | 自包含的 Claude Code 插件（`SessionStart` hook 自动启停桥接服务，并幂等注册 PermissionRequest hook） |
 | `server/deploy/claude-remote.service` | Debian/Ubuntu 上的 systemd 服务示例 |
-| `plugin/` | Claude Code 插件（marketplace + `remote-bridge` 插件）与安装脚本 `plugin/install.mjs` |
+| `plugin/` | Claude Code 插件市场（marketplace + `remote-bridge` 插件）与安装脚本 `plugin/install.mjs` |
 | `android/` | 安卓源码（Kotlin + 原生 View + OkHttp，无 AndroidX 依赖） |
 | `docs/screenshots/` | 上面的截图 |
 
@@ -66,7 +67,7 @@
 [Releases](https://github.com/VII12345/claude-remote-control/releases) 页面提供两个资产：
 
 - `ClaudeRemote-demo.apk` — 安卓 App（debug 签名，Android 8.0+，仅用于试用），与 `dist/ClaudeRemote-demo.apk` 相同。
-- `ClaudeRemote-bridge-v0.4.0.zip` — PC 端桥接服务 + Claude Code 插件（`plugin/` 与 `server/`，已带 `ws` 依赖）。解压后在该目录运行 `node plugin/install.mjs --port 8787 --token 123456` 即可（见下文「桌面端插件」）。
+- `ClaudeRemote-bridge-v0.6.0.zip` — 自包含插件包：`plugin/remote-bridge/` 内置桥接服务、网页端与 `ws` 依赖（无需 `npm install`），外加 `server/` 兼容入口与安装脚本。解压后在该目录运行 `node plugin/install.mjs --port 8787 --token 123456` 即可（见下文「桌面端插件」）。
 
 仓库是私有的：下载 Release 资产需要登录有权限的 GitHub 账号。
 
@@ -134,7 +135,7 @@
 
 - 点「模型」chip 打开菜单：模型列表（别名 · 显示名 · 描述，读取桌面端 `settings.json` 的 `ANTHROPIC_DEFAULT_*_MODEL*`；多个别名映射到同一个上游模型时用 `Fable / Opus / Sonnet / Haiku` 前缀区分）、思考强度 `Low / Medium / High / Extra / Max`、Ultracode 开关。
 - 子进程会话（`can_change_model / can_change_effort` 为 true）：走 CLI 控制协议 `set_model` 与 `apply_flag_settings {effortLevel, ultracode}`，即时生效。
-- 只读镜像 / 真同步：模型、思考强度与 Ultracode 由桌面端原会话进程持有——桥接服务只能看它的转录、经 cc-msg 管道注入用户消息（管道没有改模型 / effort / Ultracode 的控制帧），桌面端也是在自己进程内用控制请求改的，所以这些选项**无法从手机直接改**。菜单里这些选项置灰不可点，底部说明「真同步/只读：原会话由桌面端进程持有，模型、思考强度与 Ultracode 无法从手机直接改（在桌面端改，或点「Fork 副本」分出手机对话后可改）」——不会再出现点了才弹「不能修改」提示的情况。`attached` 事件里 `can_change_model` / `can_change_effort` / `can_toggle_ultracode` 只在 `child` 模式为 true。要在手机上改，请从用户消息 **Fork**（或回退/编辑）出一个由手机控制的子进程分支——那里 `set_model`、`apply_flag_settings {effortLevel, ultracode}` 即时生效（实测：改 effort 后下一次 api-request 的 effort 变为新值，改 model 后助手模型随之改变；子进程 stdin 的 `/effort high`、`/model claude-sonnet-5` 也有效）。
+- 只读镜像 / 真同步：模型、思考强度与 Ultracode 由桌面端原会话进程持有——桥接服务只能看它的转录、经 cc-msg 管道注入用户消息（管道没有改模型 / effort / Ultracode 的控制帧），桌面端也是在自己进程内用控制请求改的，所以这些选项**无法在原会话上直接改**。菜单里选项仍然可点：点任意模型 / 思考强度 / Ultracode 会弹出确认「切换为「…」」，点「Fork 并切换」（网页端为确认后 `fork_session {session_id, model?, effort?, ultracode?}`）即从当前进度派生一个手机副本并直接应用新配置，桌面端原会话不受影响，首轮对话后自动同步到桌面端侧栏。`attached` 事件里 `can_change_model` / `can_change_effort` / `can_toggle_ultracode` 只在 `child` 模式为 true。在手机自己的子进程分支上，`set_model`、`apply_flag_settings {effortLevel, ultracode}` 即时生效（实测：改 effort 后下一次 api-request 的 effort 变为新值，改 model 后助手模型随之改变；子进程 stdin 的 `/effort high`、`/model claude-sonnet-5` 也有效）。
 
 ### 新建对话
 
@@ -142,8 +143,10 @@
 
 ### 主题与动画
 
-- 5 套主题：**石墨蓝**（默认，蓝色强调色，无绿色）、**锌灰**、**午夜蓝**、**Claude 暖橙**、**浅色**。颜色全部走 `colors.xml` 令牌，状态栏/导航栏、气泡、卡片、抽屉、弹层跟着变。
-- 动画：新消息淡入上浮、活动状态行 3 点脉冲 + 已用时逐秒跳动、抽屉从左侧滑入、右侧面板从右侧滑入、弹层弹入、发送/工具按钮按压缩放、状态点脉冲、工具行箭头旋转。
+- **安卓 8 套 Material 3 主题**，默认 **Google 深色**（Material Design 3 Tonal Blue Dark）：**Google 深色**、**Google 浅色**、**Material 青翠**（Sage）、**石墨蓝**、**锌灰**、**午夜蓝**、**Claude 暖橙**、**暖橙浅色**。颜色走 `colors.xml` 令牌，状态栏/导航栏、气泡、卡片、抽屉、弹层跟着变。网页端 5 套：石墨蓝（默认）、锌灰、午夜蓝、Claude 暖橙、浅色。
+- **动画**：Material 3 动效曲线（emphasized decel/accel、standard、overshoot），按钮按压缩放反馈；新消息淡入上浮、活动状态行 3 点脉冲 + 已用时逐秒跳动、抽屉从左侧滑入、右侧面板从右侧滑入、弹层弹入/缩放淡出（底部抽屉向下滑出）、状态点脉冲；工具组展开淡入、收起淡出（正在收起的工具组会先淡出再隐藏）；回放大量历史时临时禁用动画。
+- **Edge-to-edge**：Android 11+ 用 `WindowInsets`（systemBars + displayCutout + ime）给内容加安全区留白，状态栏/导航栏透明且随主题切换深浅色图标；Android 8–10 回退到旧版着色系统栏。
+- 开启 `largeHeap`，WebSocket 大帧在后台线程用 `JsonReader` 流式解析（超大帧有降级路径），折叠的工具行/思考正文延迟 inflate。
 
 ## 会话类型与手机上的能力
 
@@ -180,7 +183,13 @@
 
 ## 桌面端插件（随桌面端启动自动运行）
 
-`plugin/` 是一个标准的 Claude Code 插件市场：`plugin/.claude-plugin/marketplace.json` + 插件 `remote-bridge`（`plugin/remote-bridge/`）。插件带一个 `SessionStart` hook：每次 Claude 桌面端 / CLI 开新会话时运行 `scripts/ensure-server.mjs`——读 `~/.claude-remote/config.json`，`/health` 正常就立即退出，没在运行就在后台拉起 `server.js`（脱离父进程，日志写到 `~/.claude-remote/server.log`）。所以**不用手动开服务**，打开桌面端会话即自动启动桥接。
+`plugin/` 是一个标准的 Claude Code 插件市场：`plugin/.claude-plugin/marketplace.json` + 自包含插件 `remote-bridge`（`plugin/remote-bridge/`，v0.6.0）。插件内置桥接服务 `plugin/remote-bridge/server/server.js`（连同网页端与纯 JS `ws` 依赖都在插件目录里）、`SessionStart` hook 的 `scripts/ensure-server.mjs`，以及幂等注册 PermissionRequest hook 的逻辑。每次 Claude 桌面端 / CLI 开新会话时 `ensure-server.mjs` 运行：
+
+- 首次运行自动初始化 `~/.claude-remote/config.json` 并往 `~/.claude/settings.json`（及运行中的 WSL）幂等注册 PermissionRequest HTTP hook；
+- 默认 `followDesktop: true`：只在检测到 Claude 桌面端在运行时才拉起桥接服务（`--follow-desktop`），桌面端关闭后服务同步退出；
+- 服务已在跑且脚本路径/修改时间没变就立即退出；插件更新后（脚本路径或 mtime 变了）在空闲时经本机 `POST /shutdown` 热重启到新版。
+
+所以**不用手动开服务**，打开桌面端会话即自动启动桥接。`server/server.js` 只是转发到插件内置服务的兼容入口。
 
 安装（一次即可，Windows / Linux / macOS 通用，需要 Node 18+ 和 `claude` CLI 在 PATH 里）。在仓库里直接跑：
 
@@ -188,11 +197,11 @@
 node plugin/install.mjs --port 8787 --token 123456
 ```
 
-或者从 [Releases](https://github.com/VII12345/claude-remote-control/releases) 下载 `ClaudeRemote-bridge-v0.4.0.zip`，解压后进入解压目录（里面有 `plugin/` 和 `server/`）运行同一条命令。
+或者从 [Releases](https://github.com/VII12345/claude-remote-control/releases) 下载 `ClaudeRemote-bridge-v0.6.0.zip`，解压后进入解压目录运行同一条命令（包内是自包含插件，不需要 `npm install`）。
 
 安装脚本做三件事（都是幂等的）：
 
-1. 写配置 `~/.claude-remote/config.json`（`port` / `token` / `cwd` / `serverDir`）；
+1. 写配置 `~/.claude-remote/config.json`（`port` / `token` / `cwd` / `followDesktop`，`--no-follow-desktop` 可关掉随桌面端启停）；
 2. `claude plugin marketplace add plugin/` + `claude plugin install remote-bridge@remote-bridge -y`（在 `~/.claude/settings.json` 的 `enabledPlugins` 里启用插件）；
 3. 往 `~/.claude/settings.json` 的 `hooks.PermissionRequest` 里追加/更新我们自己的那条 HTTP hook `http://127.0.0.1:<port>/hook/permission`（timeout 600）。**只增删自己的那一条**（按 URL 匹配），已有的其它 hook（比如 Clawd on Desk 的 `127.0.0.1:23333/permission`）原样保留；改之前会把原设置备份为 `settings.json.bak-claude-remote-<时间>`。Windows 上如果检测到正在运行的 WSL 发行版，会对其中每个用户的 `~/.claude/settings.json` 做同样的幂等合并（`--no-wsl` 跳过）；WSL 设置文件里的 `env` 等其它字段不动，备份收紧为 600。
 
@@ -204,16 +213,12 @@ node plugin/install.mjs --port 8787 --token 123456
 
 ## 第一步（备选）：手动启动桥接服务
 
-需要 Node.js 18+。先装依赖（只需一次）：
-
-```powershell
-cd server; npm install
-```
+需要 Node.js 18+。服务端已完全内置在 `plugin/remote-bridge/server/`（含 `vendor/ws` 依赖与网页端），不需要先 `npm install`；`server/server.js` 只是转发到它的兼容入口。
 
 启动（默认就是多会话模式，不需要任何模式参数）：
 
 ```powershell
-node server.js --port 8787 --token 123456
+node server/server.js --port 8787 --token 123456
 ```
 
 启动后会打印本机/局域网地址、令牌和新会话默认目录。PC 上先用浏览器打开 `http://127.0.0.1:8787/` 填令牌点连接确认，再试手机。
@@ -226,12 +231,11 @@ node server.js --port 8787 --token 123456
 # 1) 安装 Node 20（NodeSource 或 nvm 均可）
 curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash - && sudo apt-get install -y nodejs
 
-# 2) 拷贝项目并安装依赖
+# 2) 拷贝项目（不需要 npm install，ws 依赖已内置）
 sudo mkdir -p /opt/claude-remote && sudo cp -r server plugin /opt/claude-remote/
-cd /opt/claude-remote/server && sudo npm install
 
 # 3) 用运行 claude 的那个用户启动（必须能读到该用户的 ~/.claude）
-node server.js --port 8787 --token 123456 --cwd /home/<user>/projects
+node /opt/claude-remote/server/server.js --port 8787 --token 123456 --cwd /home/<user>/projects
 ```
 
 也可以用插件自动启动（同 Windows）：
@@ -293,7 +297,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 
 | 分组 | 设置项 |
 | --- | --- |
-| **外观 · 主题** | 5 套主题磁贴（实时预览 + 即时切换，保存在本机）：**石墨蓝**（默认）、**锌灰**、**午夜蓝**、**Claude 暖橙**、**浅色**。状态栏/导航栏、输入框、气泡、卡片、按钮全部跟着变。 |
+| **外观 · 主题** | 安卓 8 套 Material 3 主题磁贴（实时预览 + 即时切换，保存在本机）：**Google 深色**（默认）、**Google 浅色**、**Material 青翠**、**石墨蓝**、**锌灰**、**午夜蓝**、**Claude 暖橙**、**暖橙浅色**。状态栏/导航栏、输入框、气泡、卡片、按钮全部跟着变。 |
 | **对话显示** | **显示思考过程**：`完整` / `折叠` / `隐藏`；**工具调用默认展开**（默认关闭：连续的工具调用合并收成一行，点一下展开整组；组内每个工具再点看输入/输出）；**显示工具结果摘要**；**显示每轮用时与费用**；**显示「续接副本」条**（默认关闭）。开关是胶囊样式（48×24dp，圆形滑块，带滑动动画）。 |
 | **主机** | 当前连接地址与服务端平台（Windows / Linux / macOS）、已保存主机列表（连过的自动记住，点按切换，🗑 删除），用于在 Windows 本机和 Debian 主机之间切换。 |
 | **关于** | 版本与真同步/副本的行为说明。 |
@@ -315,7 +319,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 - **工具调用分组**：连续工具调用合并成一行（`45 次工具调用 ccd_turn/update_plan ×1 · Bash ×34 · Write ×1 · Edit ×6 · Read ×3 ✗ 2 处出错`），点击展开整组为逐行工具；再点单个工具显示「输入」「输出」，再点收起；网页端同样（`.tgroup` / `.ghead`）。
 - **Markdown 渲染**：App 端 `Markdown.kt`（Spannable：`RelativeSizeSpan`/`EmphasisSpan`/`TypefaceSpan("monospace")`/`BackgroundColorSpan`/`LineBackgroundSpan` 画代码块底色带/`ClickableSpan` 链接），网页端 `mdToHtml()`（先 `esc()` 再套标签，链接只放行 http(s)/mailto，本地路径渲染为不可点 span）。实测 App 的标题、粗体、行内代码、代码块、有序/无序/嵌套列表、引用、分隔线、表格、链接都正常；网页端同样。
 - **设置开关**：胶囊形（轨道 48×24dp 圆角、18dp 圆形滑块、开启时强调色 + 滑块滑到右侧），浅色与深色主题都检查过。
-- **主题**：石墨蓝（默认，蓝色，无绿色）/ 锌灰 / 午夜蓝 / Claude 暖橙 / 浅色 全部可用；设置里切主题后整套界面重建并重新 attach 回原会话（实测深色聊天、抽屉、面板、设置页截图）。
+- **主题**：Google 深色（默认）/ Google 浅色 / Material 青翠 / 石墨蓝 / 锌灰 / 午夜蓝 / Claude 暖橙 / 暖橙浅色全部可用；设置里切主题后整套界面重建并重新 attach 回原会话（实测深色聊天、抽屉、面板、设置页截图）。
 - **真同步**：点开正在运行的桌面端会话 → `attached.mode = "live"`、`writable = true`、`can_interrupt = true`、`can_set_mode = true`；手机上发消息 → 管道注入原会话 → 原会话的思考/工具/回复实时镜像回手机；服务重启后 App 自动重连并回到该会话。
 - **真同步 · 审批（hook）**：用真实 `claude` CLI 进程（带 cc-msg 管道、登记进 `~/.claude/sessions`）跑一个要写文件的回合；桥接服务 attach 后，CLI 的 `PermissionRequest` hook 把请求 POST 到 `/hook/permission` → 模拟器上的 App 弹出真实的审批卡片 → 点「允许」→ hook 返回 `allow` 决策 → 文件写出、回合正常结束。手机不在线 / 非当前会话 / 超时一律返回 `{}`，不干预桌面端。
 - **真同步 · 中断**：正在生成 2500 字文章时经桥接发 `interrupt` → 管道收到 `priority:"now"` 帧 → 当前回合立即结束，原会话只回一句“已停止”，之后状态回到空闲。正在等待手机的 hook 审批时中断则回 `deny + interrupt`，直接结束该轮。
@@ -331,7 +335,11 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
   - 编辑第 2 条消息 → 自动发送改写后的文本并得到回复，旧文本不在历史里。
   - 对自己的分支再次回退 → 用新分支已写出的转录定位成功；旧分支从会话列表隐藏，只剩新分支；被取代的旧分支 id 记在 `overrides.json` 的 `superseded_by`。
   - 回退 / Fork 到第一条消息：回退会提示没有可回退内容；Fork 从开头开始。
-- **真同步下的模型菜单**：`attached` 为 `live` 时 `can_change_model = false`、`can_change_effort = false`、`can_toggle_ultracode = false`；App 截图确认模型行、思考强度按钮、Ultracode 开关都置灰不可点，底部显示说明文字，不再弹出「不能修改」的提示。
+- **真同步下切换模型 / 思考强度 / Ultracode**：`attached` 为 `live` 时 `can_change_model = false`、`can_change_effort = false`、`can_toggle_ultracode = false`，菜单项仍可点 —— 点击弹出确认「切换为「…」」，点「Fork 并切换」即 `fork_session {session_id, model|effort|ultracode}` 派生出应用新配置的手机副本；服务端收到后广播「已 Fork 手机副本并应用：…（首轮对话后自动同步到桌面端侧栏）」。网页端同样确认后派生。子进程会话里点菜单则直接 `set_model` / `set_effort` / `set_ultracode` 生效。
+- **历史分页（防 OOM）**：`history` 只发最近 220 条事件 / 1 MB（`has_more`、`before_seq`、`remaining`），顶部有「加载更早的对话（还有 N 条）」按钮，点它发 `load_history {before_seq, limit}` 收 `history_more`；页面首尽量不把 `tool_result` 与对应 `tool_use` 切在两页。安卓端 `largeHeap` + 后台线程解析大帧 + 折叠内容延迟 inflate + 回放时禁用动画，网页端同步支持「加载更早的对话」。
+- **真同步 / 只读会话上的一键 Fork 并切换**：模型、思考强度、Ultracode 菜单在 `live` / 只读下不置灰，点选后确认「Fork 并切换」→ `fork_session` 携带新配置派生手机副本，原会话不受影响；`bypassPermissions` 的桌面端会话发消息时输入框与提示会说明消息会被扣留（held），建议切模式或 Fork 副本。
+- **手机分支自动同步到桌面端**：手机新建 / Fork / 回退 / 编辑产生的分支首轮对话落盘后，若本机 Claude 桌面端正在运行，服务端自动用官方深链 `claude://resume?session=<uuid>` 触发桌面端 `importCliSession` 导入到桌面端侧栏（Windows 用 `cmd /c start`，macOS 用 `open`）；也可在 App / 网页的「⋯」面板点「同步到桌面端侧栏」（`import_to_desktop`）手动重试。
+- **插件自包含 + 随桌面端启停（v0.6.0）**：`plugin/remote-bridge/server/` 内置服务端、网页端与 `vendor/ws`，安装无需 `npm install` / 外部仓库；`ensure-server.mjs` 自动初始化配置、幂等注册 PermissionRequest hook，`followDesktop: true` 时只在 Claude 桌面端运行时拉起 `server.js --follow-desktop`（桌面端关闭后服务同步退出），脚本路径或 mtime 变化时在空闲窗口经 `POST /shutdown` 热重启到新版；`/health` 返回 `followDesktop`、`scriptPath`、`scriptMtime`。
 - **插件安装**：`node plugin/install.mjs` → 插件 `remote-bridge@remote-bridge` 已启用、`~/.claude/settings.json` 里新增我们的 PermissionRequest hook 且保留 Clawd 的 23333 条目、配置写入 `~/.claude-remote/config.json`。
 - **活动状态行**（WS 脚本 + 模拟器截图实测）：真同步会话里截图看到 3 个橙色圆点 + 工具真实描述（`Wait for history render and screenshot again`）+ 跳动的 `8s` / `3s` / `5s` 与末尾箭头；回放历史结束后状态行随工具调用实时切换，回合结束消失。JSON 协议里 `activity {active, kind, label, since, elapsed_ms}` 与 `{active:false}` 经 `ws-verify-lab.mjs` 核对。
 - **活动状态行对齐桌面端**（`actprobe.mjs` + 模拟器截图实测）：真同步会话里描述转成进行时并截断（`Check …` → `Checking …`、`Inspect …` → `Inspecting …`、`Connecting adb to MuMu emulator and checking server log for phone con...`），工具结束后保持工具标签、`api-request` 后约 1.3s 才切 `Thinking`，已用时从本轮用户消息起累加（模拟器截图 `Capturing emulator chat … 106m 57s`，与桌面端 `52s / 57s / 1m 46s` 同一口径）；带图的 `queued_command` 用户消息也还原成气泡并重置起点。
@@ -340,7 +348,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
 - **旁聊接续 + 输入框焦点**（模拟器实测）：打开右面板「旁聊」，在真同步会话上问 “what does this project do in one sentence” → 得到基于本会话上下文的回答；追问 “and who wrote it” → 回答正确指到本会话（用户 + Claude Code、`feat/desktop-sync` 分支），证明两问是同一段接续对话。回答到达、主对话同时持续更新（工具组计数在变）时 `uiautomator` 显示旁聊 `EditText focused="true"` 且已输入的文字仍在，输入框没有失焦。之前 WS 脚本（`ws-verify-lab.mjs`）也核对过 3 连问上下文正确且不写转录。
 - **完整历史回放**（模拟器截图 + `fork-semantics-lab.mjs`）：当前长会话点开会看到本轮之前的更早用户气泡（`[Request interrupted by user]`、`/model`、`/autocompact`、`继续吧` 等），一直往上滚都是历史轮次，底部活动状态行仍在。
 - **Fork 语义**（`fork-semantics-lab.mjs` 实测）：在真同步会话的某条用户消息处 Fork → 会话列表里同时出现原会话（`owner: desktop, live: true`）与新的 `… (Fork)`（`owner: remote, live: true`，新 session id，子进程 `can_change_model/can_change_effort = true`）；原会话未被隐藏、未改名、转录不变；切回原会话重新附着为真同步；再点 Fork 行按同一 id `--resume` 重新附着（历史 590 条事件）；删除 Fork 行只移除该行；两次测试的 Fork 行都已删除，桥接恢复附着原会话。
-- **模型 / 思考强度 / Ultracode 实测**：真同步下菜单只读（不能从手机改，原因见上）；在手机子进程里 `set_model claude-opus-5` / `apply_flag_settings {effortLevel:'max'}` 后下一次 api-request 的 `model` / `effort` 确实变为新值（`ctl-lab3.mjs`）。
+- **模型 / 思考强度 / Ultracode 实测**：真同步下原会话不能从手机直接改（原因见上），点菜单项会走一键 `fork_session` 派生并应用新配置；在手机子进程里 `set_model claude-opus-5` / `apply_flag_settings {effortLevel:'max'}` 后下一次 api-request 的 `model` / `effort` 确实变为新值（`ctl-lab3.mjs`）。
 - **手机分支的入口标记**（`entry-probe.mjs` / `fork-probe.mjs` / `wsl-entry-probe.sh` 实测入口标记 + `remote-work/vis-repro.mjs` 端到端脚本，合成 HOME/LOCALAPPDATA）：Windows CLI 2.1.347 与 WSL CLI 2.1.358 在 `CLAUDE_CODE_ENTRYPOINT=terminal` 下新转录首条消息带 `entrypoint:"terminal"`（`cli` 会被 CLI 拒绝并退回 `sdk-cli`；`claude-vscode` / `claude-code` 也可用）；从桌面端转录 `--fork-session` 出来的子转录所有行都带新标记而不是继承 `claude-desktop-3p`。按解出的桌面端规则复现：`sdk-cli` / `claude-desktop-3p+inherited` 转录被 CLI 列表的入口过滤挡住，`terminal` 通过；合成桥接服务启动时把旧手机分支（`sdk-cli`、`3p+inherited`）改标成 `terminal` 且保留 mtime，归桌面端记录所有 / 已删除 / 已被取代的分支不动，拉起子进程的环境为 `CLAUDE_CODE_ENTRYPOINT=terminal` 且不含桌面端插件变量，`attach` 旧分支前也改标。
 - **手机分支在本机桌面端不显示的原因（真桌面端数据 + chunk 核对）**：本机桌面端是 3P 自定义部署，主进程 `listCliSessions` 被 GrowthBook 特性 `1985233154` 的门控包住，而 3P 部署的静态特性表只有 176 个特性（72 forced + 104 remote，与 `main.log` 启动时的 `[growthbook] loaded 176 features` 一致）、不含 `1985233154`，所以 `_c()` 为 false、`listCliSessions` 恒返回 `[]`，侧栏永远不列 CLI 行；手机会话 `32099cbf` 的转录（20:47:51 写出第一条消息、全部 `terminal`）被桌面端主进程恢复扫描认成可导入（20:48:57 `3 recoverable`/215 扫描），但侧栏 20:57–21:50 无任何 CLI 行。桌面端未开远程调试端口，UI 行状态来自桌面端窗口截图与 localStorage/LevelDB、`~/.claude/sessions` 注册表和主进程日志；`/resume` 选择器 / `claude://resume?session=` 深链 / Import 提示三条导入路径只核对了 chunk 与状态，未在真实桌面端 UI 上逐个点过。
 
@@ -352,7 +360,7 @@ App 里可以直接填 Debian 主机的地址 `ws://<Debian的IP>:8787/ws`；连
   - `crossSessionInbound` 为 hold/refuse 时，经管道注入的消息可能被扣住或拒绝，此时原会话不会收到。
   - 中断是先立即中止当前回合、再让原会话接收一条“停止指令”消息（因此对话里会多一句“已停止”，不会继续原任务）；`priority:"now"` 不是纯粹的“无消息中断”。
   - 真同步下切换审批模式是「待生效」：新模式在**下一次手机端批准的审批**里随 hook 决策的 `updatedPermissions(setMode)` 下发给原会话；如果一直不出现审批，模式不会变。`bypassPermissions` 这类放宽权限的切换可能被桌面端拒绝，需要到桌面端确认或改用 Fork 副本。子进程会话的模式切换是即时的。
-  - 真同步 / 只读镜像下不能切模型、思考强度、Ultracode（跟随桌面端；菜单置灰）；附件里的图片在真同步下只能存到磁盘给路径，不能作为 image 块注入原会话。
+  - 真同步 / 只读镜像下不能直接改原会话的模型、思考强度、Ultracode（跟随桌面端）；菜单里点选会改为**一键 Fork 副本并应用新配置**（`fork_session`，原会话不受影响）；附件里的图片在真同步下只能存到磁盘给路径，不能作为 image 块注入原会话。
   - 真同步 / 只读会话上的 Fork / 回退 / 编辑是**在手机端分出新分支**（`child` 子进程，`--resume <桌面会话> --resume-session-at <切点> --fork-session`），不会改写桌面端原会话，也不会同步回桌面端；桌面端原会话不受影响，可随时从列表切回。
   - 每条消息的切点沿转录的 `parentUuid` 链解析：压缩（compact）之前的消息、已被后续分支取代的消息、或还没写进转录的消息无法定位（会提示「请稍后再试」）；助手消息里的压缩摘要行被跳过，因此压缩后的会话只能定位压缩边界之后的用户消息。
   - 子进程 `-p stream-json` 模式在第一条用户消息发出前不写转录、不发 `system/init`：刚派生、还没发消息的分支的 `session_id` 由桥接服务用 `--session-id` 预先分配，此时再对这条分支做 Fork / 回退会用来源转录定位。
@@ -384,7 +392,7 @@ $env:Path = "$env:JAVA_HOME\bin;$env:Path"
 ..\tools\gradle-8.11.1\bin\gradle assembleDebug
 ```
 
-产物在 `android/app/build/outputs/apk/debug/app-debug.apk`。浏览器客户端直接改 `server/public/index.html`，刷新即可。
+产物在 `android/app/build/outputs/apk/debug/app-debug.apk`。浏览器客户端直接改 `plugin/remote-bridge/server/public/index.html`，刷新即可。
 
 ## 下一步值得做的
 
