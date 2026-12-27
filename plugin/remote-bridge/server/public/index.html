@@ -1163,6 +1163,7 @@ function renderSavedHostsLogin() {
 })();
 
 let ws = null, cur = null, attached = false, readonly = false, live = false, waiting = false, writable = true, activeSid = null, defaultCwd = '';
+let lastEventSeq = 0, sessionEpoch = '', pendingFullClear = false;
 let manualClose = false, reconnTimer = 0, reconnDelay = 800, authedOnce = false, currentConn = { url: '', token: '' };
 let S = { items: [], sections: [], groups: [], projects: [], models: [], efforts: ['low','medium','high','xhigh','max'], defaultEffort: 'high', defaultModel: '', sessionsGroupBy: 'savedEnvironment' };
 let M = { name: '', cwd: '', env: '', model: '', modelName: '', effort: '', ultracode: false, pinned: false, archived: false, project: '', groupId: '', groupName: '', canModel: false, canEffort: false, mode: 'none', busy: false, slash: [], slashEnabled: false };
@@ -2191,7 +2192,12 @@ function applyAttached(ev) {
   const canInterrupt = ev.can_interrupt != null ? !!ev.can_interrupt : !readonly;
   const canSetMode = ev.can_set_mode != null ? !!ev.can_set_mode : !readonly;
   const prevSid = activeSid;
-  activeSid = ev.session_id || null; endStream(); toolEls.clear(); lastToolKey = ''; toolGroup = null;
+  const nextSid = ev.session_id || null;
+  const sameSid = !!(prevSid && prevSid === nextSid);
+  const hasMsgs = $('#msgs').children.length > 0;
+  const isResume = !!(ev.resume && sameSid && hasMsgs);
+  activeSid = nextSid;
+  if (ev.epoch) sessionEpoch = ev.epoch;
   if (prevSid && prevSid !== activeSid) { $('#in').value = ''; attachments = []; renderAttachments(); autoGrow(); }
   // 换了会话：旁聊历史属于上一个会话的上下文，清空并从「继承主会话上下文」的默认模式重新开始
   if (prevSid !== activeSid) { sideFresh = false; sideBusy = false; sideHistory = []; }
@@ -2202,9 +2208,21 @@ function applyAttached(ev) {
     slash: Array.isArray(ev.slash_commands) ? ev.slash_commands : [], slashEnabled: !!ev.slash_enabled,
   };
   hideSlashPanel();
-  GIT = null; FILES = null; FILEVIEW = null; CTX = null;
-  $('#msgs').textContent = ''; perms.clear(); nearBottom = true;
-  updateActivity(null);
+  if (isResume) {
+    pendingFullClear = false;
+    if (!ev.has_delta && Number(ev.last_seq) > lastEventSeq) lastEventSeq = Number(ev.last_seq);
+  } else if (sameSid && hasMsgs) {
+    pendingFullClear = true;
+  } else {
+    pendingFullClear = false;
+    lastEventSeq = 0;
+    endStream(); toolEls.clear(); lastToolKey = ''; toolGroup = null;
+    $('#msgs').textContent = ''; perms.clear(); nearBottom = true;
+  }
+  if (!isResume) {
+    GIT = null; FILES = null; FILEVIEW = null; CTX = null;
+    updateActivity(null);
+  }
   show('#chatView');
   updateHeader();
   setStatus(ev.busy ? 'busy' : 'ready');
@@ -2213,9 +2231,11 @@ function applyAttached(ev) {
   $('#int').style.display = canInterrupt ? '' : 'none';
   $('#in').disabled = !writable; $('#send').disabled = !writable;
   $('#in').placeholder = waiting ? '等待桌面端继续…（桌面端发出下一条消息后自动同步）' : readonly ? '只读镜像：点右上「⋯」→ Fork 副本 后在网页输入' : (live && (ev.permission_mode === 'bypassPermissions')) ? '桌面端为绕过权限模式：跨会话消息会被扣留，请先切模式或 Fork 副本' : live ? '输入消息…（真同步到桌面端原会话）' : '输入消息…（Enter 发送，Shift+Enter 换行）';
-  $('#chipCtx').className = 'chip';
-  $('#chipCtx').querySelector('span').textContent = '上下文 —';
-  $('#chipBranch').querySelector('span').textContent = 'branch';
+  if (!isResume) {
+    $('#chipCtx').className = 'chip';
+    $('#chipCtx').querySelector('span').textContent = '上下文 —';
+    $('#chipBranch').querySelector('span').textContent = 'branch';
+  }
   if (ev.pending) for (const p of ev.pending) render(p);
   sendObj({ type: 'get_git' });
   sendObj({ type: 'get_context_usage' });
@@ -2231,6 +2251,7 @@ function updateHeader() {
 }
 
 function render(ev, replay) {
+  if (!replay && Number(ev.seq) > lastEventSeq) lastEventSeq = Number(ev.seq);
   switch (ev.type) {
     case 'hello':
       authedOnce = true; reconnDelay = 800; clearTimeout(reconnTimer);
@@ -2239,8 +2260,13 @@ function render(ev, replay) {
       defaultCwd = ev.default_cwd || ev.cwd || '';
       S.models = ev.models || []; S.efforts = ev.efforts || S.efforts; S.defaultEffort = ev.default_effort || S.defaultEffort; S.defaultModel = ev.default_model || '';
       sendObj({ type: 'list_projects' });
-      if (attached && activeSid) sendObj({ type: 'attach_session', session_id: activeSid });
-      else show('#listView');
+      if (attached && activeSid) {
+        if (ev.active !== activeSid) {
+          const req = { type: 'attach_session', session_id: activeSid };
+          if (sessionEpoch && $('#msgs').children.length > 0) { req.resume_sid = activeSid; req.resume_epoch = sessionEpoch; req.last_seq = lastEventSeq; }
+          sendObj(req);
+        }
+      } else show('#listView');
       break;
     case 'sessions':
       S.items = ev.items || []; S.sections = ev.sections || []; S.groups = ev.groups || []; S.sessionsGroupBy = ev.sessions_group_by || 'savedEnvironment';
@@ -2251,12 +2277,35 @@ function render(ev, replay) {
       break;
     case 'attached': applyAttached(ev); break;
     case 'history': {
+      if (pendingFullClear) {
+        pendingFullClear = false;
+        $('#msgs').textContent = ''; perms.clear(); nearBottom = true;
+      }
+      if (ev.epoch) sessionEpoch = ev.epoch;
+      let maxSeq = Number(ev.last_seq) || 0;
       endStream(); toolEls.clear(); lastToolKey = ''; toolGroup = null;
       const oldMore = document.getElementById('loadMoreWrap'); if (oldMore) oldMore.remove();
-      for (const item of ev.items || []) render(item, true);
+      for (const item of ev.items || []) {
+        if (Number(item && item.seq) > maxSeq) maxSeq = Number(item.seq);
+        render(item, true);
+      }
+      lastEventSeq = maxSeq;
       endStream(); closeToolGroup();
       setWebLoadMore(!!ev.has_more, ev.before_seq || 0, ev.remaining || 0);
       scroll(true);
+      break;
+    }
+    case 'history_delta': {
+      if (ev.session_id && activeSid && ev.session_id !== activeSid) break;
+      if (ev.epoch) sessionEpoch = ev.epoch;
+      let maxSeq = Number(ev.last_seq) || 0;
+      const items = ev.items || [];
+      for (const item of items) {
+        if (Number(item && item.seq) > maxSeq) maxSeq = Number(item.seq);
+        render(item, true);
+      }
+      if (maxSeq > lastEventSeq) lastEventSeq = maxSeq;
+      if (items.length) scroll();
       break;
     }
     case 'history_more': {
@@ -2435,7 +2484,14 @@ function connect(isAuto) {
   if (!isAuto) $('#loginErr').textContent = '';
   try { if (ws) { ws.onclose = null; ws.onerror = null; ws.close(); } } catch {}
   try { ws = new WebSocket(url); } catch (e) { $('#loginErr').textContent = '地址无效'; return; }
-  ws.onopen = () => ws.send(JSON.stringify({ type: 'auth', token }));
+  ws.onopen = () => {
+    const auth = { type: 'auth', token };
+    if (attached && activeSid && sessionEpoch && $('#msgs').children.length > 0) {
+      auth.resume_sid = activeSid; auth.resume_epoch = sessionEpoch; auth.last_seq = lastEventSeq;
+    }
+    if (isAuto) { auth.reconnect = true; auth.screen = attached ? 'chat' : 'list'; }
+    ws.send(JSON.stringify(auth));
+  };
   ws.onmessage = (e) => { let m; try { m = JSON.parse(e.data); } catch { return; } if (m.type === 'auth_failed') { render(m); ws.close(); return; } render(m); };
   ws.onclose = () => {
     setStatus('');

@@ -296,8 +296,12 @@ const MAX_TRANSCRIPT_BYTES = 32 * 1024 * 1024;
 const INITIAL_HISTORY_EVENTS = 220;
 const INITIAL_HISTORY_BYTES = 1024 * 1024;
 let transcriptBytes = 0;
-function clearTranscript() { transcript = []; seq = 0; transcriptBytes = 0; }
+const SERVER_BOOT_ID = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
+let transcriptGen = 0;
+function transcriptEpoch() { return SERVER_BOOT_ID + ':' + transcriptGen; }
+function clearTranscript() { transcript = []; seq = 0; transcriptBytes = 0; transcriptGen++; }
 function evSize(ev, n) { if (Object.prototype.hasOwnProperty.call(ev, '_sz')) ev._sz = n; else Object.defineProperty(ev, '_sz', { value: n, writable: true, enumerable: false }); }
+function evStartSeq(ev, n) { if (Object.prototype.hasOwnProperty.call(ev, '_startSeq')) ev._startSeq = n; else Object.defineProperty(ev, '_startSeq', { value: n, writable: true, enumerable: false }); }
 function trimTranscript() {
   while (transcript.length > MAX_TRANSCRIPT_EVENTS || (transcriptBytes > MAX_TRANSCRIPT_BYTES && transcript.length > 1)) {
     const old = transcript.shift();
@@ -309,6 +313,7 @@ function record(ev) {
   if (ev.type === 'delta' && transcript.length) {
     const last = transcript[transcript.length - 1];
     if (last.type === 'delta' && last.kind === ev.kind) {
+      if (!last._startSeq) evStartSeq(last, last.seq);
       const add = (ev.text || '').length;
       last.text += ev.text; last.seq = ev.seq;
       evSize(last, (last._sz || 0) + add);
@@ -2917,9 +2922,48 @@ function activityEvent() {
   return { type: 'activity', active: false };
 }
 function broadcastActivity() { broadcast(activityEvent(), { store: false }); }
+function historyDelta(sinceSeq) {
+  if (!Number.isFinite(sinceSeq) || sinceSeq < 0) return null;
+  if (sinceSeq === seq) return { items: [], last_seq: seq };
+  if (sinceSeq > seq) return null;
+  if (!transcript.length) return null;
+  const firstSeq = transcript[0]._startSeq || transcript[0].seq || 0;
+  if (sinceSeq + 1 < firstSeq) return null;
+  const items = [];
+  let bytes = 0;
+  for (let i = 0; i < transcript.length; i++) {
+    const e = transcript[i];
+    if (!e || (e.seq || 0) <= sinceSeq) continue;
+    bytes += e._sz || 256;
+    if (items.length >= INITIAL_HISTORY_EVENTS || bytes > INITIAL_HISTORY_BYTES) return null;
+    items.push(e);
+  }
+  return { items, last_seq: seq };
+}
+function sendAttachedTo(ws, resumeReq) {
+  const epoch = transcriptEpoch();
+  const wantSid = resumeReq && typeof resumeReq.resume_sid === 'string' ? resumeReq.resume_sid : '';
+  const wantEpoch = resumeReq && typeof resumeReq.resume_epoch === 'string' ? resumeReq.resume_epoch : '';
+  const hasSeq = resumeReq && resumeReq.last_seq != null && resumeReq.last_seq !== '';
+  const lastSeq = hasSeq ? Number(resumeReq.last_seq) : NaN;
+  const canTryResume = !!(wantSid && wantSid === sessionInfo.session_id && wantEpoch && wantEpoch === epoch && Number.isFinite(lastSeq) && lastSeq >= 0);
+  const delta = canTryResume ? historyDelta(lastSeq) : null;
+  if (delta) {
+    sendTo(ws, { ...attachedPayload(), epoch, last_seq: delta.last_seq, resume: true, has_delta: delta.items.length > 0 });
+    if (delta.items.length > 0) {
+      sendTo(ws, { type: 'history_delta', session_id: sessionInfo.session_id, epoch, items: delta.items, last_seq: delta.last_seq });
+    }
+    sendTo(ws, activityEvent());
+    return;
+  }
+  sendTo(ws, { ...attachedPayload(), epoch, last_seq: seq, resume: false });
+  sendTo(ws, { type: 'history', epoch, last_seq: seq, ...historyPage() });
+  sendTo(ws, activityEvent());
+}
 function broadcastAttached() {
-  broadcast(attachedPayload(), { store: false });
-  broadcast({ type: 'history', ...historyPage() }, { store: false });
+  const epoch = transcriptEpoch();
+  broadcast({ ...attachedPayload(), epoch, last_seq: seq, resume: false }, { store: false });
+  broadcast({ type: 'history', epoch, last_seq: seq, ...historyPage() }, { store: false });
   broadcastActivity();
 }
 
@@ -3192,7 +3236,7 @@ function reconcileDesktopForkLinks() {
 }
 
 /** 手机端打开某个会话。live 桌面会话 → 只读镜像；fork=true → 派生副本由手机控制；历史会话 → 直接续接。 */
-function attachSession(sid, fork, opts = {}) {
+function attachSession(sid, fork, opts = {}, ws = null, resumeReq = null) {
   if (!sid) return;
   // 桌面端 Rewind / Fork 之后旧 cli id 会被换掉（记在记录的 priorCliSessionIds / rewindEdges 里）：
   // 点的是旧 id 时自动跳到该桌面会话现在正在用的 cli 会话
@@ -3203,7 +3247,10 @@ function attachSession(sid, fork, opts = {}) {
   } catch {}
   const ov0 = overrideOf(sid);
   if (ov0 && ov0.superseded_by) { log('该分支已被新分支取代，改附:', String(sid).slice(0, 8), '→', String(ov0.superseded_by).slice(0, 8)); sid = String(ov0.superseded_by); }
-  if (attachMode !== 'none' && sessionInfo.session_id === sid && !fork && attachMode !== 'pending') { broadcastAttached(); return; }
+  if (attachMode !== 'none' && sessionInfo.session_id === sid && !fork && attachMode !== 'pending') {
+    if (ws) sendAttachedTo(ws, resumeReq); else broadcastAttached();
+    return;
+  }
 
   const liveNow = listLiveSessions();
   const live = liveNow.find((s) => s.sessionId === sid) || null;
@@ -3237,8 +3284,11 @@ function attachSession(sid, fork, opts = {}) {
   // 不用桌面端记录/历史目录的元信息（新建或没发过消息的分支还可能没有转录文件）。
   const bi = !fork && !desktopLive ? branchInfoFor(sid) : null;
   if (bi) {
-    // 当前正在跑的就是这条分支（有 child 进程 / 正在启动）：不重拉进程，直接重发 attached/history
-    if (attachMode === 'child' && sessionInfo.session_id === sid && (child || pendingAttach || (childLaunch && childLaunch.sid === sid))) { broadcastAttached(); return; }
+    // 当前正在跑的就是这条分支（有 child 进程 / 正在启动）：不重拉进程，直接回复 attached/history（支持增量续接）
+    if (attachMode === 'child' && sessionInfo.session_id === sid && (child || pendingAttach || (childLaunch && childLaunch.sid === sid))) {
+      if (ws) sendAttachedTo(ws, resumeReq); else broadcastAttached();
+      return;
+    }
     const root = branchRootOf(bi);
     const cwd = bi.cwd || CWD;
     const ownFile = findTranscriptInRoot(root, sid, cwd) || findTranscript(sid, cwd);
@@ -3669,7 +3719,7 @@ function handleClientMessage(ws, msg) {
       if (typeof msg.model === 'string' && msg.model.trim()) fopts.model = msg.model.trim();
       if (typeof msg.effort === 'string' && ['low', 'medium', 'high', 'xhigh', 'max'].includes(msg.effort.trim().toLowerCase())) fopts.effort = msg.effort.trim().toLowerCase();
       if (typeof msg.ultracode === 'boolean') fopts.ultracode = msg.ultracode;
-      attachSession(String(msg.session_id || ''), !!msg.fork, fopts);
+      attachSession(String(msg.session_id || ''), !!msg.fork, fopts, ws, msg);
       break;
     }
     case 'load_history': {
@@ -4033,10 +4083,9 @@ wss.on('connection', (ws, req) => {
         const mi = modelsInfo();
         sendTo(ws, { type: 'hello', cwd: CWD, default_cwd: CWD, active: attachMode !== 'none' ? sessionInfo.session_id : null, busy, mode: attachMode, platform: process.platform, models: mi.models, efforts: mi.efforts, default_effort: mi.default_effort, default_model: mi.default_model });
         sendTo(ws, sessionsPayload());
-        if (attachMode !== 'none') { // 服务端已有活动会话（重连或另一台设备正在使用）→ 直接进入
-          sendTo(ws, attachedPayload());
-          sendTo(ws, { type: 'history', ...historyPage() });
-          sendTo(ws, activityEvent());
+        const skipAutoAttach = !!(msg.reconnect && typeof msg.screen === 'string' && msg.screen && msg.screen !== 'chat');
+        if (attachMode !== 'none' && !skipAutoAttach) { // 服务端已有活动会话（重连或另一台设备正在使用）→ 直接进入或增量续接
+          sendAttachedTo(ws, msg);
         }
       } else {
         sendTo(ws, { type: 'auth_failed' });

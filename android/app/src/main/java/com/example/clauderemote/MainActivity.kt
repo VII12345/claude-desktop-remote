@@ -55,6 +55,10 @@ class MainActivity : Activity() {
     private var wantConnected = false
     private var authed = false
     private var reconnectAttempts = 0
+    private var reconnectRunnable: Runnable? = null
+    private var lastEventSeq = 0L
+    private var sessionEpoch = ""
+    private var pendingFullHistoryClear = false
     private var currentUrl = ""
     private var currentToken = ""
     private var screen = "login"          // login | list | chat | settings
@@ -629,6 +633,8 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         stopActivityAnim(); stopDotAnim()
         wantConnected = false
+        reconnectRunnable?.let { main.removeCallbacks(it) }
+        reconnectRunnable = null
         ws?.close(1000, "bye")
         wsExec.shutdownNow()
         super.onDestroy()
@@ -2384,14 +2390,30 @@ class MainActivity : Activity() {
     }
 
     private fun openSocket() {
+        reconnectRunnable?.let { main.removeCallbacks(it) }
+        reconnectRunnable = null
         ws?.cancel()
         authed = false
         connectBtn.isEnabled = false
         connectBtn.text = "连接中…"
+        val snapToken = currentToken
+        val snapSid = activeSid
+        val snapScreen = screen
+        val snapEpoch = sessionEpoch
+        val snapSeq = lastEventSeq
+        val snapHasMsgs = ::msgBox.isInitialized && msgBox.childCount > 0
+        val snapReconn = reconnectAttempts > 0
         val req = Request.Builder().url(currentUrl).build()
         ws = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                webSocket.send(JSONObject().put("type", "auth").put("token", currentToken).toString())
+                val auth = JSONObject().put("type", "auth").put("token", snapToken)
+                if (snapScreen == "chat" && snapSid.isNotEmpty() && snapEpoch.isNotEmpty() && snapHasMsgs) {
+                    auth.put("resume_sid", snapSid).put("resume_epoch", snapEpoch).put("last_seq", snapSeq)
+                }
+                if (snapReconn) {
+                    auth.put("reconnect", true).put("screen", snapScreen)
+                }
+                webSocket.send(auth.toString())
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -2427,7 +2449,10 @@ class MainActivity : Activity() {
             reconnectAttempts++
             val delay = minOf(2000L, 500L * reconnectAttempts)
             meta.text = "连接断开，${delay / 1000.0}s 后重连…（第 $reconnectAttempts 次）"
-            main.postDelayed({ if (wantConnected) openSocket() }, delay)
+            reconnectRunnable?.let { main.removeCallbacks(it) }
+            val r = Runnable { reconnectRunnable = null; if (wantConnected) openSocket() }
+            reconnectRunnable = r
+            main.postDelayed(r, delay)
         }
     }
 
@@ -2551,6 +2576,8 @@ class MainActivity : Activity() {
             while (reader.hasNext()) {
                 when (reader.nextName()) {
                     "type" -> out.put("type", reader.nextString())
+                    "epoch" -> out.put("epoch", reader.nextString())
+                    "last_seq" -> out.put("last_seq", reader.nextLong())
                     "has_more" -> serverHasMore = reader.nextBoolean()
                     "before_seq" -> serverBeforeSeq = reader.nextLong()
                     "remaining" -> serverRemaining = reader.nextInt()
@@ -2630,6 +2657,8 @@ class MainActivity : Activity() {
     }
 
     private fun render(ev: JSONObject) {
+        val evSeq = ev.optLong("seq", 0L)
+        if (evSeq > lastEventSeq) lastEventSeq = evSeq
         when (ev.optString("type")) {
             "hello" -> {
                 val wasReconnect = wantConnected && reconnectAttempts > 0
@@ -2647,9 +2676,17 @@ class MainActivity : Activity() {
                 updateStatusDot(st)
                 updateBusyUi(st)
                 send(JSONObject().put("type", "list_projects"))
-                // 断线重连后：若之前在会话页/设置页，恢复原页面而不是弹回列表
+                // 断线重连后：若服务端当前活动会话就是本机正在看的会话，auth 阶段已自动下发 attached/history_delta，不再重复 attach
+                val activeOnServer = ev.optString("active", "")
                 when {
-                    screen == "chat" && activeSid.isNotEmpty() -> send(JSONObject().put("type", "attach_session").put("session_id", activeSid))
+                    screen == "chat" && activeSid.isNotEmpty() && activeOnServer != activeSid -> {
+                        val req = JSONObject().put("type", "attach_session").put("session_id", activeSid)
+                        if (sessionEpoch.isNotEmpty() && msgBox.childCount > 0) {
+                            req.put("resume_sid", activeSid).put("resume_epoch", sessionEpoch).put("last_seq", lastEventSeq)
+                        }
+                        send(req)
+                    }
+                    screen == "chat" && activeSid.isNotEmpty() -> { /* 等待服务端自动续接 */ }
                     screen == "settings" -> renderSettings()
                     else -> showScreen("list")
                 }
@@ -2669,9 +2706,12 @@ class MainActivity : Activity() {
             }
             "attached" -> {
                 val prevSid = activeSid
-                val sameSid = prevSid.isNotEmpty() && prevSid == ev.optString("session_id", "")
-                activeSid = ev.optString("session_id", "")
+                val nextSid = ev.optString("session_id", "")
+                val sameSid = prevSid.isNotEmpty() && prevSid == nextSid
+                val isResume = ev.optBoolean("resume", false) && sameSid && msgBox.childCount > 0
+                activeSid = nextSid
                 activeKind = ev.optString("mode", "")
+                ev.optString("epoch", "").let { if (it.isNotEmpty()) sessionEpoch = it }
                 // 切到另一个会话时清掉上一个会话残留的输入/附件；同一会话的 rewind 会紧跟着发 prefill 事件把原文填回来
                 if (prevSid.isNotEmpty() && prevSid != activeSid) { input.setText(""); if (attachments.isNotEmpty()) { attachments.clear(); renderAttachments() } }
                 // 换了会话：旁聊历史属于上一个会话的上下文，清空并从「继承主会话上下文」的默认模式重新开始
@@ -2679,7 +2719,20 @@ class MainActivity : Activity() {
                     sideChatFresh = false; sideChatBusy = false
                     sideChatHistory.clear(); sideChatAnswerViews.clear()
                 }
-                clearMessages()
+                if (isResume) {
+                    pendingFullHistoryClear = false
+                    if (!ev.optBoolean("has_delta", false)) {
+                        val ls = ev.optLong("last_seq", 0L)
+                        if (ls > lastEventSeq) lastEventSeq = ls
+                    }
+                } else if (sameSid && msgBox.childCount > 0) {
+                    // 同一会话需要全量重载时，先保留当前画面，等 history 到达时再原子替换，避免网络抖动白屏
+                    pendingFullHistoryClear = true
+                } else {
+                    pendingFullHistoryClear = false
+                    lastEventSeq = 0L
+                    clearMessages()
+                }
                 // 同一会话重新 attached（刷新/回退同步/旋转重建后重新拉取）时保留右侧面板（旁聊等）不关闭，
                 // 否则正在旁聊的输入框会被销毁而失焦；只有从别的页面进来或换了会话才走 showScreen 关面板。
                 if (screen == "chat" && sameSid) { hideOverlay() } else showScreen("chat")
@@ -2717,10 +2770,12 @@ class MainActivity : Activity() {
                 updateBusyUi(st)
                 val pending = ev.optJSONArray("pending")
                 if (pending != null) for (i in 0 until pending.length()) renderPermission(pending.getJSONObject(i))
-                // 进入会话后顺手取一次 git / 上下文（底部 chips 与右侧面板要用）
-                gitInfo = null; contextInfo = null; filesInfo = null; fileView = null
-                if (chipBranch != null) chipBranch?.text = "branch"
-                if (chipContext != null) chipContext?.text = "上下文 —"
+                // 进入会话后顺手取一次 git / 上下文（增量续接时不重置现有 chip，后台静默刷新）
+                if (!isResume) {
+                    gitInfo = null; contextInfo = null; filesInfo = null; fileView = null
+                    if (chipBranch != null) chipBranch?.text = "branch"
+                    if (chipContext != null) chipContext?.text = "上下文 —"
+                }
                 send(JSONObject().put("type", "get_git"))
                 send(JSONObject().put("type", "get_context_usage"))
             }
@@ -2730,15 +2785,25 @@ class MainActivity : Activity() {
                 loginErr.text = "访问令牌错误，请重试"
             }
             "history" -> {
-                clearStreaming()
+                if (pendingFullHistoryClear) {
+                    pendingFullHistoryClear = false
+                    clearMessages()
+                } else {
+                    clearStreaming()
+                }
+                ev.optString("epoch", "").let { if (it.isNotEmpty()) sessionEpoch = it }
+                var maxSeq = ev.optLong("last_seq", 0L)
                 val items = ev.optJSONArray("items") ?: return
                 val all = ArrayList<JSONObject>(items.length())
                 for (i in 0 until items.length()) {
                     val it = items.optJSONObject(i) ?: continue
+                    val s = it.optLong("seq", 0L)
+                    if (s > maxSeq) maxSeq = s
                     val type = it.optString("type")
                     if (type == "permission_request" || type == "permission_resolved" || type == "status" || type == "hello" || type == "history") continue
                     all.add(it)
                 }
+                lastEventSeq = maxSeq
                 localOlderHistory.clear()
                 historyLoading = false
                 historyHasMore = ev.optBoolean("has_more", false)
@@ -2763,6 +2828,30 @@ class MainActivity : Activity() {
                 } finally { bulkReplay = false }
                 updateLoadMoreBanner()
                 if (all.size > start) scrollBottom()
+            }
+            "history_delta" -> {
+                val sid = ev.optString("session_id", "")
+                if (sid.isNotEmpty() && activeSid.isNotEmpty() && sid != activeSid) return
+                ev.optString("epoch", "").let { if (it.isNotEmpty()) sessionEpoch = it }
+                var maxSeq = ev.optLong("last_seq", 0L)
+                val items = ev.optJSONArray("items")
+                var added = 0
+                if (items != null && items.length() > 0) {
+                    bulkReplay = true
+                    try {
+                        for (i in 0 until items.length()) {
+                            val it = items.optJSONObject(i) ?: continue
+                            val s = it.optLong("seq", 0L)
+                            if (s > maxSeq) maxSeq = s
+                            val type = it.optString("type")
+                            if (type == "permission_request" || type == "permission_resolved" || type == "status" || type == "hello" || type == "history") continue
+                            renderHistoryItem(it)
+                            added++
+                        }
+                    } finally { bulkReplay = false }
+                }
+                if (maxSeq > lastEventSeq) lastEventSeq = maxSeq
+                if (added > 0) scrollBottom()
             }
             "history_more" -> {
                 val sid = ev.optString("session_id", "")
