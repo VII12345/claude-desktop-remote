@@ -1,30 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- 默认主题「石墨蓝」的令牌（运行时由 ThemePalette 映射覆盖），静态资源（启动窗口/原生控件）也用它 -->
-    <color name="bg">#101319</color>
-    <color name="panel">#161B23</color>
-    <color name="surface2">#1E2430</color>
-    <color name="surface3">#2E3646</color>
-    <color name="sidebar">#0C0F14</color>
-    <color name="text">#F5F7FA</color>
-    <color name="muted">#9AA3B2</color>
-    <color name="extra_muted">#677082</color>
-    <color name="accent">#4E7CF6</color>
-    <color name="accent_bright">#93B4FF</color>
-    <color name="on_accent">#FFFFFF</color>
-    <color name="destructive">#D85656</color>
-    <color name="ok">#6CB17B</color>
-    <color name="warn">#C09664</color>
-    <color name="err">#E0857B</color>
-    <color name="dot_success">#35C264</color>
-    <color name="dot_warn">#DB932E</color>
-    <color name="dot_running">#5CAAF6</color>
-    <color name="border">#222938</color>
-    <color name="border_accent">#2D3648</color>
-    <color name="border_focus">#4E7CF6</color>
+    <!-- 默认主题「Google 深色」（Material Design 3 Tonal Blue Dark）令牌 -->
+    <color name="bg">#111318</color>
+    <color name="panel">#1B1F27</color>
+    <color name="surface2">#252B37</color>
+    <color name="surface3">#323A4B</color>
+    <color name="sidebar">#151820</color>
+    <color name="text">#E6E9F0</color>
+    <color name="muted">#A4ACB9</color>
+    <color name="extra_muted">#757D8C</color>
+    <color name="accent">#8AB4F8</color>
+    <color name="accent_bright">#AECBFA</color>
+    <color name="on_accent">#0B234A</color>
+    <color name="destructive">#F28B82</color>
+    <color name="ok">#81C995</color>
+    <color name="warn">#FDD663</color>
+    <color name="err">#F28B82</color>
+    <color name="dot_success">#34A853</color>
+    <color name="dot_warn">#FBBC04</color>
+    <color name="dot_running">#669DF6</color>
+    <color name="border">#282F3D</color>
+    <color name="border_accent">#374154</color>
+    <color name="border_focus">#8AB4F8</color>
 
     <!-- legacy names still referenced by drawables -->
-    <color name="line">#222938</color>
-    <color name="user_bubble">#2E3646</color>
-    <color name="warn_bg">#2A2620</color>
+    <color name="line">#282F3D</color>
+    <color name="user_bubble">#323A4B</color>
+    <color name="warn_bg">#2C261B</color>
 </resources>

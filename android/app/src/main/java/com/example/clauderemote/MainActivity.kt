@@ -68,7 +68,7 @@ class MainActivity : Activity() {
     private var serverPlatform = ""
 
     // 设置
-    private var palette: ThemePalette = ThemePalette.INK
+    private var palette: ThemePalette = ThemePalette.GOOGLE_DARK
     private val paletteMap = HashMap<Int, Int>()
     private var thinkingMode = "collapsed"   // full | collapsed | hidden
     private var showMeta = true
@@ -146,7 +146,7 @@ class MainActivity : Activity() {
     private var activityBaseMs = 0L
     private var activityAt = 0L
     private var activityDots: List<View> = emptyList()
-    private var activityAnims: List<android.animation.ObjectAnimator> = emptyList()
+    private var activityAnims: List<android.animation.Animator> = emptyList()
     private val activityTick = object : Runnable {
         override fun run() {
             if (!activityOn) return
@@ -234,8 +234,15 @@ class MainActivity : Activity() {
         var group: ToolGroup? = null
         fun applyExpanded(v: Boolean) {
             expanded = v
-            body.visibility = if (v) View.VISIBLE else View.GONE
-            arrow.animate().rotation(if (v) 180f else 0f).setDuration(160).start()
+            if (v) {
+                body.visibility = View.VISIBLE
+                body.alpha = 0f
+                body.translationY = -dpf(4f)
+                body.animate().alpha(1f).translationY(0f).setDuration(200).setInterpolator(m3EmphasizedDecel).start()
+            } else {
+                body.visibility = View.GONE
+            }
+            arrow.animate().rotation(if (v) 180f else 0f).setDuration(220).setInterpolator(m3Standard).start()
         }
         fun refresh() {
             inputView.visibility = if (input.isNotEmpty()) View.VISIBLE else View.GONE
@@ -256,11 +263,11 @@ class MainActivity : Activity() {
      * 再点单个工具行可看它的输入/输出。设置里打开「工具调用默认展开」时，整组与每个工具默认都展开。
      */
     private inner class ToolGroup(val headText: TextView) {
-        val root = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(3), 0, dp(3)) }
+        val root = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(4), 0, dp(4)) }
         val head = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = rippleBg(color(R.color.panel), 12, dp(1), color(R.color.border))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = rippleBg(color(R.color.panel), 16, dp(1), color(R.color.border))
             isClickable = true; isFocusable = true
         }
         val arrow: ImageView = icon(R.drawable.ic_chevron_down, 13, color(R.color.extra_muted))
@@ -312,8 +319,15 @@ class MainActivity : Activity() {
         fun applyGroupExpanded(v: Boolean) {
             if (rows.size < 2) return
             expanded = v
-            body.visibility = if (v) View.VISIBLE else View.GONE
-            arrow.animate().rotation(if (v) 180f else 0f).setDuration(160).start()
+            if (v) {
+                body.visibility = View.VISIBLE
+                body.alpha = 0f
+                body.translationY = -dpf(6f)
+                body.animate().alpha(1f).translationY(0f).setDuration(220).setInterpolator(m3EmphasizedDecel).start()
+            } else {
+                body.visibility = View.GONE
+            }
+            arrow.animate().rotation(if (v) 180f else 0f).setDuration(220).setInterpolator(m3Standard).start()
             for (t in rows) t.applyExpanded(v && toolDefaultExpanded)
         }
 
@@ -424,7 +438,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val sp = Prefs.settings(this)
-        applyPalette(sp.getString(Prefs.THEME, ThemePalette.INK.id) ?: ThemePalette.INK.id)
+        applyPalette(sp.getString(Prefs.THEME, ThemePalette.GOOGLE_DARK.id) ?: ThemePalette.GOOGLE_DARK.id)
         thinkingMode = sp.getString(Prefs.THINKING, "collapsed") ?: "collapsed"
         showMeta = sp.getBoolean(Prefs.SHOW_META, true)
         showToolResult = sp.getBoolean(Prefs.SHOW_TOOL_RESULT, true)
@@ -477,7 +491,7 @@ class MainActivity : Activity() {
         val url = urlEdit.text.toString()
         val tok = tokenEdit.text.toString()
         computeSizes()
-        applyPalette(Prefs.settings(this).getString(Prefs.THEME, ThemePalette.INK.id) ?: ThemePalette.INK.id)
+        applyPalette(Prefs.settings(this).getString(Prefs.THEME, ThemePalette.GOOGLE_DARK.id) ?: ThemePalette.GOOGLE_DARK.id)
         setContentView(buildUi())
         applySystemBars()
         urlEdit.setText(url)
@@ -513,39 +527,81 @@ class MainActivity : Activity() {
         super.onBackPressed()
     }
 
-    // ---------------------------------------------------------------- 动画小工具
-    /** 淡入：新加入的消息 / 气泡 / 工具行（桌面端那种轻微上浮）。 */
-    private fun fadeIn(v: View, dy: Float = 12f, delay: Long = 0) {
+    // ---------------------------------------------------------------- 动画小工具（Material Design 3 动效曲线）
+    private val m3EmphasizedDecel = android.view.animation.PathInterpolator(0.05f, 0.7f, 0.1f, 1.0f)
+    private val m3EmphasizedAccel = android.view.animation.PathInterpolator(0.3f, 0.0f, 0.8f, 0.15f)
+    private val m3Standard = android.view.animation.PathInterpolator(0.2f, 0.0f, 0.0f, 1.0f)
+    private val m3Spring = android.view.animation.OvershootInterpolator(1.15f)
+
+    /** 淡入：新加入的消息 / 气泡 / 工具行（M3 Emphasized Decelerate 轻微上浮）。 */
+    private fun fadeIn(v: View, dy: Float = 14f, delay: Long = 0) {
         v.alpha = 0f
         v.translationY = dpf(dy)
-        v.animate().alpha(1f).translationY(0f).setStartDelay(delay).setDuration(220).setInterpolator(android.view.animation.DecelerateInterpolator(1.6f)).start()
+        v.animate().alpha(1f).translationY(0f).setStartDelay(delay).setDuration(280).setInterpolator(m3EmphasizedDecel).start()
     }
 
-    /** 从左侧滑入（抽屉）。 */
+    /** 弹性弹出：FAB / 品牌徽标入场。 */
+    private fun bounceIn(v: View, delay: Long = 0) {
+        v.alpha = 0f
+        v.scaleX = 0.82f; v.scaleY = 0.82f
+        v.animate().alpha(1f).scaleX(1f).scaleY(1f).setStartDelay(delay).setDuration(360).setInterpolator(m3Spring).start()
+    }
+
+    /** 从左侧滑入（M3 导航抽屉）。 */
     private fun slideInFromLeft(v: View) {
         v.translationX = -dpf(340f)
-        v.animate().translationX(0f).setDuration(240).setInterpolator(android.view.animation.DecelerateInterpolator(1.5f)).start()
+        v.animate().translationX(0f).setDuration(300).setInterpolator(m3EmphasizedDecel).start()
     }
 
-    /** 从右侧滑入（右侧面板 / 弹层）。 */
+    /** 从右侧滑入（右侧面板）。 */
     private fun slideInFromRight(v: View, width: Int) {
         v.translationX = width.toFloat()
-        v.animate().translationX(0f).setDuration(240).setInterpolator(android.view.animation.DecelerateInterpolator(1.5f)).start()
+        v.animate().translationX(0f).setDuration(300).setInterpolator(m3EmphasizedDecel).start()
     }
 
-    /** 弹层卡片：缩放 + 淡入。 */
+    /** 底部抽屉滑入（M3 Modal Bottom Sheet）。 */
+    private fun slideUpIn(v: View) {
+        v.alpha = 0f
+        v.translationY = dpf(72f)
+        v.animate().alpha(1f).translationY(0f).setDuration(280).setInterpolator(m3EmphasizedDecel).start()
+    }
+
+    /** 弹层卡片：M3 缩放 + 轻微上浮淡入。 */
     private fun popIn(v: View) {
         v.alpha = 0f
-        v.scaleX = 0.94f; v.scaleY = 0.94f
-        v.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(180).setInterpolator(android.view.animation.DecelerateInterpolator(1.8f)).start()
+        v.scaleX = 0.92f; v.scaleY = 0.92f
+        v.translationY = dpf(8f)
+        v.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f).setDuration(240).setInterpolator(m3EmphasizedDecel).start()
     }
 
-    // ---------------------------------------------------------------- 绘图工具（Paseo 令牌）
+    /** M3 触控回弹缩放：按下微缩、松手回弹，不影响原有点击事件。 */
+    private fun addPressScale(v: View, scale: Float = 0.96f): View {
+        v.setOnTouchListener { view, ev ->
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> view.animate().scaleX(scale).scaleY(scale).setDuration(110).setInterpolator(m3Standard).start()
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> view.animate().scaleX(1f).scaleY(1f).setDuration(220).setInterpolator(m3Spring).start()
+            }
+            false
+        }
+        return v
+    }
+
+    // ---------------------------------------------------------------- 绘图工具（Material Design 3 令牌）
+    private fun tintAlpha(c: Int, alpha: Int): Int = (c and 0x00FFFFFF) or ((alpha and 0xFF) shl 24)
+
     private fun rounded(fill: Int, radius: Int, strokeW: Int = 0, stroke: Int = 0): GradientDrawable =
         GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             setColor(fill)
             cornerRadius = dpf(radius.toFloat())
+            if (strokeW > 0) setStroke(strokeW, stroke)
+        }
+
+    private fun roundedCorners(fill: Int, tl: Int, tr: Int, br: Int, bl: Int, strokeW: Int = 0, stroke: Int = 0): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(fill)
+            cornerRadii = floatArrayOf(dpf(tl.toFloat()), dpf(tl.toFloat()), dpf(tr.toFloat()), dpf(tr.toFloat()), dpf(br.toFloat()), dpf(br.toFloat()), dpf(bl.toFloat()), dpf(bl.toFloat()))
             if (strokeW > 0) setStroke(strokeW, stroke)
         }
 
@@ -556,7 +612,7 @@ class MainActivity : Activity() {
             if (strokeW > 0) setStroke(strokeW, stroke)
         }
 
-    /** 按压高亮，Paseo 的 interactionHighlight：深色主题白色 8% 叠层，浅色主题黑色 8%。 */
+    /** 按压高亮，Material 3 state layer。 */
     private fun rippleBg(fill: Int, radius: Int, strokeW: Int = 0, stroke: Int = 0): RippleDrawable =
         RippleDrawable(ColorStateList.valueOf(hiLight()), rounded(fill, radius, strokeW, stroke), null)
 
@@ -623,10 +679,15 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 关掉当前弹层（模式菜单 / 新建会话对话框）。 */
-    private fun hideOverlay() {
-        overlay?.let { (it.parent as? ViewGroup)?.removeView(it) }
+    /** 关掉当前弹层（带平滑淡出动画）。 */
+    private fun hideOverlay(instant: Boolean = false) {
+        val ov = overlay ?: return
         overlay = null
+        if (instant) { (ov.parent as? ViewGroup)?.removeView(ov); return }
+        (ov as? ViewGroup)?.getChildAt(0)?.animate()?.scaleX(0.95f)?.scaleY(0.95f)?.alpha(0f)?.setDuration(150)?.setInterpolator(m3EmphasizedAccel)?.start()
+        ov.animate().alpha(0f).setDuration(160).setInterpolator(m3EmphasizedAccel).withEndAction {
+            (ov.parent as? ViewGroup)?.removeView(ov)
+        }.start()
     }
 
     // ---------------------------------------------------------------- UI 构建
@@ -654,7 +715,7 @@ class MainActivity : Activity() {
     private fun rootOfViews(): FrameLayout = rootHost
 
     private fun showScreen(s: String) {
-        hideOverlay()
+        hideOverlay(instant = true)
         closeDrawer(instant = true)
         closeRightPanel(instant = true)
         if (s != "chat") { activityOn = false; main.removeCallbacks(activityTick); stopActivityAnim() }
@@ -664,7 +725,11 @@ class MainActivity : Activity() {
         chatView.visibility = if (s == "chat") View.VISIBLE else View.GONE
         settingsHost.visibility = if (s == "settings") View.VISIBLE else View.GONE
         val target = when (s) { "login" -> loginView; "list" -> listView; "chat" -> chatView; "settings" -> settingsHost; else -> null }
-        if (target != null) { target.alpha = 0f; target.animate().alpha(1f).setDuration(180).start() }
+        if (target != null) {
+            target.alpha = 0f
+            target.translationY = dpf(10f)
+            target.animate().alpha(1f).translationY(0f).setDuration(260).setInterpolator(m3EmphasizedDecel).start()
+        }
     }
 
     private fun editField(hint: String, numeric: Boolean = false): EditText =
@@ -675,10 +740,10 @@ class MainActivity : Activity() {
             textSize = 15f
             isSingleLine = true
             inputType = if (numeric) InputType.TYPE_CLASS_NUMBER else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = rounded(color(R.color.surface2), 12, dp(1), color(R.color.border))
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = rounded(color(R.color.surface2), 16, dp(1), color(R.color.border))
             setOnFocusChangeListener { _, has ->
-                background = rounded(color(R.color.surface2), 12, dp(1), if (has) color(R.color.border_focus) else color(R.color.border))
+                background = rounded(color(R.color.surface2), 16, if (has) dp(2) else dp(1), if (has) color(R.color.border_focus) else color(R.color.border))
             }
             tintInput(this)
         }
@@ -692,35 +757,37 @@ class MainActivity : Activity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(22), dp(26), dp(22), dp(22))
-            background = rounded(color(R.color.panel), 20, dp(1), color(R.color.border_accent))
-            elevation = dpf(6f)
+            setPadding(dp(24), dp(30), dp(24), dp(24))
+            background = rounded(color(R.color.panel), 28, dp(1), color(R.color.border))
+            elevation = dpf(8f)
         }
         val logo = FrameLayout(this).apply {
-            background = rounded(color(R.color.accent), 17)
-            elevation = dpf(4f)
-            addView(icon(R.drawable.ic_spark, 28, onAccent()), FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER))
+            background = rounded(color(R.color.accent), 20)
+            elevation = dpf(5f)
+            addView(icon(R.drawable.ic_spark, 30, onAccent()), FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER))
         }
-        card.addView(logo, lp(width = 56, height = 56, bottom = 14))
-        card.addView(text("Claude 远程", 23f, color(R.color.text), bold = true).apply { gravity = Gravity.CENTER }, lp(width = -1))
-        card.addView(text("连接到电脑上运行的桥接服务（server.js）", 13f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 6, bottom = 20, width = -1))
+        card.addView(logo, lp(width = 64, height = 64, bottom = 16))
+        bounceIn(logo, 80)
+        card.addView(text("Claude 远程", 24f, color(R.color.text), bold = true).apply { gravity = Gravity.CENTER; letterSpacing = -0.01f }, lp(width = -1))
+        card.addView(text("连接到电脑上运行的桥接服务（server.js）", 13f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 6, bottom = 24, width = -1))
 
         urlEdit = editField("ws://192.168.x.x:8787/ws")
         card.addView(urlEdit, lp(width = -1))
         tokenEdit = editField("访问令牌（服务端启动时打印）", numeric = true)
-        card.addView(tokenEdit, lp(top = 10, width = -1))
+        card.addView(tokenEdit, lp(top = 12, width = -1))
 
         connectBtn = text("连接到主机", 15f, onAccent(), medium = true).apply {
             gravity = Gravity.CENTER
-            background = rippleBg(color(R.color.accent), 14)
-            elevation = dpf(3f)
+            background = rippleBg(color(R.color.accent), 999)
+            elevation = dpf(4f)
             isClickable = true; isFocusable = true
             setOnClickListener { startConnect() }
         }
-        card.addView(connectBtn, lp(top = 16, width = -1, height = 46))
+        addPressScale(connectBtn, 0.96f)
+        card.addView(connectBtn, lp(top = 20, width = -1, height = 50))
 
         loginErr = text("", 13f, color(R.color.err)).apply { gravity = Gravity.CENTER }
-        card.addView(loginErr, lp(top = 10, width = -1))
+        card.addView(loginErr, lp(top = 12, width = -1))
         box.addView(card, lp(width = loginW))
         return box
     }
@@ -730,92 +797,85 @@ class MainActivity : Activity() {
         val rootWrap = FrameLayout(this)
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        // 顶栏：左侧抽屉按钮 + 品牌 + 归档切换 + 刷新 + 新建
+        // M3 顶栏：左侧抽屉按钮 + 品牌 + 归档切换 + 刷新 + 设置
         val headerWrap = FrameLayout(this)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(8), dp(8), dp(8), dp(8))
         }
-        header.addView(iconBtn(R.drawable.ic_menu, color(R.color.text)) { toggleDrawer() })
+        header.addView(iconBtn(R.drawable.ic_menu, color(R.color.text), size = 40, iconSize = 21) { toggleDrawer() })
         val logo = FrameLayout(this).apply {
-            background = rounded(color(R.color.accent), 9)
-            addView(icon(R.drawable.ic_spark, 15, onAccent()), FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER))
+            background = rounded(color(R.color.accent), 11)
+            elevation = dpf(2f)
+            addView(icon(R.drawable.ic_spark, 16, onAccent()), FrameLayout.LayoutParams(dp(16), dp(16), Gravity.CENTER))
         }
-        header.addView(logo, lp(start = 4, width = 26, height = 26))
-        header.addView(text("Claude 远程", 17f, color(R.color.text), bold = true), lp(start = 8))
+        header.addView(logo, lp(start = 6, width = 30, height = 30))
+        header.addView(text("Claude 远程", 19f, color(R.color.text), medium = true).apply { letterSpacing = -0.01f }, lp(start = 10))
         header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        val archBtn = iconBtn(R.drawable.ic_archive, if (showArchived) color(R.color.accent_bright) else color(R.color.muted)) { showArchived = !showArchived; renderSessions(lastSessionsItems) }
+        val archBtn = iconBtn(R.drawable.ic_archive, if (showArchived) color(R.color.accent_bright) else color(R.color.muted), size = 40, iconSize = 20) { showArchived = !showArchived; renderSessions(lastSessionsItems) }
         archBtn.contentDescription = "已归档"
         header.addView(archBtn)
-        header.addView(iconBtn(R.drawable.ic_refresh, color(R.color.muted)) { send(JSONObject().put("type", "list_sessions")); send(JSONObject().put("type", "list_projects")) })
-        header.addView(iconBtn(R.drawable.ic_settings, color(R.color.muted)) { openSettings() })
-        headerWrap.addView(header, fplp(listW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 6, start = 0, end = 0))
-        col.addView(headerWrap, LinearLayout.LayoutParams(-1, dp(58)))
+        header.addView(iconBtn(R.drawable.ic_refresh, color(R.color.muted), size = 40, iconSize = 20) { send(JSONObject().put("type", "list_sessions")); send(JSONObject().put("type", "list_projects")) })
+        header.addView(iconBtn(R.drawable.ic_settings, color(R.color.muted), size = 40, iconSize = 20) { openSettings() })
+        headerWrap.addView(header, fplp(listW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 4, start = 0, end = 0))
+        col.addView(headerWrap, LinearLayout.LayoutParams(-1, dp(60)))
         col.addView(divider(), lp(width = -1, height = 1))
 
         val scroll = tidyScroll(ScrollView(this).apply { isFillViewport = true })
         val frame = FrameLayout(this)
         sessionsBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), 0, dp(8), dp(16))
+            setPadding(dp(10), dp(4), dp(10), dp(88))
         }
         frame.addView(sessionsBox, fplp(listW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 0, start = 0, end = 0))
         scroll.addView(frame, ViewGroup.LayoutParams(-1, -2))
         col.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         rootWrap.addView(col, FrameLayout.LayoutParams(-1, -1))
 
-        // 浮动"新建会话"按钮（带轻微呼吸阴影动画）
+        // Material 3 圆角方形 FAB（18dp 圆角 + 弹性入场 + 触控缩放）
         val fab = FrameLayout(this).apply {
-            background = rippleCircle(color(R.color.accent))
+            background = rippleBg(color(R.color.accent), 18)
             isClickable = true; isFocusable = true
-            elevation = dpf(6f)
+            elevation = dpf(8f)
             setOnClickListener { showNewSessionDialog() }
-            addView(icon(R.drawable.ic_plus, 20, onAccent()), FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+            addView(icon(R.drawable.ic_plus, 24, onAccent()), FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
         }
-        val sideMargin = maxOf(dp(16), (screenW - dp(listW)) / 2 + dp(12))
-        rootWrap.addView(fab, fplp(52, 52, Gravity.BOTTOM or Gravity.END, bottom = 22, end = 0).apply { rightMargin = sideMargin })
+        addPressScale(fab, 0.92f)
+        bounceIn(fab, 180)
+        val sideMargin = maxOf(dp(18), (screenW - dp(listW)) / 2 + dp(14))
+        rootWrap.addView(fab, fplp(56, 56, Gravity.BOTTOM or Gravity.END, bottom = 24, end = 0).apply { rightMargin = sideMargin })
         return rootWrap
     }
 
     private fun buildChat(): LinearLayout {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
-        // 顶栏：抽屉按钮（左侧会话记录）+ 标题列 + 状态点 + 右侧详情/操作按钮
+        // M3 顶栏：无边框圆形波纹抽屉按钮 + 标题列 + 状态点 + 详情按钮
         val headerWrap = FrameLayout(this)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(8), dp(4), dp(8))
+            setPadding(dp(4), dp(8), dp(4), dp(8))
         }
-        val drawerBtn = FrameLayout(this).apply {
-            background = rounded(color(R.color.surface2), 10, dp(1), color(R.color.border))
-            isClickable = true; isFocusable = true
-            setOnClickListener { toggleDrawer() }
-            addView(icon(R.drawable.ic_menu, 18, color(R.color.text)), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
-        }
-        header.addView(drawerBtn, lp(start = 6, width = 36, height = 36))
+        val drawerBtn = iconBtn(R.drawable.ic_menu, color(R.color.text), size = 40, iconSize = 20) { toggleDrawer() }
+        header.addView(drawerBtn, lp(start = 4, width = 40, height = 40))
         val titleCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        titleText = text("Claude 远程", 15f, color(R.color.text), medium = true).apply {
+        titleText = text("Claude 远程", 16f, color(R.color.text), medium = true).apply {
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END; setTextIsSelectable(false)
         }
-        titleCol.addView(titleText, lp(start = 8, width = -1))
+        titleCol.addView(titleText, lp(start = 6, width = -1))
         meta = text("未连接", 12f, color(R.color.muted)).apply {
             maxLines = 1; isSingleLine = true; ellipsize = TextUtils.TruncateAt.START; setTextIsSelectable(false)
         }
-        titleCol.addView(meta, lp(start = 8, top = 2, width = -1))
+        titleCol.addView(meta, lp(start = 6, top = 2, width = -1))
         header.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
         dot = View(this).apply { background = oval(color(R.color.extra_muted)) }
-        header.addView(dot, lp(start = 2, end = 6, width = 8, height = 8))
-        val moreBtn = FrameLayout(this).apply {
-            background = rounded(color(R.color.surface2), 10, dp(1), color(R.color.border))
-            isClickable = true; isFocusable = true
-            setOnClickListener { openRightPanel("actions") }
-            addView(icon(R.drawable.ic_more, 18, color(R.color.text)), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
-        }
-        header.addView(moreBtn, lp(end = 4, width = 36, height = 36))
+        header.addView(dot, lp(start = 2, end = 6, width = 9, height = 9))
+        val moreBtn = iconBtn(R.drawable.ic_more, color(R.color.text), size = 40, iconSize = 20) { openRightPanel("actions") }
+        header.addView(moreBtn, lp(end = 4, width = 40, height = 40))
         headerWrap.addView(header, fplp(chatW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 4, start = 0, end = 0))
-        col.addView(headerWrap, LinearLayout.LayoutParams(-1, dp(58)))
+        col.addView(headerWrap, LinearLayout.LayoutParams(-1, dp(60)))
         col.addView(divider(), lp(width = -1, height = 1))
 
         // 消息区
@@ -836,30 +896,33 @@ class MainActivity : Activity() {
             setPadding(dp(8), dp(4), dp(8), dp(10))
         }
 
-        // 活动状态行（仿桌面端）：Thinking 1m 17s / <工具描述> 53s，左侧三个橙色脉冲点，右侧箭头
+        // M3 胶囊活动状态条：Thinking / 工具执行 + Google 风格三点波浪跳动动画
         activityRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(4), dp(6), dp(6))
+            setPadding(dp(14), dp(8), dp(12), dp(8))
+            background = rounded(color(R.color.panel), 999, dp(1), color(R.color.border))
+            elevation = dpf(1f)
             visibility = View.GONE
         }
-        val dotsBox = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        val dotsBox = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; clipChildren = false }
         val dots = ArrayList<View>()
+        val dotColors = intArrayOf(color(R.color.accent), color(R.color.dot_running), color(R.color.dot_warn))
         for (i in 0 until 3) {
-            val dv = View(this).apply { background = oval(color(R.color.dot_warn)) }
+            val dv = View(this).apply { background = oval(dotColors[i % dotColors.size]) }
             dots.add(dv)
-            dotsBox.addView(dv, lp(width = 5, height = 5).apply { if (i > 0) leftMargin = dp(2) })
+            dotsBox.addView(dv, lp(width = 6, height = 6).apply { if (i > 0) leftMargin = dp(4) })
         }
         activityDots = dots
-        activityRow!!.addView(dotsBox, lp(end = 8, width = -2))
+        activityRow!!.addView(dotsBox, lp(end = 10, width = -2))
         activityLabel = closeable(text("", 13f, color(R.color.text), medium = true)).apply {
             maxLines = 1; ellipsize = TextUtils.TruncateAt.END
         }
         activityRow!!.addView(activityLabel, LinearLayout.LayoutParams(0, -2, 1f))
-        activityElapsed = closeable(text("", 13f, color(R.color.muted), mono = true)).apply { setPadding(dp(8), 0, dp(2), 0) }
+        activityElapsed = closeable(text("", 12.5f, color(R.color.muted), mono = true)).apply { setPadding(dp(8), 0, dp(2), 0) }
         activityRow!!.addView(activityElapsed, lp(width = -2))
         activityRow!!.addView(icon(R.drawable.ic_chevron_right, 13, color(R.color.extra_muted)), lp(start = 2, width = 13, height = 13))
-        footer.addView(activityRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
+        footer.addView(activityRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
 
         roBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -895,22 +958,22 @@ class MainActivity : Activity() {
 
         cbox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(10), dp(8), dp(6))
-            background = rounded(color(R.color.panel), 26, dp(1), color(R.color.border))
-            elevation = dpf(2f)
+            setPadding(dp(10), dp(12), dp(10), dp(8))
+            background = rounded(color(R.color.panel), 28, dp(1), color(R.color.border))
+            elevation = dpf(4f)
         }
         input = EditText(this).apply {
             hint = "输入消息…"
             setHintTextColor(color(R.color.extra_muted))
             setTextColor(color(R.color.text))
-            textSize = 15f
+            textSize = 15.5f
             background = null
             setPadding(dp(8), 0, dp(8), 0)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             maxLines = 6
             minLines = 1
             setOnFocusChangeListener { _, has ->
-                cbox.background = rounded(color(R.color.panel), 26, dp(1), if (has) color(R.color.border_focus) else color(R.color.border))
+                cbox.background = rounded(color(R.color.panel), 28, if (has) dp(2) else dp(1), if (has) color(R.color.border_focus) else color(R.color.border))
             }
             tintInput(this)
         }
@@ -919,8 +982,8 @@ class MainActivity : Activity() {
         val toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(42)
-            setPadding(0, dp(2), 0, 0)
+            minimumHeight = dp(44)
+            setPadding(0, dp(4), 0, 0)
         }
         // 加号：上传文件 / 拍照 / 图片（展开选择）
         val plusBtn = FrameLayout(this).apply {
@@ -929,20 +992,21 @@ class MainActivity : Activity() {
             setOnClickListener { showAttachMenu() }
             addView(icon(R.drawable.ic_plus, 18, color(R.color.muted)), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
         }
-        toolbar.addView(plusBtn, lp(width = 34, height = 34))
+        addPressScale(plusBtn, 0.92f)
+        toolbar.addView(plusBtn, lp(width = 36, height = 36))
         // 审批模式选择（点击弹菜单）
         modeBtn = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setPadding(dp(10), dp(8), dp(10), dp(8))
             background = rippleBg(Color.TRANSPARENT, 999)
             isClickable = true; isFocusable = true
             setOnClickListener { showModeMenu() }
         }
-        modeLabel = closeable(text(modeLabels[0], 13f, color(R.color.muted)))
+        modeLabel = closeable(text(modeLabels[0], 13f, color(R.color.muted), medium = true))
         modeBtn.addView(modeLabel)
-        modeBtn.addView(icon(R.drawable.ic_chevron_down, 14, color(R.color.muted)), lp(start = 2))
-        toolbar.addView(modeBtn, lp(start = 2))
+        modeBtn.addView(icon(R.drawable.ic_chevron_down, 14, color(R.color.muted)), lp(start = 3))
+        toolbar.addView(modeBtn, lp(start = 4))
         toolbar.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
 
         // 中断（停止）圆钮：运行中才显示
@@ -953,16 +1017,19 @@ class MainActivity : Activity() {
             setOnClickListener { send(JSONObject().put("type", "interrupt")) }
             addView(icon(R.drawable.ic_stop, 14, color(R.color.text)), FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER))
         }
-        toolbar.addView(intBtn, lp(end = 8, width = 36, height = 36))
+        addPressScale(intBtn, 0.92f)
+        toolbar.addView(intBtn, lp(end = 8, width = 38, height = 38))
 
-        sendIcon = icon(R.drawable.ic_arrow_up, 18, onAccent())
+        sendIcon = icon(R.drawable.ic_arrow_up, 19, onAccent())
         sendBtn = FrameLayout(this).apply {
             background = rippleCircle(color(R.color.accent))
+            elevation = dpf(2f)
             isClickable = true; isFocusable = true
             setOnClickListener { sendInput() }
-            addView(sendIcon, FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+            addView(sendIcon, FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER))
         }
-        toolbar.addView(sendBtn, lp(width = 36, height = 36))
+        addPressScale(sendBtn, 0.90f)
+        toolbar.addView(sendBtn, lp(width = 38, height = 38))
         cbox.addView(toolbar, LinearLayout.LayoutParams(-1, -2))
 
         footer.addView(cbox, LinearLayout.LayoutParams(-1, -2))
@@ -978,17 +1045,17 @@ class MainActivity : Activity() {
             val tv = text(label, 12f, color(R.color.muted), medium = true).apply {
                 setOnClickListener { onClick() }
                 isClickable = true; isFocusable = true
-                setPadding(dp(9), dp(6), dp(9), dp(6))
+                setPadding(dp(11), dp(7), dp(11), dp(7))
                 background = rippleBg(color(R.color.surface2), 999, dp(1), color(R.color.border))
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                maxWidth = dp(170)
+                maxWidth = dp(175)
             }
             val d = resources.getDrawable(iconRes, theme).mutate()
-            d.setTint(color(R.color.muted))
+            d.setTint(color(R.color.accent_bright))
             d.setBounds(0, 0, dp(13), dp(13))
             tv.setCompoundDrawables(d, null, null, null)
-            tv.compoundDrawablePadding = dp(5)
+            tv.compoundDrawablePadding = dp(6)
             return tv
         }
         chipFolder = chip(R.drawable.ic_folder, "项目", { openRightPanel("files") })
@@ -1015,7 +1082,7 @@ class MainActivity : Activity() {
 
     /** 审批模式弹层：按当前主题自绘的浮层卡片（不用系统 PopupMenu——它按固定深色 Material 主题画，浅色下会弹成黑底）。 */
     private fun showModeMenu() {
-        hideOverlay()
+        hideOverlay(instant = true)
         val scrim = FrameLayout(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             isClickable = true
@@ -1023,8 +1090,9 @@ class MainActivity : Activity() {
         }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-            background = rounded(color(R.color.panel), 14, dp(1), color(R.color.border_accent))
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            background = rounded(color(R.color.panel), 20, dp(1), color(R.color.border_accent))
+            elevation = dpf(10f)
             isClickable = true
             setOnClickListener { }
         }
@@ -1034,8 +1102,8 @@ class MainActivity : Activity() {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12), 0, dp(10), 0)
-                background = rippleBg(if (selected) color(R.color.surface2) else Color.TRANSPARENT, 10)
+                setPadding(dp(14), 0, dp(12), 0)
+                background = rippleBg(if (selected) tintAlpha(color(R.color.accent), 36) else Color.TRANSPARENT, 14)
                 isClickable = true; isFocusable = true
                 setOnClickListener {
                     hideOverlay()
@@ -1080,38 +1148,40 @@ class MainActivity : Activity() {
         val panelW = minOf(screenW - dp(44), dp(330))
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(color(R.color.sidebar), 0, dp(1), color(R.color.border))
-            elevation = dpf(10f)
+            background = roundedCorners(color(R.color.sidebar), 0, 24, 24, 0, dp(1), color(R.color.border))
+            elevation = dpf(14f)
             isClickable = true
             setOnClickListener { }
-            setPadding(dp(10), dp(10), dp(10), dp(6))
+            setPadding(dp(12), dp(12), dp(12), dp(10))
         }
         val head = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(6), dp(2), dp(8))
+            setPadding(dp(8), dp(6), dp(2), dp(10))
         }
-        head.addView(icon(R.drawable.ic_menu, 16, color(R.color.accent_bright)), lp(end = 8, width = 16, height = 16))
-        head.addView(closeable(text("对话记录", 16f, color(R.color.text), medium = true)), LinearLayout.LayoutParams(0, -2, 1f))
-        head.addView(iconBtn(R.drawable.ic_refresh, color(R.color.muted), size = 34, iconSize = 17) { send(JSONObject().put("type", "list_sessions")) })
-        head.addView(iconBtn(R.drawable.ic_x, color(R.color.muted), size = 34, iconSize = 17) { closeDrawer() })
+        head.addView(icon(R.drawable.ic_menu, 18, color(R.color.accent_bright)), lp(end = 10, width = 18, height = 18))
+        head.addView(closeable(text("对话记录", 17f, color(R.color.text), medium = true)), LinearLayout.LayoutParams(0, -2, 1f))
+        head.addView(iconBtn(R.drawable.ic_refresh, color(R.color.muted), size = 36, iconSize = 18) { send(JSONObject().put("type", "list_sessions")) })
+        head.addView(iconBtn(R.drawable.ic_x, color(R.color.muted), size = 36, iconSize = 18) { closeDrawer() })
         panel.addView(head, LinearLayout.LayoutParams(-1, -2))
         panel.addView(divider(), lp(width = -1, height = 1))
         val sv = tidyScroll(ScrollView(this).apply { isFillViewport = true })
-        drawerSessions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(4), 0, dp(12)) }
+        drawerSessions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(6), 0, dp(14)) }
         sv.addView(drawerSessions, ViewGroup.LayoutParams(-1, -2))
         panel.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
-        // 底部：新建会话 + 返回会话列表 + 设置
-        val foot = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(6), dp(4), dp(4)) }
-        val newBtn = text("＋ 新建对话", 13f, onAccent(), medium = true).apply {
+        // 底部：M3 胶囊新建按钮 + 返回会话列表 + 设置
+        val foot = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(8), dp(4), dp(4)) }
+        val newBtn = text("＋ 新建对话", 13.5f, onAccent(), medium = true).apply {
             gravity = Gravity.CENTER
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = rippleBg(color(R.color.accent), 10)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            background = rippleBg(color(R.color.accent), 999)
+            elevation = dpf(2f)
             isClickable = true; isFocusable = true
             setOnClickListener { closeDrawer(); showNewSessionDialog() }
         }
-        foot.addView(newBtn, LinearLayout.LayoutParams(0, -2, 1f))
-        foot.addView(iconBtn(R.drawable.ic_list, color(R.color.muted), size = 34, iconSize = 17) { closeDrawer(); goToList() })
-        foot.addView(iconBtn(R.drawable.ic_settings, color(R.color.muted), size = 34, iconSize = 17) { closeDrawer(); openSettings() })
+        addPressScale(newBtn, 0.96f)
+        foot.addView(newBtn, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(4) })
+        foot.addView(iconBtn(R.drawable.ic_list, color(R.color.muted), size = 38, iconSize = 18) { closeDrawer(); goToList() })
+        foot.addView(iconBtn(R.drawable.ic_settings, color(R.color.muted), size = 38, iconSize = 18) { closeDrawer(); openSettings() })
         panel.addView(divider(), lp(width = -1, height = 1))
         panel.addView(foot, LinearLayout.LayoutParams(-1, -2))
 
@@ -1119,7 +1189,7 @@ class MainActivity : Activity() {
         rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
         drawerScrim = scrim
         drawerBox = panel
-        scrim.animate().alpha(1f).setDuration(180).start()
+        scrim.animate().alpha(1f).setDuration(220).setInterpolator(m3Standard).start()
         slideInFromLeft(panel)
         renderDrawer()
     }
@@ -1129,8 +1199,8 @@ class MainActivity : Activity() {
         drawerScrim = null; drawerBox = null; drawerSessions = null
         if (instant) { (scrim.parent as? ViewGroup)?.removeView(scrim); return }
         val panel = scrim.getChildAt(0)
-        panel?.animate()?.translationX(-dpf(340f))?.setDuration(180)?.start()
-        scrim.animate().alpha(0f).setDuration(180).withEndAction { (scrim.parent as? ViewGroup)?.removeView(scrim) }.start()
+        panel?.animate()?.translationX(-dpf(340f))?.setDuration(220)?.setInterpolator(m3EmphasizedAccel)?.start()
+        scrim.animate().alpha(0f).setDuration(220).setInterpolator(m3EmphasizedAccel).withEndAction { (scrim.parent as? ViewGroup)?.removeView(scrim) }.start()
     }
 
     private fun renderDrawer() {
@@ -1608,40 +1678,40 @@ class MainActivity : Activity() {
             val panelW = minOf(screenW - dp(20), dp(392))
             val panel = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = rounded(color(R.color.panel), 0, dp(1), color(R.color.border))
-                elevation = dpf(10f)
+                background = roundedCorners(color(R.color.panel), 24, 0, 0, 24, dp(1), color(R.color.border))
+                elevation = dpf(14f)
                 isClickable = true; setOnClickListener { }
             }
-            val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(10), dp(6), dp(10)) }
-            head.addView(closeable(text("会话详情", 16f, color(R.color.text), medium = true)), LinearLayout.LayoutParams(0, -2, 1f))
-            head.addView(iconBtn(R.drawable.ic_x, color(R.color.muted), size = 34, iconSize = 17) { closeRightPanel() })
+            val head = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(18), dp(12), dp(8), dp(12)) }
+            head.addView(closeable(text("会话详情", 17f, color(R.color.text), medium = true)), LinearLayout.LayoutParams(0, -2, 1f))
+            head.addView(iconBtn(R.drawable.ic_x, color(R.color.muted), size = 36, iconSize = 18) { closeRightPanel() })
             panel.addView(head, LinearLayout.LayoutParams(-1, -2))
             panel.addView(divider(), lp(width = -1, height = 1))
             val tabs = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(dp(4), dp(4), dp(4), dp(4))
-                background = rounded(color(R.color.bg), 12, dp(1), color(R.color.border))
+                background = rounded(color(R.color.bg), 999, dp(1), color(R.color.border))
             }
             val tabDefs = listOf("actions" to "操作", "files" to "文件", "git" to "Git", "context" to "上下文", "sidechat" to "旁聊")
             for ((tid, label) in tabDefs) {
                 val b = text(label, 12.5f, color(R.color.muted), medium = true).apply {
                     gravity = Gravity.CENTER
-                    setPadding(dp(2), dp(7), dp(2), dp(7))
+                    setPadding(dp(2), dp(8), dp(2), dp(8))
                     isClickable = true; isFocusable = true
                     tag = tid
                     setOnClickListener { rightTab = tid; renderRightPanel(); onRightTab(tid) }
                 }
-                tabs.addView(b, LinearLayout.LayoutParams(0, -2, 1f).apply { if (tid != "actions") leftMargin = dp(3) })
+                tabs.addView(b, LinearLayout.LayoutParams(0, -2, 1f).apply { if (tid != "actions") leftMargin = dp(2) })
             }
-            panel.addView(tabs, lp(start = 10, end = 10, top = 8, bottom = 4, width = -1))
+            panel.addView(tabs, lp(start = 12, end = 12, top = 10, bottom = 6, width = -1))
             val sv = tidyScroll(ScrollView(this).apply { isFillViewport = true })
-            rightBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(4), dp(14), dp(20)) }
+            rightBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(6), dp(16), dp(22)) }
             sv.addView(rightBody, ViewGroup.LayoutParams(-1, -2))
             panel.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
             scrim.addView(panel, FrameLayout.LayoutParams(panelW, -1, Gravity.END))
             rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
             rightScrim = scrim; rightPanel = panel
-            scrim.animate().alpha(1f).setDuration(180).start()
+            scrim.animate().alpha(1f).setDuration(220).setInterpolator(m3Standard).start()
             slideInFromRight(panel, panelW)
         }
         renderRightPanel()
@@ -1662,20 +1732,20 @@ class MainActivity : Activity() {
         rightScrim = null; rightPanel = null; rightBody = null
         if (instant) { (scrim.parent as? ViewGroup)?.removeView(scrim); return }
         val panel = scrim.getChildAt(0)
-        panel?.animate()?.translationX(panel.width.toFloat())?.setDuration(180)?.start()
-        scrim.animate().alpha(0f).setDuration(180).withEndAction { (scrim.parent as? ViewGroup)?.removeView(scrim) }.start()
+        panel?.animate()?.translationX(panel.width.toFloat())?.setDuration(220)?.setInterpolator(m3EmphasizedAccel)?.start()
+        scrim.animate().alpha(0f).setDuration(220).setInterpolator(m3EmphasizedAccel).withEndAction { (scrim.parent as? ViewGroup)?.removeView(scrim) }.start()
     }
 
     private fun renderRightPanel() {
         val body = rightBody ?: return
         val panel = rightPanel ?: return
-        // 标签高亮
+        // M3 胶囊标签高亮
         (panel.getChildAt(2) as? LinearLayout)?.let { tabs ->
             for (i in 0 until tabs.childCount) {
                 val v = tabs.getChildAt(i) as? TextView ?: continue
                 val active = v.tag == rightTab
-                v.setTextColor(if (active) color(R.color.text) else color(R.color.muted))
-                v.background = if (active) rounded(color(R.color.surface2), 10, dp(1), color(R.color.border_accent)) else rippleBg(Color.TRANSPARENT, 10)
+                v.setTextColor(if (active) color(R.color.accent_bright) else color(R.color.muted))
+                v.background = if (active) rounded(tintAlpha(color(R.color.accent), 38), 999) else rippleBg(Color.TRANSPARENT, 999)
             }
         }
         body.removeAllViews()
@@ -2582,15 +2652,11 @@ class MainActivity : Activity() {
             wrap.addView(row, lp(width = -2))
         }
         if (s.isNotEmpty()) {
-            val tv = text(s, 15f, color(R.color.text), selectable = false).apply {
-                setPadding(dp(15), dp(10), dp(15), dp(10))
-                background = GradientDrawable().apply {
-                    setColor(color(R.color.surface3))
-                    setStroke(dp(1), color(R.color.border_accent))
-                    val big = dpf(18f); val small = dpf(5f)
-                    cornerRadii = floatArrayOf(big, big, small, small, big, big, big, big)
-                }
-                setLineSpacing(dpf(3f), 1f)
+            val tv = text(s, 15.5f, color(R.color.text), selectable = false).apply {
+                setPadding(dp(16), dp(11), dp(16), dp(11))
+                background = roundedCorners(color(R.color.surface3), 22, 6, 22, 22, dp(1), tintAlpha(color(R.color.accent), 56))
+                elevation = dpf(1f)
+                setLineSpacing(dpf(3.5f), 1f)
                 setOnLongClickListener { showMessageActions(msgId, s); true }
             }
             tv.maxWidth = ((dp(chatW) - dp(40)) * 0.86f).toInt()
@@ -2616,34 +2682,35 @@ class MainActivity : Activity() {
         }
         val sheet = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(8), dp(8), dp(8), dp(14))
-            background = rounded(color(R.color.panel), 18, dp(1), color(R.color.border_accent))
+            setPadding(dp(12), dp(10), dp(12), dp(18))
+            background = roundedCorners(color(R.color.panel), 28, 28, 0, 0, dp(1), color(R.color.border))
+            elevation = dpf(14f)
             isClickable = true; setOnClickListener { }
         }
         val handle = FrameLayout(this).apply {
-            addView(View(this@MainActivity).apply { background = rounded(color(R.color.border), 2) }, FrameLayout.LayoutParams(dp(36), dp(4), Gravity.CENTER))
+            addView(View(this@MainActivity).apply { background = rounded(color(R.color.border_accent), 999) }, FrameLayout.LayoutParams(dp(40), dp(4), Gravity.CENTER))
         }
-        sheet.addView(handle, lp(top = 2, bottom = 8, width = -1))
-        sheet.addView(closeable(text("这条消息", 12f, color(R.color.muted), medium = true)), lp(start = 12, bottom = 4))
+        sheet.addView(handle, lp(top = 4, bottom = 10, width = -1))
+        sheet.addView(closeable(text("这条消息", 12f, color(R.color.muted), medium = true)), lp(start = 12, bottom = 6))
         val preview = text(text.replace("\n", " "), 13f, color(R.color.text)).apply {
             maxLines = 2; ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            background = rounded(color(R.color.surface2), 10, dp(1), color(R.color.border))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = rounded(color(R.color.surface2), 14, dp(1), color(R.color.border))
         }
-        sheet.addView(preview, lp(start = 4, end = 4, bottom = 6, width = -1))
+        sheet.addView(preview, lp(start = 4, end = 4, bottom = 8, width = -1))
         fun row(iconRes: Int, title: String, sub: String, enabled: Boolean, onClick: () -> Unit) {
             val fg = if (enabled) color(R.color.text) else color(R.color.extra_muted)
             val r = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(10), dp(10), dp(10), dp(10))
-                background = if (enabled) rippleBg(Color.TRANSPARENT, 12) else rounded(Color.TRANSPARENT, 12)
+                setPadding(dp(12), dp(11), dp(12), dp(11))
+                background = if (enabled) rippleBg(Color.TRANSPARENT, 14) else rounded(Color.TRANSPARENT, 14)
                 isClickable = enabled; isFocusable = enabled
                 if (enabled) setOnClickListener { hideOverlay(); onClick() }
             }
-            r.addView(icon(iconRes, 18, if (enabled) color(R.color.muted) else color(R.color.extra_muted)), lp(end = 12, width = 18, height = 18))
+            r.addView(icon(iconRes, 18, if (enabled) color(R.color.accent_bright) else color(R.color.extra_muted)), lp(end = 14, width = 18, height = 18))
             val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-            col.addView(closeable(text(title, 14f, fg, medium = true)))
-            col.addView(closeable(text(sub, 11f, color(R.color.muted))))
+            col.addView(closeable(text(title, 14.5f, fg, medium = true)))
+            col.addView(closeable(text(sub, 11.5f, color(R.color.muted))), lp(top = 2))
             r.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
             sheet.addView(r, lp(width = -1))
         }
@@ -2665,13 +2732,13 @@ class MainActivity : Activity() {
             val hint = if (activeKind == "live") "真同步会话：Fork 会分出一个独立的新对话（手机端控制），原对话不受影响；回退 / 编辑会改写当前对话。"
             else if (activeKind == "waiting") "桌面端刚回退了会话、还没继续：Fork / 回退 / 编辑会从这条消息处派生一个由手机控制的新分支；桌面端原会话不受影响。"
             else "只读镜像会话：Fork 会分出一个独立的新对话（手机端控制），原对话不受影响；回退 / 编辑会改写当前对话。"
-            sheet.addView(closeable(text(hint, 11f, color(R.color.extra_muted))), lp(start = 12, top = 6, end = 12, width = -1))
+            sheet.addView(closeable(text(hint, 11f, color(R.color.extra_muted))), lp(start = 12, top = 8, end = 12, width = -1))
         }
-        if (!canAct) sheet.addView(closeable(text("这条消息缺少定位信息（旧缓存），请重新进入会话后再试；目前只能复制", 11f, color(R.color.extra_muted))), lp(start = 12, top = 6, end = 12, width = -1))
+        if (!canAct) sheet.addView(closeable(text("这条消息缺少定位信息（旧缓存），请重新进入会话后再试；目前只能复制", 11f, color(R.color.extra_muted))), lp(start = 12, top = 8, end = 12, width = -1))
         scrim.addView(sheet, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
         overlay = scrim
-        popIn(sheet)
+        slideUpIn(sheet)
     }
 
     /** 编辑并发送：修改后从这条消息处派生分支并立即发送。 */
@@ -2738,26 +2805,28 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------------------------------------------------------- 权限审批卡片（精致卡片样式）
+    // ---------------------------------------------------------------- 权限审批卡片（Material 3 卡片样式）
     private fun newPermCard(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = rounded(color(R.color.panel), 14, dp(1), color(R.color.border_accent))
-        elevation = dpf(2f)
-        setPadding(dp(14), dp(14), dp(14), dp(14))
+        background = rounded(color(R.color.panel), 22, dp(1), color(R.color.border_accent))
+        elevation = dpf(4f)
+        setPadding(dp(16), dp(16), dp(16), dp(16))
     }
 
-    /** 卡片内的操作按钮：primary 用主题强调色实心填充，次要按钮用 surface2 + borderAccent 描边。 */
+    /** M3 胶囊操作按钮：primary 用主题强调色实心填充，次要按钮用 tonal surface + 细描边。 */
     private fun permBtn(label: String, iconRes: Int, primary: Boolean, onClick: () -> Unit): LinearLayout {
         val fg = if (primary) onAccent() else color(R.color.text)
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(13), 0, dp(15), 0)
-            background = if (primary) rippleBg(color(R.color.accent), 10) else rippleBg(color(R.color.surface2), 10, dp(1), color(R.color.border_accent))
+            setPadding(dp(16), 0, dp(18), 0)
+            background = if (primary) rippleBg(color(R.color.accent), 999) else rippleBg(color(R.color.surface2), 999, dp(1), color(R.color.border_accent))
+            elevation = if (primary) dpf(2f) else 0f
             isClickable = true; isFocusable = true
             setOnClickListener { onClick() }
         }
-        row.addView(icon(iconRes, 14, fg))
+        addPressScale(row, 0.95f)
+        row.addView(icon(iconRes, 15, fg))
         row.addView(closeable(text(label, 14f, fg, medium = true)), lp(start = 7))
         return row
     }
@@ -2841,7 +2910,8 @@ class MainActivity : Activity() {
             }
         }
         endToolGroup()
-        msgBox.addView(card, lp(top = 10, bottom = 6, width = -1))
+        msgBox.addView(card, lp(top = 12, bottom = 8, width = -1))
+        fadeIn(card, 14f)
         scrollBottom()
     }
 
@@ -3124,9 +3194,12 @@ class MainActivity : Activity() {
             gh.addView(closeable(text("$count", 12f, color(R.color.extra_muted))))
             sessionsBox.addView(gh, lp(width = -1))
             if (isCollapsed) return
+            var animIdx = 0
             for (it in sorted(list)) {
                 val r = buildSessionRow(it)
-                sessionsBox.addView(r, lp(width = -1))
+                sessionsBox.addView(r, lp(bottom = 4, width = -1))
+                if (animIdx < 12) fadeIn(r, 10f, delay = animIdx * 24L)
+                animIdx++
             }
         }
         addGroup("pinned", "置顶", R.drawable.ic_pin, pinned, accent = true)
@@ -3150,15 +3223,15 @@ class MainActivity : Activity() {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(10), dp(4), dp(10))
-            background = if (isActive) rippleBg(color(R.color.surface2), 13, dp(1), color(R.color.border_accent)) else rippleBg(Color.TRANSPARENT, 13)
+            setPadding(dp(12), dp(12), dp(6), dp(12))
+            background = if (isActive) rippleBg(tintAlpha(color(R.color.accent), 34), 18, dp(1), tintAlpha(color(R.color.accent), 90)) else rippleBg(color(R.color.panel), 18, dp(1), color(R.color.border))
             isClickable = true; isFocusable = true
             setOnClickListener {
                 if (drawerScrim != null) closeDrawer(instant = true)
                 send(JSONObject().put("type", "attach_session").put("session_id", sid))
             }
         }
-        // 字形 + 状态角标
+        // M3 圆角方形图标 + 在线角标
         val glyph = FrameLayout(this)
         val glyphTint = when {
             isRemote -> color(R.color.accent_bright)
@@ -3170,16 +3243,17 @@ class MainActivity : Activity() {
             live -> R.drawable.ic_terminal
             else -> R.drawable.ic_clock
         }
-        glyph.addView(icon(glyphRes, 18, glyphTint), FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER))
+        glyph.addView(icon(glyphRes, 19, glyphTint), FrameLayout.LayoutParams(dp(19), dp(19), Gravity.CENTER))
         if (live) {
             val dotColor = when { busy -> color(R.color.dot_running); isRemote -> color(R.color.accent_bright); else -> color(R.color.dot_success) }
-            glyph.addView(View(this).apply { background = oval(dotColor, dp(1) + 1, color(R.color.bg)) }, FrameLayout.LayoutParams(dp(10), dp(10), Gravity.BOTTOM or Gravity.END))
+            glyph.addView(View(this).apply { background = oval(dotColor, dp(2), color(R.color.panel)) }, FrameLayout.LayoutParams(dp(11), dp(11), Gravity.BOTTOM or Gravity.END))
         }
+        val glyphBg = if (isRemote || busy) tintAlpha(color(R.color.accent), 34) else color(R.color.surface2)
         val glyphWrap = FrameLayout(this).apply {
-            background = rounded(color(R.color.surface2), 10, dp(1), color(R.color.border))
+            background = rounded(glyphBg, 14)
             addView(glyph, FrameLayout.LayoutParams(-1, -1))
         }
-        row.addView(glyphWrap, lp(width = 36, height = 36))
+        row.addView(glyphWrap, lp(width = 40, height = 40))
 
         val main = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val name = it.optString("name", "")
@@ -3345,11 +3419,12 @@ class MainActivity : Activity() {
 
     private fun settingsCard(title: String, build: (LinearLayout) -> Unit): LinearLayout {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        col.addView(closeable(text(title, 12f, color(R.color.muted), medium = true)), lp(start = 8, bottom = 6))
+        col.addView(closeable(text(title, 12.5f, color(R.color.accent_bright), medium = true)), lp(start = 12, bottom = 8))
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = rounded(color(R.color.panel), 12, dp(1), color(R.color.border))
-            setPadding(dp(4), dp(2), dp(4), dp(2))
+            background = rounded(color(R.color.panel), 22, dp(1), color(R.color.border))
+            elevation = dpf(1f)
+            setPadding(dp(6), dp(4), dp(6), dp(4))
         }
         build(card)
         col.addView(card, lp(width = -1))
@@ -3358,51 +3433,57 @@ class MainActivity : Activity() {
 
     private fun divider(): View = View(this).apply { setBackgroundColor(color(R.color.border)) }
 
-    /** 胶囊开关的尺寸：细长的椭圆轨道（2:1）+ 圆形滑块，比原来的 46×26 更扁更椭圆。 */
-    private val SW_W = 48
-    private val SW_H = 24
-    private val SW_THUMB = 18
-    private val SW_PAD = 3
+    /** Material 3 标准开关尺寸：52×32 胶囊轨道，滑块打开放大为 24dp、关闭缩小为 16dp（弹性缩放）。 */
+    private val SW_W = 52
+    private val SW_H = 32
+    private val SW_THUMB = 24
+    private val SW_PAD = 4
 
-    /** 胶囊开关（只画外观，不带点击）：轨道为椭圆，滑块是圆；开=强调色轨道+右滑，关=灰轨+左滑。 */
+    /** Material 3 开关（只画外观，不带点击）：开=强调色实心轨+大圆滑块，关=描边浅轨+小圆滑块。 */
     private fun switchView(checked: Boolean): FrameLayout {
-        // translationX 必须设在滑块 View 上；写在 LayoutParams 的 apply 里会被解析到外层 FrameLayout（整个开关右移被裁掉）
         val thumb = View(this@MainActivity).apply {
             background = oval(thumbColor(checked))
-            elevation = dpf(1.5f)
-            if (checked) translationX = dpf((SW_W - SW_THUMB - SW_PAD * 2).toFloat())
+            elevation = dpf(2f)
+            if (checked) {
+                translationX = dpf((SW_W - SW_THUMB - SW_PAD * 2).toFloat())
+                scaleX = 1f; scaleY = 1f
+            } else {
+                scaleX = 0.67f; scaleY = 0.67f
+            }
         }
         val sw = FrameLayout(this).apply {
-            background = RippleDrawable(ColorStateList.valueOf(hiLight()), pill(if (checked) color(R.color.accent) else color(R.color.surface3)), null)
+            background = RippleDrawable(ColorStateList.valueOf(hiLight()), switchTrack(checked), null)
             clipToOutline = false
             addView(thumb, FrameLayout.LayoutParams(dp(SW_THUMB), dp(SW_THUMB), Gravity.CENTER_VERTICAL).apply { leftMargin = dp(SW_PAD) })
         }
         return sw
     }
 
-    /** 把开关从当前状态平滑滑到新状态（滑块位移 + 轨道/滑块换色），结束后回调。 */
+    private fun switchTrack(on: Boolean): GradientDrawable =
+        if (on) rounded(color(R.color.accent), SW_H / 2)
+        else rounded(color(R.color.surface2), SW_H / 2, dp(2), color(R.color.border_accent))
+
+    /** Material 3 开关动效：滑块弹性位移 + 尺寸缩放 + 轨道换色。 */
     private fun animateSwitch(sw: FrameLayout, toOn: Boolean, done: () -> Unit) {
         val thumb = sw.getChildAt(0)
-        val target = if (toOn) dpf((SW_W - SW_THUMB - SW_PAD * 2).toFloat()) else 0f
-        sw.background = pill(if (toOn) color(R.color.accent) else color(R.color.surface3))
+        val targetX = if (toOn) dpf((SW_W - SW_THUMB - SW_PAD * 2).toFloat()) else 0f
+        val targetScale = if (toOn) 1f else 0.67f
+        sw.background = switchTrack(toOn)
         thumb.background = oval(thumbColor(toOn))
-        thumb.animate().translationX(target).setDuration(170).setInterpolator(android.view.animation.DecelerateInterpolator(1.8f)).withEndAction { done() }.start()
+        thumb.animate().translationX(targetX).scaleX(targetScale).scaleY(targetScale).setDuration(220).setInterpolator(m3Spring).withEndAction { done() }.start()
     }
 
-    /** 胶囊轨道（stadium）：圆角 = 高度的一半，比纯椭圆更像系统开关。 */
-    private fun pill(fill: Int): GradientDrawable = rounded(fill, SW_H / 2)
-
-    private fun thumbColor(on: Boolean): Int = if (on) onAccent() else if (palette.light) Color.WHITE else color(R.color.muted)
+    private fun thumbColor(on: Boolean): Int = if (on) onAccent() else color(R.color.muted)
 
     private fun toggleRow(label: String, hint: String, checked: Boolean, onChange: (Boolean) -> Unit): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(12), dp(12), dp(12))
-            background = rippleBg(Color.TRANSPARENT, 10)
+            setPadding(dp(12), dp(14), dp(12), dp(14))
+            background = rippleBg(Color.TRANSPARENT, 14)
             isClickable = true; isFocusable = true
         }
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        col.addView(closeable(text(label, 15f, color(R.color.text))))
+        col.addView(closeable(text(label, 15f, color(R.color.text), medium = true)))
         if (hint.isNotEmpty()) col.addView(closeable(text(hint, 12f, color(R.color.muted))), lp(top = 3))
         row.addView(col, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(12) })
         val sw = switchView(checked)
@@ -3418,40 +3499,38 @@ class MainActivity : Activity() {
         return row
     }
 
-    /** 分段选择器：一组互斥选项（如 完整 / 折叠 / 隐藏）。 */
+    /** Material 3 胶囊分段选择器：一组互斥选项（如 完整 / 折叠 / 隐藏）。 */
     private fun segmented(label: String, hint: String, options: List<Pair<String, String>>, current: String, onSelect: (String) -> Unit): LinearLayout {
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(12), dp(12), dp(12)) }
-        col.addView(closeable(text(label, 15f, color(R.color.text))))
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(14), dp(12), dp(14)) }
+        col.addView(closeable(text(label, 15f, color(R.color.text), medium = true)))
         if (hint.isNotEmpty()) col.addView(closeable(text(hint, 12f, color(R.color.muted))), lp(top = 3))
         val seg = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(dp(3), dp(3), dp(3), dp(3))
-            background = rounded(color(R.color.surface2), 10)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            background = rounded(color(R.color.surface2), 999, dp(1), color(R.color.border))
         }
         for ((value, textLabel) in options) {
             val active = value == current
-            val activeBg = if (palette.light) color(R.color.panel) else color(R.color.surface3)
-            val b = text(textLabel, 13f, if (active) color(R.color.text) else color(R.color.muted), medium = active).apply {
+            val b = text(textLabel, 13f, if (active) color(R.color.accent_bright) else color(R.color.muted), medium = active).apply {
                 gravity = Gravity.CENTER
-                setPadding(dp(10), dp(8), dp(10), dp(8))
-                background = if (active) rounded(activeBg, 8, dp(1), color(R.color.border_accent)) else rippleBg(Color.TRANSPARENT, 8)
-                elevation = if (active && palette.light) dpf(1f) else 0f
+                setPadding(dp(10), dp(9), dp(10), dp(9))
+                background = if (active) rounded(tintAlpha(color(R.color.accent), 38), 999) else rippleBg(Color.TRANSPARENT, 999)
                 isClickable = true; isFocusable = true
                 setOnClickListener { onSelect(value) }
             }
             seg.addView(b, LinearLayout.LayoutParams(0, -2, 1f).apply { if (value != options.first().first) leftMargin = dp(4) })
         }
-        col.addView(seg, lp(top = 10, width = -1))
+        col.addView(seg, lp(top = 12, width = -1))
         return col
     }
 
-    /** 主题选择磁贴：两列网格，每个磁贴用该主题自己的令牌画一张迷你预览。 */
+    /** 主题选择磁贴：两列网格，M3 圆角与高亮选中边框。 */
     private fun themeTile(t: ThemePalette): LinearLayout {
         val selected = t.id == palette.id
         val tile = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), dp(8), dp(8), dp(8))
-            background = if (selected) rounded(color(R.color.surface2), 10, dp(1), color(R.color.accent_bright)) else rippleBg(Color.TRANSPARENT, 10, dp(1), color(R.color.border))
+            background = if (selected) rounded(tintAlpha(color(R.color.accent), 28), 16, dp(2), color(R.color.accent)) else rippleBg(Color.TRANSPARENT, 16, dp(1), color(R.color.border))
             isClickable = true; isFocusable = true
             setOnClickListener {
                 Prefs.settings(this@MainActivity).edit().putString(Prefs.THEME, t.id).apply()
@@ -3754,16 +3833,30 @@ class MainActivity : Activity() {
 
     private fun startActivityAnim() {
         if (activityAnims.isNotEmpty()) return
-        val anims = ArrayList<android.animation.ObjectAnimator>()
+        val anims = ArrayList<android.animation.Animator>()
+        val bounceDy = -dpf(4.5f)
         for ((i, dv) in activityDots.withIndex()) {
-            dv.alpha = 0.25f
-            val a = android.animation.ObjectAnimator.ofFloat(dv, "alpha", 0.25f, 1f)
-            a.duration = 420L; a.startDelay = i * 140L
-            a.repeatCount = android.animation.ValueAnimator.INFINITE
-            a.repeatMode = android.animation.ValueAnimator.REVERSE
-            a.interpolator = android.view.animation.AccelerateDecelerateInterpolator()
-            a.start()
-            anims.add(a)
+            dv.alpha = 0.35f
+            dv.translationY = 0f
+            val aAlpha = android.animation.ObjectAnimator.ofFloat(dv, "alpha", 0.35f, 1f).apply {
+                duration = 460L; repeatCount = android.animation.ValueAnimator.INFINITE; repeatMode = android.animation.ValueAnimator.REVERSE
+            }
+            val aDy = android.animation.ObjectAnimator.ofFloat(dv, "translationY", 0f, bounceDy).apply {
+                duration = 460L; repeatCount = android.animation.ValueAnimator.INFINITE; repeatMode = android.animation.ValueAnimator.REVERSE
+            }
+            val aSx = android.animation.ObjectAnimator.ofFloat(dv, "scaleX", 0.85f, 1.2f).apply {
+                duration = 460L; repeatCount = android.animation.ValueAnimator.INFINITE; repeatMode = android.animation.ValueAnimator.REVERSE
+            }
+            val aSy = android.animation.ObjectAnimator.ofFloat(dv, "scaleY", 0.85f, 1.2f).apply {
+                duration = 460L; repeatCount = android.animation.ValueAnimator.INFINITE; repeatMode = android.animation.ValueAnimator.REVERSE
+            }
+            val set = android.animation.AnimatorSet().apply {
+                playTogether(aAlpha, aDy, aSx, aSy)
+                startDelay = i * 150L
+                interpolator = android.view.animation.AccelerateDecelerateInterpolator()
+                start()
+            }
+            anims.add(set)
         }
         activityAnims = anims
     }

@@ -27,7 +27,37 @@ class ThemePalette(
         private const val OK_D = 0x6CB17B; private const val WARN_D = 0xC09664; private const val ERR_D = 0xE0857B
         private const val DOT_OK_D = 0x35C264; private const val DOT_WARN_D = 0xDB932E; private const val DOT_RUN_D = 0x5CAAF6
 
-        /** 默认：石墨蓝（冷调深色 + 钴蓝强调，与 Web 端同步）。 */
+        /** 默认：Google 深色（Material Design 3 Tonal Blue Dark）。 */
+        val GOOGLE_DARK = ThemePalette(
+            "google_dark", "Google 深色", false,
+            h(0x111318), h(0x1B1F27), h(0x252B37), h(0x323A4B), h(0x151820),
+            h(0xE6E9F0), h(0xA4ACB9), h(0x757D8C),
+            h(0x8AB4F8), h(0xAECBFA), h(0x0B234A), h(0xF28B82),
+            h(0x81C995), h(0xFDD663), h(0xF28B82),
+            h(0x34A853), h(0xFBBC04), h(0x669DF6),
+            h(0x282F3D), h(0x374154), h(0x8AB4F8),
+        )
+        /** Google 浅色（Material Design 3 Tonal Blue Light）。 */
+        val GOOGLE_LIGHT = ThemePalette(
+            "google_light", "Google 浅色", true,
+            h(0xF8F9FA), h(0xFFFFFF), h(0xEFF3FA), h(0xD3E3FD), h(0xF3F6FC),
+            h(0x1F1F1F), h(0x5F6368), h(0x80868B),
+            h(0x1A73E8), h(0x174EA6), h(0xFFFFFF), h(0xD93025),
+            h(0x1E8E3E), h(0xE37400), h(0xD93025),
+            h(0x34A853), h(0xF9AB00), h(0x1A73E8),
+            h(0xE1E5EE), h(0xC7D0E0), h(0x1A73E8),
+        )
+        /** Material 青翠（Material You Sage Dark）。 */
+        val SAGE = ThemePalette(
+            "sage", "Material 青翠", false,
+            h(0x111513), h(0x19201C), h(0x232D28), h(0x2E3B34), h(0x141916),
+            h(0xE5ECE7), h(0x9FAEA4), h(0x6F7E74),
+            h(0x81C995), h(0xA8DAB5), h(0x0B2B17), h(0xF28B82),
+            h(0x81C995), h(0xFDD663), h(0xF28B82),
+            h(0x34A853), h(0xFBBC04), h(0x669DF6),
+            h(0x26322B), h(0x34453B), h(0x81C995),
+        )
+        /** 石墨蓝（冷调深色 + 钴蓝强调，与 Web 端同步）。 */
         val INK = ThemePalette(
             "ink", "石墨蓝", false,
             h(0x101319), h(0x161B23), h(0x1E2430), h(0x2E3646), h(0x0C0F14),
@@ -65,7 +95,7 @@ class ThemePalette(
             h(0x2C2A27), h(0x3A3632), h(0xD97757),
         )
         val LIGHT = ThemePalette(
-            "light", "浅色", true,
+            "light", "暖橙浅色", true,
             h(0xF7F8FA), h(0xFFFFFF), h(0xEEF0F5), h(0xDCE0EA), h(0xF2F4F8),
             h(0x171A21), h(0x5A6270), h(0x7A8291),
             h(0xD46B48), h(0xB8502E), h(0xFFFFFF), h(0xC24138),
@@ -74,8 +104,8 @@ class ThemePalette(
             h(0xE2E6EE), h(0xCFD5E2), h(0xD46B48),
         )
 
-        val ALL: List<ThemePalette> = listOf(INK, ZINC, MIDNIGHT, CLAUDE, LIGHT)
-        fun byId(id: String?): ThemePalette = ALL.firstOrNull { it.id == id } ?: INK
+        val ALL: List<ThemePalette> = listOf(GOOGLE_DARK, GOOGLE_LIGHT, SAGE, INK, ZINC, MIDNIGHT, CLAUDE, LIGHT)
+        fun byId(id: String?): ThemePalette = ALL.firstOrNull { it.id == id } ?: GOOGLE_DARK
     }
 }
 
