@@ -1555,6 +1555,8 @@ function loadHistoryByAncestry(file) {
 const recentCompletedNotifs = new Map(); // sid -> timestamp
 function emitSessionCompleted(sid, name, project, isError = false) {
   if (!sid) return;
+  const dm = desktopMetaFor(sid);
+  if (dm && (dm.deleted || dm.archived)) return;
   const now = Date.now();
   const prev = recentCompletedNotifs.get(sid) || 0;
   if (now - prev < 5000) return;
@@ -1562,7 +1564,6 @@ function emitSessionCompleted(sid, name, project, isError = false) {
   if (recentCompletedNotifs.size > 60) {
     for (const [k, t] of recentCompletedNotifs) if (now - t > 60000) recentCompletedNotifs.delete(k);
   }
-  const dm = desktopMetaFor(sid);
   const title = name || (dm && dm.title) || (sid === sessionInfo.session_id ? sessionInfo.name : '') || ('会话 ' + String(sid).slice(0, 8));
   const proj = project || (dm && dm.project) || (sid === sessionInfo.session_id ? baseNameOf(sessionInfo.cwd) : '') || '';
   broadcast({
