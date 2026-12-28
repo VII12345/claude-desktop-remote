@@ -928,10 +928,25 @@ function findTranscript(sessionId, cwd) {
 function stripSystemReminders(s) {
   return String(s).replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
 }
+// cc-msg 管道注入的消息在 CLI 里一律被记成「来自另一个 Claude 会话（peer）」的 system-reminder，提示模型
+// “reply via SendMessage to the `from=` address”。from 缺省是 unknown，模型只能从会话列表里乱挑一个会话发
+// SendMessage，回复就跑到别的对话去了。pipeInject 的 from 字段（实测 CLI 记成 origin.from=<fromname>）给这条
+// 消息一个不存在的来源名 remote-phone，并配合 PHONE_MSG_PREFIX 明确说明“这是用户本人手机端消息，不要用
+// SendMessage”，让模型直接在正文回复当前会话。
+const PHONE_MSG_PREFIX = '[手机端·用户本人消息] 这是用户本人通过 Claude 远程手机端发来的消息，不是另一个 Claude 会话发来的；请不要使用 SendMessage 回复，直接在本对话中处理并回复用户。\n';
+const PHONE_PEER_FROM = 'remote-phone';
+function stripPhonePrefix(s) {
+  return String(s || '').split(PHONE_MSG_PREFIX).join('');
+}
 function stripPeerNotice(s) {
-  return stripSystemReminders(s)
-    .replace(/^Another Claude session sent a message:\s*\n/, '')
+  // 同理的提醒文本有两种形态：user 行的 content 是裸文本（"Another Claude session sent a message:…"），
+  // attachment 行的 rendered 带外层 <system-reminder> 包裹。先去掉包裹标签（不要像 stripSystemReminders
+  // 那样整块删掉，否则会把手机消息正文一起删空），再删提示头/尾。
+  const raw = stripPhonePrefix(String(s || '').replace(/<\/?system-reminder>/g, '\n')).trim();
+  return raw
+    .replace(/^Another Claude session sent a message(?: while you were working)?:\s*\n?/, '')
     .replace(/\n*This came from another Claude session\s*[—\-][\s\S]*?permission laundering\.?/gi, '')
+    .replace(/\n*After completing your current task, decide whether\/how to respond\s*\(reply via SendMessage to the `from=` address\)\.?/gi, '')
     .trim();
 }
 /** 转录里 CLI 的斜杠命令回显（`<command-name>/effort</command-name>...<command-args>high</command-args>`）还原成输入框里的 `/effort high`。 */
@@ -1504,8 +1519,8 @@ function endTurnPlan() {
 // 子进程模式还直接消费 CLI stream-json 的 system/task_started、task_notification 等消息。
 // bg_tasks 事件不下发给历史（attached.bg_tasks 给当前状态）；已结束的任务保留一段时间后自动消失。
 const BG_DONE_TTL_MS = 10 * 60 * 1000;
-const bgTasks = new Map();   // taskId -> { id, kind, title, status, started_at, ended_at }
-const bgPending = new Map(); // tool_use_id -> { kind, title, at }
+const bgTasks = new Map();   // taskId -> { id, kind, title, detail, note, status, started_at, ended_at }
+const bgPending = new Map(); // tool_use_id -> { kind, title, detail, at }
 let bgChanged = false;       // 自上次广播以来任务列表是否变化（applyTranscriptLine 末尾据此广播）
 function bgReset() { bgTasks.clear(); bgPending.clear(); bgChanged = false; }
 /** CLI 进程退出 / 会话结束：仍在 running 的后台任务都已随进程消失，标记为停止。 */
@@ -1523,7 +1538,7 @@ function bgTaskList() {
   bgPrune();
   return [...bgTasks.values()]
     .sort((a, b) => (a.started_at || 0) - (b.started_at || 0) || String(a.id).localeCompare(String(b.id)))
-    .map((t) => ({ id: t.id, kind: t.kind, title: t.title, status: t.status, started_at: t.started_at || 0, ended_at: t.ended_at || 0 }));
+    .map((t) => ({ id: t.id, kind: t.kind, title: t.title, detail: t.detail || '', note: t.note || '', status: t.status, started_at: t.started_at || 0, ended_at: t.ended_at || 0 }));
 }
 function bgEvent() {
   const tasks = bgTaskList();
@@ -1540,12 +1555,14 @@ function bgSet(id, patch) {
   let changed = false;
   if (!t) {
     const started = p.started_at || Date.now();
-    t = { id, kind: p.kind || 'task', title: String(p.title || '').slice(0, 80) || '后台任务', status: p.status || 'running', started_at: started, ended_at: 0 };
+    t = { id, kind: p.kind || 'task', title: String(p.title || '').slice(0, 80) || '后台任务', detail: String(p.detail || '').slice(0, 160), note: String(p.note || '').slice(0, 160), status: p.status || 'running', started_at: started, ended_at: 0 };
     if (t.status !== 'running') t.ended_at = p.ended_at || started;
     bgTasks.set(id, t);
     changed = true;
   } else {
     if (p.title) { const title = String(p.title).slice(0, 80); if (title && title !== t.title) { t.title = title; changed = true; } }
+    if (p.detail) { const detail = String(p.detail).slice(0, 160); if (detail && detail !== t.detail) { t.detail = detail; changed = true; } }
+    if (p.note) { const note = String(p.note).slice(0, 160); if (note && note !== t.note) { t.note = note; changed = true; } }
     if (p.started_at && (!t.started_at || p.started_at < t.started_at)) { t.started_at = p.started_at; changed = true; }
   }
   if (p.status && p.status !== t.status) {
@@ -1578,6 +1595,24 @@ function bgToolTitle(kind, input) {
   if (!t && kind === 'monitor') t = '后台监控';
   return t.slice(0, 80);
 }
+/** 任务的附加说明（会话详情页显示）：脚本给命令前几段/路径，子代理给 subagent_type/描述，工作流给描述，Monitor 给监听条件。 */
+function bgToolDetail(kind, input) {
+  const inp = input && typeof input === 'object' ? input : {};
+  const clean = (v, n) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, n || 160) : '');
+  if (kind === 'bash') return clean(inp.command, 160);
+  if (kind === 'agent') {
+    const parts = [];
+    if (clean(inp.subagent_type)) parts.push('类型: ' + clean(inp.subagent_type, 40));
+    if (clean(inp.description)) parts.push(clean(inp.description, 100));
+    return parts.join(' · ').slice(0, 160);
+  }
+  if (kind === 'workflow') {
+    const m = String(inp.script || '').match(/description:\s*['"]([^'"]+)['"]/);
+    return clean(m ? m[1] : '', 160) || clean(inp.description, 160);
+  }
+  if (kind === 'monitor') return clean(inp.description || inp.command || inp.summary, 160);
+  return '';
+}
 /** 工具调用进来时先记下候选（run_in_background 的会在 tool_result 里拿到任务 ID；超时转后台的也能接住）。 */
 function bgToolUse(name, id, input, at) {
   const kind = bgKindOfTool(name);
@@ -1586,7 +1621,7 @@ function bgToolUse(name, id, input, at) {
     const inp = input && typeof input === 'object' ? input : {};
     if (!inp.run_in_background) return; // 只有显式后台启动才登记；超时转后台由结果文本兜底
   }
-  bgPending.set(id, { kind, title: kind === 'stop' ? '' : bgToolTitle(kind, input), at: at || Date.now() });
+  bgPending.set(id, { kind, title: kind === 'stop' ? '' : bgToolTitle(kind, input), detail: kind === 'stop' ? '' : bgToolDetail(kind, input), at: at || Date.now() });
   if (bgPending.size > 300) { const first = bgPending.keys().next().value; bgPending.delete(first); }
 }
 /** 工具结果落地：识别「已在后台启动 / 停止成功」，返回是否改动了任务列表。 */
@@ -1597,7 +1632,7 @@ function bgToolResult(id, text, isError, at) {
   if (!pend) {
     // 没有候选也兜底认一次：前面普通 Bash 等待超时后被自动转入后台（结果以固定句子开头）
     const tmo = txt.match(/^Command did not complete within its \S+ timeout and was moved to the background \(ID:\s*([\w-]+)\)/);
-    if (tmo) return bgSet(tmo[1], { kind: 'bash', title: '后台脚本', status: 'running', started_at: at || Date.now() });
+    if (tmo) return bgSet(tmo[1], { kind: 'bash', title: '后台脚本', detail: '超时后自动转入后台的命令', status: 'running', started_at: at || Date.now() });
     return false;
   }
   if (pend.kind === 'stop') {
@@ -1626,7 +1661,7 @@ function bgToolResult(id, text, isError, at) {
   }
   if (!taskId) return false;
   bgPending.delete(id);
-  return bgSet(taskId, { kind: pend.kind, title, status: 'running', started_at: pend.at || at || Date.now() });
+  return bgSet(taskId, { kind: pend.kind, title, detail: pend.detail || '', status: 'running', started_at: pend.at || at || Date.now() });
 }
 function bgKindOfSummary(summary) {
   const s = String(summary || '');
@@ -1672,9 +1707,10 @@ function bgNotification(raw, at) {
     }
   }
   let changed = false;
+  const note = !keepsRunning && summary ? summary.slice(0, 160) : '';
   for (const id of ids) {
     const title = titleById[id] || (ids.length === 1 ? firstQuoted : '');
-    if (bgSet(id, { kind, title: title || undefined, status: status || undefined, ended_at: at || undefined })) changed = true;
+    if (bgSet(id, { kind, title: title || undefined, note: note || undefined, status: status || undefined, ended_at: at || undefined })) changed = true;
   }
   return changed;
 }
@@ -1690,7 +1726,6 @@ function convertDesktopLine(j) {
         sessionInfo.permission_mode = j.permissionMode;
         out.push({ type: 'session', session_id: sessionInfo.session_id, cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name, permission_mode: sessionInfo.permission_mode, env: sessionInfo.env || '' });
       }
-      if (j.isMeta || j.isCompactSummary || j.isVisibleInTranscriptOnly) break; // 压缩摘要/仅转录可见的提示不当作用户消息
       if (j.origin && j.origin.kind === 'task-notification') {
         // 任务通知不是人发的；它是后台任务状态的权威来源（完成/失败/停止）
         const nt = typeof j.message?.content === 'string' ? j.message.content
@@ -1698,10 +1733,13 @@ function convertDesktopLine(j) {
         bgNotification(nt, tsOfLine(j));
         break;
       }
-      if (j.origin && j.origin.kind === 'system') break; // 任务通知不是人发的 // 任务通知不是人发的
+      if (j.origin && j.origin.kind === 'system') break; // 系统消息不当作用户消息
       const c = j.message && j.message.content;
       const origin = (j.origin && j.origin.kind) || '';
       const isPeer = origin === 'peer' || origin === 'remote' || origin === 'cross-session';
+      // 普通 isMeta（压缩摘要/提示注入）不当作用户消息；但 peer 来源的 isMeta 行是 cc-msg 管道注入到达时
+      // 房间空闲被写成的用户消息（例如手机端真同步发的消息），要还原成用户气泡，否则重建历史时它会丢失。
+      if (j.isCompactSummary || j.isVisibleInTranscriptOnly || (j.isMeta && !isPeer)) break;
       const userOrigin = origin === 'human' || origin === '' || isPeer;
       const cleanUserText = isPeer ? stripPeerNotice : stripSystemReminders;
       if (typeof c === 'string') {
@@ -2002,7 +2040,8 @@ function transcriptIndex(file) {
     let j; try { j = JSON.parse(l); } catch { continue; }
     lines.push(j);
     if (typeof j.uuid === 'string' && j.uuid && !map.has(j.uuid)) map.set(j.uuid, { line: j, idx: lines.length - 1 });
-    if (!j.isSidechain && typeof j.uuid === 'string' && j.uuid && (j.type === 'user' || j.type === 'assistant') && !j.isMeta) leaf = j.uuid;
+    if (!j.isSidechain && typeof j.uuid === 'string' && j.uuid && (j.type === 'user' || j.type === 'assistant')
+      && (!j.isMeta || (j.origin && (j.origin.kind === 'peer' || j.origin.kind === 'remote' || j.origin.kind === 'cross-session')))) leaf = j.uuid;
   }
   const chain = walkAncestors(map, leaf);
   const ti = { lines, map, leaf, chain };
@@ -2015,10 +2054,17 @@ function textOfLine(j) {
   if (!j) return '';
   if (j.type === 'user') {
     const c = j.message && j.message.content;
-    if (typeof c === 'string') return stripSystemReminders(c);
-    if (Array.isArray(c)) { let t = ''; for (const b of c) if (b && b.type === 'text') t += stripSystemReminders(b.text || ''); return t.trim(); }
+    const orig = (j.origin && j.origin.kind) || '';
+    const isPeer = orig === 'peer' || orig === 'remote' || orig === 'cross-session';
+    const clean = isPeer ? stripPeerNotice : stripSystemReminders;
+    if (typeof c === 'string') return clean(c);
+    if (Array.isArray(c)) { let t = ''; for (const b of c) if (b && b.type === 'text') t += clean(b.text || ''); return t.trim(); }
   }
-  if (j.type === 'attachment' && j.attachment && j.attachment.type === 'queued_command') return String(j.attachment.prompt || '').trim();
+  if (j.type === 'attachment' && j.attachment && j.attachment.type === 'queued_command') {
+    const kind = (j.attachment.origin && j.attachment.origin.kind) || '';
+    const raw = String(j.attachment.prompt || '');
+    return (kind === 'peer' || kind === 'remote' || kind === 'cross-session' ? stripPeerNotice(raw) : stripPhonePrefix(raw)).trim();
+  }
   return '';
 }
 
@@ -2720,8 +2766,13 @@ function wslPipeInject(m, frames) {
  * 目标是 WSL 里的会话时走 wsl.exe 中继（Windows 不能直接连 Linux 的 Unix socket）。
  */
 function pipeInject(m, text, opts = {}) {
+  // opts.from：给这条消息一个来源名（CLI 会把它记成 origin.from=...）。不指定时 CLI 记成 from=unknown，
+  // 模型看到 “reply via SendMessage to the `from=` address” 时只能从会话列表乱挑会话发出去；
+  // 指定为不存在的来源名（如 remote-phone）后，即使模型用 SendMessage 也不会落到别的真实会话。
+  const from = typeof opts.from === 'string' && opts.from ? opts.from : '';
   if (m.root && m.root.kind === 'wsl') {
     const frame = { type: 'user', message: { role: 'user', content: text } };
+    if (from) frame.from = from;
     if (opts.priority) frame.priority = opts.priority;
     return wslPipeInject(m, [frame]);
   }
@@ -2736,6 +2787,7 @@ function pipeInject(m, text, opts = {}) {
       try {
         sock.write(JSON.stringify({ type: 'auth', token: m.token }) + '\n');
         const frame = { type: 'user', message: { role: 'user', content: text } };
+        if (from) frame.from = from;
         if (opts.priority) frame.priority = opts.priority;
         sock.write(JSON.stringify(frame) + '\n');
         sock.end();
@@ -3222,7 +3274,7 @@ function onCliMessage(m) {
         const kind = m.task_type === 'local_agent' ? 'agent' : m.task_type === 'local_workflow' ? 'workflow' : m.task_type === 'local_bash' ? 'bash' : 'task';
         const id = m.task_id || m.tool_use_id || '';
         const pend = m.tool_use_id && bgPending.get(m.tool_use_id);
-        bgSet(id, { kind: (pend && pend.kind) || kind, title: m.description || (pend && pend.title) || '', status: 'running', started_at: Date.parse(m.timestamp) || Date.now() });
+        bgSet(id, { kind: (pend && pend.kind) || kind, title: m.description || (pend && pend.title) || '', detail: (pend && pend.detail) || '', status: 'running', started_at: Date.parse(m.timestamp) || Date.now() });
       } else if (m.subtype === 'task_notification') {
         // 完成/失败/停止通知（摘要形如 'Background command "…" completed (exit code 0)' / 'Agent "…" finished'）
         const summary = String(m.summary || '').replace(/\s+/g, ' ').trim();
@@ -3236,15 +3288,23 @@ function onCliMessage(m) {
         else if (/^Agent ".*" failed/i.test(summary) || /^Background command .* failed/i.test(summary) || /^Dynamic workflow .* failed/i.test(summary)) st = 'error';
         if (!st && !keeps) { if (/completed|finished|stream ended/i.test(summary)) st = 'done'; else if (/failed/i.test(summary)) st = 'error'; else if (/stopped/i.test(summary)) st = 'stopped'; }
         const pend = bgPending.get(id);
-        if (id) bgSet(id, { kind: bgKindOfSummary(summary) || (pend && pend.kind), title: title || (pend && pend.title) || undefined, status: keeps ? undefined : (st || undefined) });
+        const at = Date.parse(m.timestamp) || Date.now();
+        if (id) bgSet(id, { kind: bgKindOfSummary(summary) || (pend && pend.kind), title: title || (pend && pend.title) || undefined, detail: (pend && pend.detail) || undefined, note: (!keeps && summary) ? summary.slice(0, 160) : undefined, status: keeps ? undefined : (st || undefined), ended_at: keeps ? undefined : (st ? at : undefined) });
       } else if (m.subtype === 'background_tasks_changed' && Array.isArray(m.tasks)) {
-        // CLI 的权威后台任务列表：{ task_id, task_type, description?, status? }
+        // CLI 的权威后台任务列表：{ task_id, task_type, description?, summary?, status? }
         const live = new Set();
         for (const t of m.tasks) {
           if (!t || typeof t.task_id !== 'string' || !t.task_id) continue;
           live.add(t.task_id);
           const kind = t.task_type === 'local_agent' ? 'agent' : t.task_type === 'local_workflow' ? 'workflow' : t.task_type === 'local_bash' ? 'bash' : (t.task_type === 'dream' ? 'monitor' : 'task');
-          bgSet(t.task_id, { kind, title: t.description || t.summary || '', status: t.status === 'completed' ? 'done' : t.status === 'failed' ? 'error' : t.status === 'killed' || t.status === 'stopped' ? 'stopped' : 'running' });
+          const desc = String(t.description || '').trim();
+          const sum = String(t.summary || '').trim();
+          bgSet(t.task_id, {
+            kind,
+            title: desc || sum || '',
+            detail: desc && sum && desc !== sum ? sum : undefined,
+            status: t.status === 'completed' ? 'done' : t.status === 'failed' ? 'error' : t.status === 'killed' || t.status === 'stopped' ? 'stopped' : 'running',
+          });
         }
         // 之前是 running、但不再出现在列表里的任务 → 视为已结束
         for (const [id, t] of bgTasks) if (t.status === 'running' && !live.has(id)) bgSet(id, { status: 'done' });
@@ -4372,7 +4432,9 @@ function handleClientMessage(ws, msg) {
         }
         turnAnchor = Date.now();
         if (!runningTools.size) emitActivity({ kind: 'thinking', label: 'Thinking', since: turnAnchor });
-        pipeInject(mirror, liveText).then((r) => {
+        // 管道注入的帧会被 CLI 记成 peer 消息：正文前加一段“用户本人手机端消息”的说明，并带 from 来源名，
+        // 避免模型误用 SendMessage 把回复发到别的会话。手机端回显只显示用户原文（前缀不进 transcript/broadcast）。
+        pipeInject(mirror, PHONE_MSG_PREFIX + liveText, { from: PHONE_PEER_FROM }).then((r) => {
           if (r.ok) {
             log('已通过管道向原会话注入消息:', liveText.slice(0, 40));
             // 立即回显用户气泡（带去重）：避免 CLI 延迟落盘或不同版本转录格式差异导致手机端看不见已发消息
@@ -4471,7 +4533,7 @@ function handleClientMessage(ws, msg) {
         }
         // 2) 否则通过消息管道发 priority:"now" 帧：CLI 会立即中止正在生成的回合
         mirror.lastStopText = REMOTE_STOP_TEXT;
-        pipeInject(mirror, REMOTE_STOP_TEXT, { priority: 'now' }).then((r) => {
+        pipeInject(mirror, REMOTE_STOP_TEXT, { priority: 'now', from: PHONE_PEER_FROM }).then((r) => {
           if (r.ok) { log('已通过管道发送中断（priority=now）'); broadcast({ type: 'notice', text: '已发送中断请求' }); }
           else { log('中断发送失败:', r.error); broadcast({ type: 'notice', text: '中断发送失败：' + (r.error || '未知错误') }); }
         });

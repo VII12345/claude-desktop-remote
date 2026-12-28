@@ -1,6 +1,6 @@
 {
   "name": "remote-bridge",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "Claude 远程控制自包含插件：内置桥接服务与网页端，随 Claude 桌面端自动启停，无需额外代码仓库",
   "author": { "name": "remote-bridge" }
 }

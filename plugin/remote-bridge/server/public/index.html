@@ -620,39 +620,6 @@ try {
   .pstep.in_progress .pmark::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent-bright); animation: pulse 1.2s ease-in-out infinite; }
   .pstep.pending .pmark::before { content: ""; width: 9px; height: 9px; border-radius: 50%; border: 1.5px dashed var(--extra); }
 
-  /* 后台任务（子代理 / 工作流 / 后台脚本 / Monitor）：贴在计划表下方，随 bg_tasks 事件更新 */
-  #bgCard {
-    margin: 0 4px 8px; border-radius: 16px; background: var(--surface1);
-    border: 1px solid var(--border); box-shadow: var(--shadow-sm); overflow: hidden;
-    animation: fadeIn .18s ease-out;
-  }
-  #bgCard.hidden { display: none; }
-  #bgHead {
-    display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 11px;
-    background: transparent; border: none; color: var(--fg); font: inherit; cursor: pointer; text-align: left;
-  }
-  #bgHead .bico { width: 14px; height: 14px; color: var(--accent-bright); flex: none; }
-  #bgTitle { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  #bgCount { flex: none; font-size: 11.5px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; padding: 1px 7px; border-radius: 999px; background: var(--surface2); }
-  #bgCard.done #bgCount { color: var(--ok); background: var(--ok-soft); }
-  #bgHead .bchev { width: 13px; height: 13px; color: var(--extra); flex: none; transition: transform .16s; }
-  #bgCard.collapsed #bgHead .bchev { transform: rotate(-90deg); }
-  #bgList { padding: 0 11px 9px; display: flex; flex-direction: column; gap: 5px; max-height: 30vh; overflow-y: auto; }
-  #bgCard.collapsed #bgList { display: none; }
-  .bitem { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; line-height: 1.35; color: var(--muted); }
-  .bitem .bmark { width: 14px; height: 14px; flex: none; margin-top: 1px; display: grid; place-items: center; }
-  .bitem .bmark svg { width: 12px; height: 12px; color: var(--extra); }
-  .bitem .btext { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-  .bitem .bstate { flex: none; font-size: 11.5px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; padding: 1px 6px; border-radius: 999px; background: var(--surface2); }
-  .bitem.running .btext { color: var(--fg); font-weight: 600; }
-  .bitem.running .bstate { color: var(--accent-bright); background: var(--accent-soft); }
-  .bitem.running .bstate::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--accent-bright); margin-right: 4px; vertical-align: 1px; animation: pulse 1.2s ease-in-out infinite; }
-  .bitem.done .bmark { color: var(--ok); }
-  .bitem.done .bstate { color: var(--ok); background: var(--ok-soft); }
-  .bitem.error .bmark { color: var(--err); }
-  .bitem.error .bstate { color: var(--err); background: var(--err-soft); }
-  .bitem.stopped .bstate { color: var(--extra); }
-
   /* 活动状态行 */
   #actbar {
     display: inline-flex; align-items: center; gap: 8px; margin: 0 4px 7px; padding: 6px 12px;
@@ -900,6 +867,32 @@ try {
   .commit b { display: block; font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .commit span { font: 11px "JetBrains Mono", ui-monospace, Consolas, monospace; color: var(--extra); }
 
+  /* 会话详情 · 后台任务（子代理 / 工作流 / 后台脚本 / Monitor） */
+  .tk-card { background: var(--surface0); border: 1px solid var(--border); border-radius: 13px; padding: 10px 11px; margin-bottom: 9px; }
+  .tk-head { display: flex; align-items: flex-start; gap: 10px; }
+  .tk-ic { width: 30px; height: 30px; border-radius: 9px; background: var(--surface2); border: 1px solid var(--border); display: grid; place-items: center; flex: none; color: var(--muted); }
+  .tk-ic svg { width: 15px; height: 15px; }
+  .tk-card.running .tk-ic { color: var(--accent-bright); background: var(--accent-soft); border-color: transparent; }
+  .tk-card.done .tk-ic { color: var(--ok); background: var(--ok-soft); border-color: transparent; }
+  .tk-card.error .tk-ic { color: var(--err); background: var(--err-soft); border-color: transparent; }
+  .tk-main { flex: 1; min-width: 0; }
+  .tk-title { font-size: 13.5px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
+  .tk-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 3px; font-size: 11.5px; color: var(--muted); }
+  .tk-kind { color: var(--accent-bright); font-weight: 600; }
+  .tk-arrow { color: var(--extra); }
+  .tk-dur { font-family: "JetBrains Mono", ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
+  .tk-state { flex: none; font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 999px; background: var(--surface2); color: var(--muted); white-space: nowrap; }
+  .tk-card.running .tk-state { color: var(--accent-bright); background: var(--accent-soft); }
+  .tk-card.running .tk-state::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--accent-bright); margin-right: 4px; vertical-align: 1px; animation: pulse 1.2s ease-in-out infinite; }
+  .tk-card.done .tk-state { color: var(--ok); background: var(--ok-soft); }
+  .tk-card.error .tk-state { color: var(--err); background: var(--err-soft); }
+  .tk-detail { margin-top: 8px; padding: 7px 9px; border-radius: 9px; background: var(--surface1); border: 1px solid var(--border); font-size: 12px; line-height: 1.5; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+  .tk-note { margin-top: 7px; font-size: 12px; line-height: 1.45; color: var(--muted); overflow-wrap: anywhere; user-select: text; }
+  .tk-note b { color: var(--fg); font-weight: 600; margin-right: 4px; }
+  .tk-card.done .tk-note b { color: var(--ok); }
+  .tk-card.error .tk-note b { color: var(--err); }
+  .tk-id { margin-top: 6px; font: 11px "JetBrains Mono", ui-monospace, Consolas, monospace; color: var(--extra); overflow-wrap: anywhere; user-select: text; }
+
   .sc-msg { margin: 12px 0; animation: rise .2s ease-out; }
   .sc-msg .q { background: var(--bubble-bg); border: 1px solid var(--bubble-border); border-radius: 14px 14px 4px 14px; padding: 9px 12px; font-size: 13.5px; white-space: pre-wrap; word-break: break-word; }
   .sc-msg .a { margin-top: 7px; padding: 2px 4px; font-size: 13.5px; white-space: normal; overflow-wrap: anywhere; word-break: break-word; line-height: 1.58; user-select: text; }
@@ -1135,15 +1128,6 @@ try {
           <svg class="i pchev"><use href="#i-chev-d"/></svg>
         </button>
         <div id="planSteps"></div>
-      </div>
-      <div id="bgCard" class="hidden">
-        <button id="bgHead" type="button" aria-expanded="true">
-          <svg class="i bico"><use href="#i-spark"/></svg>
-          <span id="bgTitle">后台任务</span>
-          <span id="bgCount"></span>
-          <svg class="i bchev"><use href="#i-chev-d"/></svg>
-        </button>
-        <div id="bgList"></div>
       </div>
       <div id="actbar" class="hidden"><span class="adots"><i></i><i></i><i></i></span><span id="actLabel"></span><span id="actElapsed"></span></div>
       <div id="attRow" class="hidden"></div>
@@ -1459,41 +1443,21 @@ $('#planHead').addEventListener('click', () => {
   $('#planCard').classList.toggle('collapsed', !planOpen);
   $('#planHead').setAttribute('aria-expanded', planOpen ? 'true' : 'false');
 });
-let BG = null, bgOpen = true; // 后台任务表；bgOpen = 折叠开关
+let BG = null; // 后台任务表（会话详情 · 任务 tab）；随 bg_tasks 事件和 attached 更新
 const BG_KIND_ICON = { agent: 'spark', workflow: 'git', monitor: 'clock', bash: 'terminal', task: 'wrench' };
+const BG_KIND_TEXT = { agent: '子代理', workflow: '工作流', monitor: 'Monitor', bash: '后台脚本', task: '后台任务' };
 const BG_STATE_TEXT = { running: '运行中', done: '完成', error: '失败', stopped: '已停止' };
-function bgFmtElapsed(ms) { const s = Math.max(0, Math.floor(ms / 1000)); return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's'; }
-function applyBgTasks(ev) {
-  const card = $('#bgCard'); if (!card) return;
-  const tasks = ev && ev.active && Array.isArray(ev.tasks) ? ev.tasks.filter(t => t && t.id) : [];
-  if (!tasks.length) { BG = null; card.classList.add('hidden'); return; }
-  BG = { tasks };
-  const running = tasks.filter(t => t.status === 'running').length;
-  const done = tasks.filter(t => t.status === 'done').length;
-  card.classList.remove('hidden');
-  card.classList.toggle('done', running === 0);
-  card.classList.toggle('collapsed', !bgOpen);
-  $('#bgHead').setAttribute('aria-expanded', bgOpen ? 'true' : 'false');
-  $('#bgCount').textContent = running > 0 ? running + ' 运行中' : done + '/' + tasks.length + ' 完成';
-  const box = $('#bgList'); box.textContent = '';
-  for (const t of tasks) {
-    const st = ['running', 'done', 'error', 'stopped'].includes(t.status) ? t.status : 'running';
-    const row = el('div', 'bitem ' + st);
-    const mark = el('span', 'bmark');
-    mark.innerHTML = ic(BG_KIND_ICON[t.kind] || 'wrench');
-    if (st === 'done') mark.innerHTML = ic('check');
-    else if (st === 'error') mark.innerHTML = ic('x');
-    row.appendChild(mark);
-    row.appendChild(el('span', 'btext', t.title || '后台任务'));
-    row.appendChild(el('span', 'bstate', BG_STATE_TEXT[st] || st));
-    box.appendChild(row);
-  }
+function bgFmtElapsed(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+  return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
 }
-$('#bgHead').addEventListener('click', () => {
-  bgOpen = !bgOpen;
-  $('#bgCard').classList.toggle('collapsed', !bgOpen);
-  $('#bgHead').setAttribute('aria-expanded', bgOpen ? 'true' : 'false');
-});
+function applyBgTasks(ev) {
+  const tasks = ev && ev.active && Array.isArray(ev.tasks) ? ev.tasks.filter(t => t && t.id) : [];
+  BG = tasks.length ? { tasks } : null;
+  if (panelTab === 'tasks') renderPanel();
+}
 function fmtElapsed(ms) { const s = Math.max(0, Math.floor(ms / 1000)); return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's'; }
 function actPaint() { if (!act.on) return; $('#actElapsed').textContent = fmtElapsed(act.base + (performance.now() - act.at)); }
 function updateActivity(ev) {
@@ -2015,7 +1979,7 @@ function openPanel(tab) {
   if (!wrap) {
     wrap = el('div'); wrap.id = 'panelWrap';
     wrap.innerHTML = `<div class="scrim"></div><div class="panel"><div class="phead"><b>会话详情</b><button class="iconbtn muted" id="pClose" type="button" title="关闭">${ic('x')}</button></div>
-      <div class="ptabs">${[['actions','操作'],['files','文件'],['git','Git'],['context','上下文'],['sidechat','旁聊']].map(([k, v]) => `<button type="button" data-t="${k}">${v}</button>`).join('')}</div>
+      <div class="ptabs">${[['actions','操作'],['tasks','任务'],['files','文件'],['git','Git'],['context','上下文'],['sidechat','旁聊']].map(([k, v]) => `<button type="button" data-t="${k}">${v}</button>`).join('')}</div>
       <div class="pbody" id="panelBody"></div></div>`;
     document.body.appendChild(wrap);
     wrap.querySelector('.scrim').onclick = closePanel;
@@ -2025,17 +1989,79 @@ function openPanel(tab) {
   panelTab = tab; renderPanel(); onPanelTab(tab);
 }
 let panelTab = 'actions';
-function closePanel() { const e = document.getElementById('panelWrap'); if (e) e.remove(); }
+function closePanel() { stopTaskTick(); const e = document.getElementById('panelWrap'); if (e) e.remove(); }
 function onPanelTab(t) {
   if (t === 'git') sendObj({ type: 'get_git' });
   else if (t === 'files') { FILES = null; FILEVIEW = null; sendObj({ type: 'list_files', path: '' }); }
   else if (t === 'context') sendObj({ type: 'get_context_usage' });
 }
+let taskTickTimer = 0;
+function taskElapsedText(t, now) {
+  const started = Number(t.started_at) || 0, ended = Number(t.ended_at) || 0;
+  if (!started) return '';
+  if (t.status === 'running') return bgFmtElapsed(now - started);
+  if (ended && ended >= started) return bgFmtElapsed(ended - started);
+  return '';
+}
+function stopTaskTick() { if (taskTickTimer) { clearInterval(taskTickTimer); taskTickTimer = 0; } }
+function renderTasksTab(body) {
+  stopTaskTick();
+  const tasks = BG && BG.tasks ? BG.tasks : [];
+  if (!tasks.length) {
+    body.innerHTML = `<div style="display:flex;align-items:center;gap:8px;padding:4px 2px 8px">${ic('spark')}<b style="flex:1;font-size:14px">后台任务</b></div>`;
+    body.appendChild(el('div', 'sub', '当前没有后台任务。子代理、工作流、后台脚本和 Monitor 运行时会显示在这里。'));
+    return;
+  }
+  const running = tasks.filter(t => t.status === 'running').length;
+  const head = el('div');
+  head.style.cssText = 'display:flex;align-items:center;gap:8px;padding:4px 2px 8px';
+  head.innerHTML = `${ic('spark')}<b style="flex:1;font-size:14px">后台任务 (${tasks.length})</b><span class="sub num" style="margin:0;font-size:11.5px">${running > 0 ? running + ' 运行中' : '全部已结束'}</span>`;
+  body.appendChild(head);
+  for (const t of tasks) {
+    const st = ['running', 'done', 'error', 'stopped'].includes(t.status) ? t.status : 'running';
+    const card = el('div', 'tk-card ' + st);
+    card.dataset.started = String(Number(t.started_at) || 0);
+    card.dataset.ended = String(Number(t.ended_at) || 0);
+    card.dataset.status = st;
+    const iconName = st === 'done' ? 'check' : st === 'error' ? 'x' : st === 'stopped' ? 'stop' : (BG_KIND_ICON[t.kind] || 'wrench');
+    const headEl = el('div', 'tk-head');
+    headEl.innerHTML = `<div class="tk-ic">${ic(iconName)}</div>
+      <div class="tk-main">
+        <div class="tk-title">${esc(t.title || '后台任务')}</div>
+        <div class="tk-meta"><span class="tk-kind">${esc(BG_KIND_TEXT[t.kind] || t.kind || '后台任务')}</span><span class="tk-arrow">·</span><span class="tk-dur">${esc(taskElapsedText(t, Date.now()) || '—')}</span></div>
+      </div>
+      <span class="tk-state">${esc(BG_STATE_TEXT[st] || st)}</span>`;
+    card.appendChild(headEl);
+    if (t.detail) card.appendChild(Object.assign(el('div', 'tk-detail'), { textContent: t.detail }));
+    if (t.note) {
+      const n = el('div', 'tk-note');
+      n.innerHTML = `<b>${st === 'error' ? '失败原因' : st === 'stopped' ? '结束' : '结果'}</b>${esc(t.note)}`;
+      card.appendChild(n);
+    }
+    if (t.id) card.appendChild(Object.assign(el('div', 'tk-id'), { textContent: 'ID ' + t.id }));
+    body.appendChild(card);
+  }
+  // 运行中的任务每秒刷新一次已用时长；面板重绘或关闭时定时器会先被清掉
+  if (running > 0) {
+    taskTickTimer = setInterval(() => {
+      if (panelTab !== 'tasks' || !document.getElementById('panelWrap')) { stopTaskTick(); return; }
+      const now = Date.now();
+      document.querySelectorAll('#panelBody .tk-card').forEach((c) => {
+        if (c.dataset.status !== 'running') return;
+        const dur = c.querySelector('.tk-dur'); if (!dur) return;
+        const started = Number(c.dataset.started) || 0;
+        if (started) dur.textContent = bgFmtElapsed(now - started);
+      });
+    }, 1000);
+  }
+}
 function renderPanel() {
   const wrap = document.getElementById('panelWrap'); if (!wrap) return;
   wrap.querySelectorAll('.ptabs button').forEach(b => b.classList.toggle('on', b.dataset.t === panelTab));
+  stopTaskTick();
   const body = wrap.querySelector('#panelBody'); body.innerHTML = '';
   const h = (html) => { const d = el('div'); d.innerHTML = html; while (d.firstChild) body.appendChild(d.firstChild); };
+  if (panelTab === 'tasks') { renderTasksTab(body); return; }
   if (panelTab === 'actions') {
     const kv = (k, v) => `<div class="kv"><span class="k">${k}</span><span class="v">${esc(v || '—')}</span></div>`;
     const actRow = (key, iconName, title, desc, danger) =>
