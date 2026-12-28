@@ -620,6 +620,39 @@ try {
   .pstep.in_progress .pmark::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--accent-bright); animation: pulse 1.2s ease-in-out infinite; }
   .pstep.pending .pmark::before { content: ""; width: 9px; height: 9px; border-radius: 50%; border: 1.5px dashed var(--extra); }
 
+  /* 后台任务（子代理 / 工作流 / 后台脚本 / Monitor）：贴在计划表下方，随 bg_tasks 事件更新 */
+  #bgCard {
+    margin: 0 4px 8px; border-radius: 16px; background: var(--surface1);
+    border: 1px solid var(--border); box-shadow: var(--shadow-sm); overflow: hidden;
+    animation: fadeIn .18s ease-out;
+  }
+  #bgCard.hidden { display: none; }
+  #bgHead {
+    display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 11px;
+    background: transparent; border: none; color: var(--fg); font: inherit; cursor: pointer; text-align: left;
+  }
+  #bgHead .bico { width: 14px; height: 14px; color: var(--accent-bright); flex: none; }
+  #bgTitle { flex: 1; min-width: 0; font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #bgCount { flex: none; font-size: 11.5px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; padding: 1px 7px; border-radius: 999px; background: var(--surface2); }
+  #bgCard.done #bgCount { color: var(--ok); background: var(--ok-soft); }
+  #bgHead .bchev { width: 13px; height: 13px; color: var(--extra); flex: none; transition: transform .16s; }
+  #bgCard.collapsed #bgHead .bchev { transform: rotate(-90deg); }
+  #bgList { padding: 0 11px 9px; display: flex; flex-direction: column; gap: 5px; max-height: 30vh; overflow-y: auto; }
+  #bgCard.collapsed #bgList { display: none; }
+  .bitem { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; line-height: 1.35; color: var(--muted); }
+  .bitem .bmark { width: 14px; height: 14px; flex: none; margin-top: 1px; display: grid; place-items: center; }
+  .bitem .bmark svg { width: 12px; height: 12px; color: var(--extra); }
+  .bitem .btext { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .bitem .bstate { flex: none; font-size: 11.5px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; padding: 1px 6px; border-radius: 999px; background: var(--surface2); }
+  .bitem.running .btext { color: var(--fg); font-weight: 600; }
+  .bitem.running .bstate { color: var(--accent-bright); background: var(--accent-soft); }
+  .bitem.running .bstate::before { content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--accent-bright); margin-right: 4px; vertical-align: 1px; animation: pulse 1.2s ease-in-out infinite; }
+  .bitem.done .bmark { color: var(--ok); }
+  .bitem.done .bstate { color: var(--ok); background: var(--ok-soft); }
+  .bitem.error .bmark { color: var(--err); }
+  .bitem.error .bstate { color: var(--err); background: var(--err-soft); }
+  .bitem.stopped .bstate { color: var(--extra); }
+
   /* 活动状态行 */
   #actbar {
     display: inline-flex; align-items: center; gap: 8px; margin: 0 4px 7px; padding: 6px 12px;
@@ -1103,6 +1136,15 @@ try {
         </button>
         <div id="planSteps"></div>
       </div>
+      <div id="bgCard" class="hidden">
+        <button id="bgHead" type="button" aria-expanded="true">
+          <svg class="i bico"><use href="#i-spark"/></svg>
+          <span id="bgTitle">后台任务</span>
+          <span id="bgCount"></span>
+          <svg class="i bchev"><use href="#i-chev-d"/></svg>
+        </button>
+        <div id="bgList"></div>
+      </div>
       <div id="actbar" class="hidden"><span class="adots"><i></i><i></i><i></i></span><span id="actLabel"></span><span id="actElapsed"></span></div>
       <div id="attRow" class="hidden"></div>
       <div id="slashPanel" class="hidden"></div>
@@ -1373,6 +1415,7 @@ function setChatLoading(on, title) {
     endStream(); toolEls.clear(); lastToolKey = ''; toolGroup = null;
     $('#msgs').textContent = ''; perms.clear(); nearBottom = true;
     applyPlan(null);
+    applyBgTasks(null);
     if (el) el.classList.remove('hidden');
   } else if (el) {
     el.classList.add('hidden');
@@ -1415,6 +1458,41 @@ $('#planHead').addEventListener('click', () => {
   planOpen = !planOpen;
   $('#planCard').classList.toggle('collapsed', !planOpen);
   $('#planHead').setAttribute('aria-expanded', planOpen ? 'true' : 'false');
+});
+let BG = null, bgOpen = true; // 后台任务表；bgOpen = 折叠开关
+const BG_KIND_ICON = { agent: 'spark', workflow: 'git', monitor: 'clock', bash: 'terminal', task: 'wrench' };
+const BG_STATE_TEXT = { running: '运行中', done: '完成', error: '失败', stopped: '已停止' };
+function bgFmtElapsed(ms) { const s = Math.max(0, Math.floor(ms / 1000)); return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's'; }
+function applyBgTasks(ev) {
+  const card = $('#bgCard'); if (!card) return;
+  const tasks = ev && ev.active && Array.isArray(ev.tasks) ? ev.tasks.filter(t => t && t.id) : [];
+  if (!tasks.length) { BG = null; card.classList.add('hidden'); return; }
+  BG = { tasks };
+  const running = tasks.filter(t => t.status === 'running').length;
+  const done = tasks.filter(t => t.status === 'done').length;
+  card.classList.remove('hidden');
+  card.classList.toggle('done', running === 0);
+  card.classList.toggle('collapsed', !bgOpen);
+  $('#bgHead').setAttribute('aria-expanded', bgOpen ? 'true' : 'false');
+  $('#bgCount').textContent = running > 0 ? running + ' 运行中' : done + '/' + tasks.length + ' 完成';
+  const box = $('#bgList'); box.textContent = '';
+  for (const t of tasks) {
+    const st = ['running', 'done', 'error', 'stopped'].includes(t.status) ? t.status : 'running';
+    const row = el('div', 'bitem ' + st);
+    const mark = el('span', 'bmark');
+    mark.innerHTML = ic(BG_KIND_ICON[t.kind] || 'wrench');
+    if (st === 'done') mark.innerHTML = ic('check');
+    else if (st === 'error') mark.innerHTML = ic('x');
+    row.appendChild(mark);
+    row.appendChild(el('span', 'btext', t.title || '后台任务'));
+    row.appendChild(el('span', 'bstate', BG_STATE_TEXT[st] || st));
+    box.appendChild(row);
+  }
+}
+$('#bgHead').addEventListener('click', () => {
+  bgOpen = !bgOpen;
+  $('#bgCard').classList.toggle('collapsed', !bgOpen);
+  $('#bgHead').setAttribute('aria-expanded', bgOpen ? 'true' : 'false');
 });
 function fmtElapsed(ms) { const s = Math.max(0, Math.floor(ms / 1000)); return s < 60 ? s + 's' : Math.floor(s / 60) + 'm ' + (s % 60) + 's'; }
 function actPaint() { if (!act.on) return; $('#actElapsed').textContent = fmtElapsed(act.base + (performance.now() - act.at)); }
@@ -2408,6 +2486,7 @@ function applyAttached(ev) {
   };
   hideSlashPanel();
   applyPlan(ev.plan); // 服务端随 attached 下发当前计划表（无计划时 active:false）
+  applyBgTasks(ev.bg_tasks); // 服务端随 attached 下发当前后台任务表（无任务时 active:false）
   if (isResume) {
     pendingFullClear = false;
     setChatLoading(false);
@@ -2711,6 +2790,7 @@ function render(ev, replay) {
     }
     case 'activity': updateActivity(ev); break;
     case 'plan': applyPlan(ev); break;
+    case 'bg_tasks': applyBgTasks(ev); break;
     case 'attach_failed': setChatLoading(false); break;
     case 'notice': sys(ev.text); break;
     case 'auth_failed':

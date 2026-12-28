@@ -196,6 +196,12 @@ class MainActivity : Activity() {
     private var planChev: ImageView? = null
     private var planOpen = true
     private var planPulse: android.animation.ObjectAnimator? = null
+    // 后台任务表（子代理 / 工作流 / 后台脚本 / Monitor）：贴在计划表下方，随 bg_tasks 事件 / attached.bg_tasks 更新
+    private var bgCard: LinearLayout? = null
+    private var bgListBox: LinearLayout? = null
+    private var bgCount: TextView? = null
+    private var bgChev: ImageView? = null
+    private var bgOpen = true
     // 历史批量回放期间暂停逐条自动滚动与入场动画，回放结束后滚一次
     private var bulkReplay = false
     private var msgTargetBox: LinearLayout? = null
@@ -1205,7 +1211,43 @@ class MainActivity : Activity() {
         planCard!!.addView(planStepsBox, lp(width = -1))
         footer.addView(planCard, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
 
-        // M3 胶囊活动状态条：Thinking / 工具执行 + Google 风格三点波浪跳动动画
+        // 后台任务卡片：标题 + 数量徽章 + 折叠，列表按任务状态着色
+        bgCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(color(R.color.panel), 18, dp(1), color(R.color.border))
+            elevation = dpf(1f)
+            visibility = View.GONE
+        }
+        val bgHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(8), dp(10), dp(8))
+            background = rippleBg(Color.TRANSPARENT, 18)
+            isClickable = true; isFocusable = true
+            setOnClickListener {
+                bgOpen = !bgOpen
+                bgListBox?.visibility = if (bgOpen) View.VISIBLE else View.GONE
+                bgChev?.animate()?.rotation(if (bgOpen) 0f else 270f)?.setDuration(180)?.setInterpolator(m3Standard)?.start()
+            }
+        }
+        bgHead.addView(icon(R.drawable.ic_spark, 14, color(R.color.accent_bright)), lp(end = 7, width = 14, height = 14))
+        bgHead.addView(closeable(text("后台任务", 12.5f, color(R.color.text), medium = true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }), LinearLayout.LayoutParams(0, -2, 1f))
+        bgCount = closeable(text("", 11.5f, color(R.color.muted), medium = true).apply {
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            background = rounded(color(R.color.surface2), 999)
+        })
+        bgHead.addView(bgCount, lp(start = 8, width = -2))
+        bgChev = icon(R.drawable.ic_chevron_down, 13, color(R.color.extra_muted))
+        bgHead.addView(bgChev, lp(start = 6, width = 13, height = 13))
+        bgCard!!.addView(bgHead, lp(width = -1))
+        bgListBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), 0, dp(12), dp(9))
+        }
+        bgCard!!.addView(bgListBox, lp(width = -1))
+        footer.addView(bgCard, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+
+        // M3 胶囊活动状态条：Thinking / 工具执行 + Google 风格三点波浪跳动指示
         activityRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1549,6 +1591,7 @@ class MainActivity : Activity() {
         if (::meta.isInitialized) meta.text = "正在加载对话…"
         clearMessages()
         hidePlan() // 切会话加载期间先收起上一个会话的计划表，新会话的 attached.plan 到达后再显示
+        hideBgTasks() // 后台任务表同理，新会话的 attached.bg_tasks 到达后再显示
         val lv = chatLoadingView ?: return
         lv.animate().cancel()
         lv.alpha = 0f
@@ -3119,6 +3162,7 @@ class MainActivity : Activity() {
                 slashEnabled = ev.optBoolean("slash_enabled", false)
                 hideSlashPanel()
                 applyPlan(ev.optJSONObject("plan")) // 服务端随 attached 下发当前计划表（无计划时 active:false）
+                applyBgTasks(ev.optJSONObject("bg_tasks")) // 服务端随 attached 下发当前后台任务表（无任务时 active:false）
                 applySessionMeta(ev.optString("name", ""), ev.optString("cwd", ""), ev.optString("model", ""), ev.optString("env", ""), ev.optString("model_name", ""))
                 if (sessionProject.isEmpty()) sessionProject = shortCwd(sessionCwd).substringAfterLast('/')
                 chipFolder?.text = sessionProject
@@ -3296,6 +3340,7 @@ class MainActivity : Activity() {
             }
             "activity" -> handleActivity(ev)
             "plan" -> applyPlan(ev)
+            "bg_tasks" -> applyBgTasks(ev)
             "notice" -> addSystem(ev.optString("text"))
         }
     }
@@ -4798,7 +4843,7 @@ class MainActivity : Activity() {
         // ---- 关于 ----
         body.addView(settingsCard("关于") { card ->
             val ab = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(12), dp(12), dp(12)) }
-            ab.addView(closeable(text("Claude 远程 v0.6.2", 15f, color(R.color.text), medium = true)))
+            ab.addView(closeable(text("Claude 远程 v0.6.3", 15f, color(R.color.text), medium = true)))
             ab.addView(closeable(text("手机端 → 桥接服务（server.js）→ Claude Code / Claude 桌面端。真同步：消息、审批、中断直接作用于桌面端原会话；续接副本由手机完全控制。", 12f, color(R.color.muted))), lp(top = 4))
             card.addView(ab, lp(width = -1))
         }, lp(bottom = 8, width = -1))
@@ -5245,6 +5290,68 @@ class MainActivity : Activity() {
         }
         box.visibility = if (planOpen) View.VISIBLE else View.GONE
         planChev?.rotation = if (planOpen) 0f else 270f
+        if (card.visibility != View.VISIBLE) {
+            card.animate().cancel()
+            card.visibility = View.VISIBLE
+            fadeIn(card, 6f)
+        }
+    }
+
+    // ---------------------------------------------------------------- 后台任务（子代理 / 工作流 / 后台脚本 / Monitor）
+    private fun hideBgTasks() {
+        val card = bgCard ?: return
+        card.animate().cancel()
+        card.visibility = View.GONE
+        card.alpha = 1f
+        card.translationY = 0f
+    }
+
+    private fun bgKindIcon(kind: String): Int = when (kind) {
+        "agent" -> R.drawable.ic_spark
+        "workflow" -> R.drawable.ic_git_branch
+        "monitor" -> R.drawable.ic_clock
+        "bash" -> R.drawable.ic_terminal
+        else -> R.drawable.ic_wrench
+    }
+
+    /** 后台任务表：{ active, tasks: [{ id, kind, title, status: running|done|error|stopped }] }；无任务时收起卡片。 */
+    private fun applyBgTasks(ev: JSONObject?) {
+        val card = bgCard ?: return
+        val arr = if (ev != null && ev.optBoolean("active", false)) ev.optJSONArray("tasks") else null
+        val tasks = ArrayList<JSONObject>()
+        if (arr != null) for (i in 0 until arr.length()) {
+            val t = arr.optJSONObject(i) ?: continue
+            if (t.optString("id", "").isEmpty()) continue
+            tasks.add(t)
+        }
+        if (tasks.isEmpty()) { hideBgTasks(); return }
+        val running = tasks.count { it.optString("status", "running") == "running" }
+        val done = tasks.count { it.optString("status", "running") == "done" }
+        bgCount?.text = if (running > 0) "$running 运行中" else "$done/${tasks.size} 完成"
+        bgCount?.setTextColor(if (running == 0) color(R.color.ok) else color(R.color.muted))
+        bgCount?.background = rounded(if (running == 0) tintAlpha(color(R.color.ok), 40) else color(R.color.surface2), 999)
+        val box = bgListBox ?: return
+        box.removeAllViews()
+        for ((idx, t) in tasks.withIndex()) {
+            val st = t.optString("status", "running").let { if (it in listOf("running", "done", "error", "stopped")) it else "running" }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            row.addView(icon(bgKindIcon(t.optString("kind", "task")), 14, color(R.color.accent_bright)), lp(end = 7, width = 14, height = 14))
+            val title = text(t.optString("title", "后台任务"), 12.5f, if (st == "running") color(R.color.text) else color(R.color.muted), medium = st == "running")
+            title.maxLines = 1; title.ellipsize = TextUtils.TruncateAt.END
+            row.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+            val label = when (st) { "done" -> "完成"; "error" -> "失败"; "stopped" -> "已停止"; else -> "运行中" }
+            val badge = closeable(text(label, 11.5f, color(R.color.muted), medium = true).apply {
+                setPadding(dp(8), dp(2), dp(8), dp(2))
+                background = rounded(color(R.color.surface2), 999)
+            })
+            row.addView(badge, lp(start = 8, width = -2))
+            box.addView(row, lp(top = if (idx == 0) 0 else 4, width = -1))
+        }
+        box.visibility = if (bgOpen) View.VISIBLE else View.GONE
+        bgChev?.rotation = if (bgOpen) 0f else 270f
         if (card.visibility != View.VISIBLE) {
             card.animate().cancel()
             card.visibility = View.VISIBLE

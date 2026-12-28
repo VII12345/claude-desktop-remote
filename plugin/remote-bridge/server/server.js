@@ -299,7 +299,7 @@ let transcriptBytes = 0;
 const SERVER_BOOT_ID = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
 let transcriptGen = 0;
 function transcriptEpoch() { return SERVER_BOOT_ID + ':' + transcriptGen; }
-function clearTranscript() { transcript = []; seq = 0; transcriptBytes = 0; transcriptGen++; resetTurnPlan(); }
+function clearTranscript() { transcript = []; seq = 0; transcriptBytes = 0; transcriptGen++; resetTurnPlan(); bgReset(); }
 function evSize(ev, n) { if (Object.prototype.hasOwnProperty.call(ev, '_sz')) ev._sz = n; else Object.defineProperty(ev, '_sz', { value: n, writable: true, enumerable: false }); }
 function evStartSeq(ev, n) { if (Object.prototype.hasOwnProperty.call(ev, '_startSeq')) ev._startSeq = n; else Object.defineProperty(ev, '_startSeq', { value: n, writable: true, enumerable: false }); }
 function trimTranscript() {
@@ -1499,6 +1499,186 @@ function endTurnPlan() {
   return planEvent();
 }
 
+// ---------- 后台任务（子代理 / 工作流 / 后台脚本 / Monitor） ----------
+// 来源：转录里 run_in_background 的工具调用 + 它们的 tool_result（带任务 ID）和 <task-notification> 通知；
+// 子进程模式还直接消费 CLI stream-json 的 system/task_started、task_notification 等消息。
+// bg_tasks 事件不下发给历史（attached.bg_tasks 给当前状态）；已结束的任务保留一段时间后自动消失。
+const BG_DONE_TTL_MS = 10 * 60 * 1000;
+const bgTasks = new Map();   // taskId -> { id, kind, title, status, started_at, ended_at }
+const bgPending = new Map(); // tool_use_id -> { kind, title, at }
+let bgChanged = false;       // 自上次广播以来任务列表是否变化（applyTranscriptLine 末尾据此广播）
+function bgReset() { bgTasks.clear(); bgPending.clear(); bgChanged = false; }
+/** CLI 进程退出 / 会话结束：仍在 running 的后台任务都已随进程消失，标记为停止。 */
+function bgEndAll(status = 'stopped') {
+  for (const [id, t] of bgTasks) if (t.status === 'running') bgSet(id, { status });
+  flushBg();
+}
+function bgPrune() {
+  const now = Date.now();
+  for (const [id, t] of bgTasks) if (t.status !== 'running' && !t.ended_at) t.ended_at = now;
+  for (const [id, t] of bgTasks) if (t.status !== 'running' && t.ended_at && now - t.ended_at > BG_DONE_TTL_MS) bgTasks.delete(id);
+  if (bgPending.size > 300) bgPending.clear();
+}
+function bgTaskList() {
+  bgPrune();
+  return [...bgTasks.values()]
+    .sort((a, b) => (a.started_at || 0) - (b.started_at || 0) || String(a.id).localeCompare(String(b.id)))
+    .map((t) => ({ id: t.id, kind: t.kind, title: t.title, status: t.status, started_at: t.started_at || 0, ended_at: t.ended_at || 0 }));
+}
+function bgEvent() {
+  const tasks = bgTaskList();
+  return { type: 'bg_tasks', active: tasks.length > 0, tasks };
+}
+function flushBg() {
+  bgPrune();
+  if (bgChanged) { bgChanged = false; broadcast(bgEvent(), { store: false }); }
+}
+function bgSet(id, patch) {
+  if (!id || String(id) === '__orphan_summary__:shell') return false;
+  const p = patch || {};
+  let t = bgTasks.get(id);
+  let changed = false;
+  if (!t) {
+    const started = p.started_at || Date.now();
+    t = { id, kind: p.kind || 'task', title: String(p.title || '').slice(0, 80) || '后台任务', status: p.status || 'running', started_at: started, ended_at: 0 };
+    if (t.status !== 'running') t.ended_at = p.ended_at || started;
+    bgTasks.set(id, t);
+    changed = true;
+  } else {
+    if (p.title) { const title = String(p.title).slice(0, 80); if (title && title !== t.title) { t.title = title; changed = true; } }
+    if (p.started_at && (!t.started_at || p.started_at < t.started_at)) { t.started_at = p.started_at; changed = true; }
+  }
+  if (p.status && p.status !== t.status) {
+    t.status = p.status;
+    t.ended_at = p.status === 'running' ? 0 : (p.ended_at || Date.now());
+    changed = true;
+  }
+  if (changed) bgChanged = true;
+  return changed;
+}
+function bgKindOfTool(name) {
+  const n = String(name || '');
+  if (n === 'Agent' || n === 'Task') return 'agent';
+  if (n === 'Workflow') return 'workflow';
+  if (n === 'Monitor') return 'monitor';
+  if (n === 'Bash' || n === 'PowerShell') return 'bash';
+  if (n === 'TaskStop') return 'stop';
+  return '';
+}
+function bgToolTitle(kind, input) {
+  const inp = input && typeof input === 'object' ? input : {};
+  const clean = (v) => (typeof v === 'string' ? v.replace(/\s+/g, ' ').trim() : '');
+  let t = clean(inp.description) || clean(inp.summary);
+  if (!t && kind === 'bash') t = clean(inp.command).split(' ').slice(0, 8).join(' ');
+  if (!t && kind === 'agent') t = clean(inp.subagent_type) || '子代理';
+  if (!t && kind === 'workflow') {
+    const m = String(inp.script || '').match(/name:\s*['"]([^'"]+)['"]/);
+    t = m ? m[1] : '工作流';
+  }
+  if (!t && kind === 'monitor') t = '后台监控';
+  return t.slice(0, 80);
+}
+/** 工具调用进来时先记下候选（run_in_background 的会在 tool_result 里拿到任务 ID；超时转后台的也能接住）。 */
+function bgToolUse(name, id, input, at) {
+  const kind = bgKindOfTool(name);
+  if (!kind || !id) return;
+  if (kind === 'bash') {
+    const inp = input && typeof input === 'object' ? input : {};
+    if (!inp.run_in_background) return; // 只有显式后台启动才登记；超时转后台由结果文本兜底
+  }
+  bgPending.set(id, { kind, title: kind === 'stop' ? '' : bgToolTitle(kind, input), at: at || Date.now() });
+  if (bgPending.size > 300) { const first = bgPending.keys().next().value; bgPending.delete(first); }
+}
+/** 工具结果落地：识别「已在后台启动 / 停止成功」，返回是否改动了任务列表。 */
+function bgToolResult(id, text, isError, at) {
+  if (!id) return false;
+  const txt = String(text || '');
+  const pend = bgPending.get(id);
+  if (!pend) {
+    // 没有候选也兜底认一次：前面普通 Bash 等待超时后被自动转入后台（结果以固定句子开头）
+    const tmo = txt.match(/^Command did not complete within its \S+ timeout and was moved to the background \(ID:\s*([\w-]+)\)/);
+    if (tmo) return bgSet(tmo[1], { kind: 'bash', title: '后台脚本', status: 'running', started_at: at || Date.now() });
+    return false;
+  }
+  if (pend.kind === 'stop') {
+    // TaskStop 的结果是 JSON：{"message":"Successfully stopped task: xxx (…)"}
+    const stopped = txt.match(/Successfully stopped task:\s*([\w-]+)/);
+    if (!stopped) return false;
+    bgPending.delete(id);
+    return bgSet(stopped[1], { status: 'stopped', started_at: at || undefined, ended_at: at || undefined });
+  }
+  let taskId = '';
+  let title = pend.title;
+  if (pend.kind === 'agent') {
+    if (!/^Async agent launched/i.test(txt)) return false;
+    const m = txt.match(/agentId:\s*([\w-]+)/);
+    if (m) taskId = m[1];
+  } else if (pend.kind === 'workflow') {
+    const m = txt.match(/^Workflow launched in background\.\s*Task ID:\s*([\w-]+)(?:\s*\n+\s*Summary:\s*([^\n]+))?/);
+    if (m) { taskId = m[1]; if (m[2] && m[2].trim()) title = m[2].trim().slice(0, 80); }
+  } else if (pend.kind === 'monitor') {
+    const m = txt.match(/^Monitor started \(task ([\w-]+)/);
+    if (m) taskId = m[1];
+  } else {
+    // Bash：后台启动的结果以固定句子开头；超时被转后台的结果以「Command did not complete within its …」开头
+    const m = txt.match(/^Command running in background with ID:\s*([\w-]+)/) || txt.match(/^Command did not complete within its \S+ timeout and was moved to the background \(ID:\s*([\w-]+)\)/);
+    if (m) taskId = m[1];
+  }
+  if (!taskId) return false;
+  bgPending.delete(id);
+  return bgSet(taskId, { kind: pend.kind, title, status: 'running', started_at: pend.at || at || Date.now() });
+}
+function bgKindOfSummary(summary) {
+  const s = String(summary || '');
+  if (/^Monitor\b/i.test(s)) return 'monitor';
+  if (/^Agent "/.test(s) || /^Background agent "/.test(s) || /\d+ background agents? /i.test(s)) return 'agent';
+  if (/workflow/i.test(s)) return 'workflow';
+  return 'bash';
+}
+/** 解析 <task-notification>（完成/失败/停止/进行中事件），返回是否改动了任务列表。 */
+function bgNotification(raw, at) {
+  const s = String(raw || '');
+  const start = s.indexOf('<task-notification>');
+  if (start < 0) return false;
+  const end = s.indexOf('</task-notification>', start);
+  const body = s.slice(start, end < 0 ? s.length : end);
+  const ids = [];
+  for (const m of body.matchAll(/<task-id>([^<]+)<\/task-id>/g)) {
+    const id = m[1].trim();
+    if (id && id !== '__orphan_summary__:shell' && !ids.includes(id)) ids.push(id);
+  }
+  const xmlStatus = ((body.match(/<status>([^<]+)<\/status>/) || [])[1] || '').trim();
+  const summary = ((body.match(/<summary>([^<]*)<\/summary>/) || [])[1] || '').replace(/\s+/g, ' ').trim();
+  if (!summary && !ids.length) return false;
+  const titleById = {};
+  for (const m of summary.matchAll(/"([^"]+)"\s*\(([a-z0-9]{6,})\)/gi)) { titleById[m[2]] = m[1]; if (!ids.includes(m[2])) ids.push(m[2]); }
+  if (!ids.length) return false;
+  const kind = bgKindOfSummary(summary);
+  const firstQuoted = ((summary.match(/"([^"]+)"/) || [])[1] || '').trim();
+  // 进行中的监控事件（Monitor event:）/ 子代理让出自己的后台任务再继续跑：状态保持不变
+  const keepsRunning = /^Monitor event:/i.test(summary) || /waiting on its own background work/i.test(summary);
+  let status = '';
+  if (!keepsRunning) {
+    if (xmlStatus === 'failed') status = 'error';
+    else if (xmlStatus === 'killed' || xmlStatus === 'stopped') status = 'stopped';
+    else if (xmlStatus === 'completed') status = 'done';
+    if (/didn't finish before/i.test(summary) || /was stopped/i.test(summary)) status = 'stopped';
+    else if (/^Agent ".*" failed/i.test(summary) || /^Background command .* failed/i.test(summary) || /^Dynamic workflow .* failed/i.test(summary)) status = 'error';
+    else if (/^Monitor .* stopped/i.test(summary)) status = 'stopped';
+    if (!status) {
+      if (/completed|finished|stream ended/i.test(summary)) status = 'done';
+      else if (/failed/i.test(summary)) status = 'error';
+      else if (/stopped/i.test(summary)) status = 'stopped';
+    }
+  }
+  let changed = false;
+  for (const id of ids) {
+    const title = titleById[id] || (ids.length === 1 ? firstQuoted : '');
+    if (bgSet(id, { kind, title: title || undefined, status: status || undefined, ended_at: at || undefined })) changed = true;
+  }
+  return changed;
+}
+
 /** 把桌面端转录的一行转换成手机端事件（可能 0 个或多个）。 */
 function convertDesktopLine(j) {
   const out = [];
@@ -1511,7 +1691,14 @@ function convertDesktopLine(j) {
         out.push({ type: 'session', session_id: sessionInfo.session_id, cwd: sessionInfo.cwd, model: sessionInfo.model, name: sessionInfo.name, permission_mode: sessionInfo.permission_mode, env: sessionInfo.env || '' });
       }
       if (j.isMeta || j.isCompactSummary || j.isVisibleInTranscriptOnly) break; // 压缩摘要/仅转录可见的提示不当作用户消息
-      if (j.origin && (j.origin.kind === 'task-notification' || j.origin.kind === 'system')) break; // 任务通知不是人发的
+      if (j.origin && j.origin.kind === 'task-notification') {
+        // 任务通知不是人发的；它是后台任务状态的权威来源（完成/失败/停止）
+        const nt = typeof j.message?.content === 'string' ? j.message.content
+          : (Array.isArray(j.message?.content) ? j.message.content.filter((b) => b && typeof b.text === 'string').map((b) => b.text).join('\n') : '');
+        bgNotification(nt, tsOfLine(j));
+        break;
+      }
+      if (j.origin && j.origin.kind === 'system') break; // 任务通知不是人发的 // 任务通知不是人发的
       const c = j.message && j.message.content;
       const origin = (j.origin && j.origin.kind) || '';
       const isPeer = origin === 'peer' || origin === 'remote' || origin === 'cross-session';
@@ -1549,6 +1736,7 @@ function convertDesktopLine(j) {
             out.push({ type: 'tool_result', tool_use_id: b.tool_use_id, is_error: !!b.is_error, preview: text.slice(0, 500), truncated: text.length > 500, full: text.slice(0, 4000) });
             const pev = planToolResult(b.tool_use_id, text, !!b.is_error);
             if (pev) out.push(pev);
+            bgToolResult(b.tool_use_id, text, !!b.is_error, tsOfLine(j));
           } else if (b.type === 'text' && userOrigin) {
             const echo = commandEchoText(b.text || '');
             humanText += echo || cleanUserText(b.text || '');
@@ -1574,6 +1762,7 @@ function convertDesktopLine(j) {
             }
             const desc = (b.input && typeof b.input === 'object' && typeof b.input.description === 'string') ? b.input.description.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
             planToolUse(b.name, b.id, b.input);
+            bgToolUse(b.name, b.id, b.input, tsOfLine(j));
             out.push({ type: 'tool_use', id: b.id, name: b.name, summary: summarizeInput(b.name, b.input), input: toolInputText(b.input), desc });
           }
         }
@@ -1611,6 +1800,13 @@ function convertDesktopLine(j) {
         // 真同步（peer）与桌面端运行中排队发的消息（human）都会记成 queued_command；两者都没有对应的 user 行。
         // prompt 通常是字符串；桌面端带图片打断时是 content 块数组（image… + text），也要还原成用户气泡。
         const kind = (a.origin && a.origin.kind) || '';
+        if (kind === 'task-notification') {
+          // 任务通知（完成/失败）走附件记成 queued_command：只更新后台任务状态，不显示成用户气泡
+          let nt = '';
+          if (typeof a.prompt === 'string') nt = a.prompt;
+          else if (Array.isArray(a.prompt)) for (const b of a.prompt) if (b && b.type === 'text' && typeof b.text === 'string') nt += b.text;
+          bgNotification(nt, tsOfLine(j));
+        }
         if (kind === 'peer' || kind === 'remote' || kind === 'cross-session' || kind === 'human') {
           let text = ''; let att = false;
           const clean = kind !== 'human' ? stripPeerNotice : stripSystemReminders;
@@ -1936,6 +2132,7 @@ function applyTranscriptLine(j, silent) {
     if (q) record(ev); else broadcast(ev);
     trackLiveEvent(ev, tsOfLine(j), q);
   }
+  if (bgChanged && !silent) { bgChanged = false; broadcast(bgEvent(), { store: false }); }
 }
 /** 从转录文件按祖先链重建 mirror 的 transcript 与活动状态（每次 rebuild 前先清空；只包含当前分支）。 */
 function rebuildMirrorHistory(m) {
@@ -2341,6 +2538,7 @@ function stopMirror(reason) {
   busy = false;
   killSideChild();
   activityClear();
+  bgEndAll('stopped');
   broadcast({ type: 'status', state: 'exited' });
   if (reason) broadcast({ type: 'notice', text: reason });
   broadcast(sessionsPayload(), { store: false });
@@ -2848,6 +3046,7 @@ function spawnChild(opts = {}) {
     for (const id of pendingPermissions.keys()) broadcast({ type: 'permission_resolved', request_id: id, allow: false, expired: true });
     pendingPermissions.clear();
     busy = false;
+    bgEndAll('stopped');
     // Fork / Rewind / Edit 分支的 CLI 没起来就退出：回滚到原会话并说明原因
     if (pendingAttach) { failPendingAttach(lastChildStderr || ('Claude 进程退出 (code ' + code + ')')); return; }
     broadcast({ type: 'status', state: 'exited', code });
@@ -3018,7 +3217,38 @@ function buildPermissionPayload(request_id, req) {
 function onCliMessage(m) {
   switch (m.type) {
     case 'system': {
-      if (m.subtype === 'init') {
+      if (m.subtype === 'task_started') {
+        // 子进程模式 CLI 直接报任务开始（子代理/后台脚本/工作流）
+        const kind = m.task_type === 'local_agent' ? 'agent' : m.task_type === 'local_workflow' ? 'workflow' : m.task_type === 'local_bash' ? 'bash' : 'task';
+        const id = m.task_id || m.tool_use_id || '';
+        const pend = m.tool_use_id && bgPending.get(m.tool_use_id);
+        bgSet(id, { kind: (pend && pend.kind) || kind, title: m.description || (pend && pend.title) || '', status: 'running', started_at: Date.parse(m.timestamp) || Date.now() });
+      } else if (m.subtype === 'task_notification') {
+        // 完成/失败/停止通知（摘要形如 'Background command "…" completed (exit code 0)' / 'Agent "…" finished'）
+        const summary = String(m.summary || '').replace(/\s+/g, ' ').trim();
+        const id = m.task_id || '';
+        const title = ((summary.match(/"([^"]+)"/) || [])[1] || '').trim();
+        const x = m.status || '';
+        const keeps = /^Monitor event:/i.test(summary);
+        let st = '';
+        if (x === 'failed') st = 'error'; else if (x === 'killed' || x === 'stopped') st = 'stopped'; else if (x === 'completed') st = 'done';
+        if (/didn't finish before/i.test(summary) || /was stopped/i.test(summary) || /^Monitor .* stopped/i.test(summary)) st = 'stopped';
+        else if (/^Agent ".*" failed/i.test(summary) || /^Background command .* failed/i.test(summary) || /^Dynamic workflow .* failed/i.test(summary)) st = 'error';
+        if (!st && !keeps) { if (/completed|finished|stream ended/i.test(summary)) st = 'done'; else if (/failed/i.test(summary)) st = 'error'; else if (/stopped/i.test(summary)) st = 'stopped'; }
+        const pend = bgPending.get(id);
+        if (id) bgSet(id, { kind: bgKindOfSummary(summary) || (pend && pend.kind), title: title || (pend && pend.title) || undefined, status: keeps ? undefined : (st || undefined) });
+      } else if (m.subtype === 'background_tasks_changed' && Array.isArray(m.tasks)) {
+        // CLI 的权威后台任务列表：{ task_id, task_type, description?, status? }
+        const live = new Set();
+        for (const t of m.tasks) {
+          if (!t || typeof t.task_id !== 'string' || !t.task_id) continue;
+          live.add(t.task_id);
+          const kind = t.task_type === 'local_agent' ? 'agent' : t.task_type === 'local_workflow' ? 'workflow' : t.task_type === 'local_bash' ? 'bash' : (t.task_type === 'dream' ? 'monitor' : 'task');
+          bgSet(t.task_id, { kind, title: t.description || t.summary || '', status: t.status === 'completed' ? 'done' : t.status === 'failed' ? 'error' : t.status === 'killed' || t.status === 'stopped' ? 'stopped' : 'running' });
+        }
+        // 之前是 running、但不再出现在列表里的任务 → 视为已结束
+        for (const [id, t] of bgTasks) if (t.status === 'running' && !live.has(id)) bgSet(id, { status: 'done' });
+      } else if (m.subtype === 'init') {
         childReady = true;
         sessionInfo = {
           session_id: m.session_id || sessionInfo.session_id,
@@ -3075,6 +3305,7 @@ function onCliMessage(m) {
       for (const block of content) {
         if (block && block.type === 'tool_use') {
           planToolUse(block.name, block.id, block.input);
+          bgToolUse(block.name, block.id, block.input);
           broadcast({ type: 'tool_use', id: block.id, name: block.name, summary: summarizeInput(block.name, block.input), input: toolInputText(block.input) });
           const desc = (block.input && typeof block.input === 'object' && typeof block.input.description === 'string') ? block.input.description : '';
           activityToolStart(block.id, block.name, block.input, desc, now);
@@ -3099,6 +3330,8 @@ function onCliMessage(m) {
             broadcast({ type: 'tool_result', tool_use_id: block.tool_use_id, is_error: !!block.is_error, preview: text.slice(0, 500), truncated: text.length > 500, full: text.slice(0, 4000) });
             const pev = planToolResult(block.tool_use_id, text, !!block.is_error);
             if (pev) broadcast(pev, { store: false });
+            bgToolResult(block.tool_use_id, text, !!block.is_error);
+            if (bgChanged) flushBg();
             activityToolEnd(block.tool_use_id, Date.now());
           }
         }
@@ -3216,6 +3449,7 @@ function onCliMessage(m) {
     default:
       break; // hook_started / thinking_tokens 等噪声事件不转发
   }
+  flushBg();
 }
 
 // =====================================================================
@@ -3262,6 +3496,7 @@ function attachedPayload() {
     cwd: sessionInfo.cwd, model: sessionInfo.model, model_name: displayModelName(sessionInfo.model), name: sessionInfo.name, env: sessionInfo.env || '',
     busy, permission_mode: sessionInfo.permission_mode,
     plan: planEvent(), // 当前计划表（桌面端 pinned task list）；无计划时 active:false
+    bg_tasks: bgEvent(), // 当前后台任务表（子代理/工作流/后台脚本/Monitor）；无任务时 active:false
     effort: sessionInfo.effort || '', ultracode: !!sessionInfo.ultracode,
     // / 斜杠命令自动补全：child 会话用 CLI init 带来的真实列表；其余模式给内置常用命令（只有 child 会执行）
     slash_commands: slashCommandsFor(sessionInfo), slash_enabled: attachMode === 'child',
@@ -4474,8 +4709,14 @@ wss.on('connection', (ws, req) => {
 });
 
 // 监听所有桌面端/终端活跃会话的状态：任意正在跑的会话从 busy 变为 idle（或退出）时，向在线客户端推送完成提醒
+// 顺带清理过期的已结束后台任务（超过 BG_DONE_TTL_MS 自动消失；在运行中的任务不受影响）
 let trackedBusySessions = new Map();
 setInterval(() => {
+  try {
+    const before = bgTasks.size;
+    bgPrune();
+    if (bgTasks.size !== before) { bgChanged = true; flushBg(); }
+  } catch {}
   if (clients.size === 0) { trackedBusySessions.clear(); return; }
   try {
     const lives = listLiveSessions();
