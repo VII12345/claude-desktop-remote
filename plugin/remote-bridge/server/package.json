@@ -1,6 +1,6 @@
 {
   "name": "claude-remote-bridge-bundled",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "private": true,
   "type": "module",
   "description": "Self-contained Claude Remote Control bridge bundled inside the remote-bridge plugin."
