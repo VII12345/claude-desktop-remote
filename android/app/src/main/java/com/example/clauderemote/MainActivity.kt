@@ -3294,7 +3294,15 @@ class MainActivity : Activity() {
             "delta" -> onDelta(ev.optString("kind"), ev.optString("text"), live = true)
             "tool_use" -> { clearStreaming(); addToolUse(ev.optString("id"), ev.optString("name"), ev.optString("summary"), ev.optString("input", "")) }
             "tool_result" -> { addToolResult(ev.optString("tool_use_id"), ev.optBoolean("is_error"), ev.optString("preview"), ev.optBoolean("truncated"), ev.optString("full", "")) }
-            "permission_request" -> renderPermission(ev)
+            "permission_request" -> {
+                // 后台会话的审批：不画进当前会话的聊天流，提示用户切到那个会话（切过去时 attached 的 pending 会补出卡片）
+                if (ev.optBoolean("background", false) && ev.optString("session_id", "") != activeSid) {
+                    val bgSid = ev.optString("session_id", "")
+                    var bgName = "会话 " + bgSid.take(8)
+                    lastSessionsItems?.let { arr -> for (i in 0 until arr.length()) { val x = arr.optJSONObject(i) ?: continue; if (x.optString("session_id") == bgSid) { val n = x.optString("name", ""); if (n.isNotEmpty()) bgName = n; break } } }
+                    android.widget.Toast.makeText(this, "后台会话「$bgName」等待审批，请切到该会话处理", android.widget.Toast.LENGTH_LONG).show()
+                } else renderPermission(ev)
+            }
             "permission_resolved" -> resolvePermission(ev.optString("request_id"), ev.optBoolean("allow"), ev.optBoolean("expired"), ev.optBoolean("released"), ev.optBoolean("interrupted"))
             "turn_end" -> { clearStreaming(); onTurnEnd(ev) }
             "context_usage" -> {
@@ -4391,6 +4399,12 @@ class MainActivity : Activity() {
                 background = rounded(color(R.color.surface2), 6, dp(1), color(R.color.border_accent))
             }, lp(start = 6, width = -2))
         }
+        if (it.optBoolean("waiting_perm", false) && !it.optBoolean("archived")) {
+            nameRow.addView(text("待审批", 10.5f, color(R.color.warn), medium = true).apply {
+                setPadding(dp(5), dp(1), dp(5), dp(1))
+                background = rounded(color(R.color.warn_bg), 6, dp(1), color(R.color.warn))
+            }, lp(start = 6, width = -2))
+        }
         main.addView(nameRow, lp(width = -1))
         val subParts = ArrayList<String>()
         val eff = it.optString("effort", "")
@@ -4823,7 +4837,7 @@ class MainActivity : Activity() {
         // ---- 关于 ----
         body.addView(settingsCard("关于") { card ->
             val ab = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(12), dp(12), dp(12)) }
-            ab.addView(closeable(text("Claude 远程 v0.6.4", 15f, color(R.color.text), medium = true)))
+            ab.addView(closeable(text("Claude 远程 v0.6.5", 15f, color(R.color.text), medium = true)))
             ab.addView(closeable(text("手机端 → 桥接服务（server.js）→ Claude Code / Claude 桌面端。真同步：消息、审批、中断直接作用于桌面端原会话；续接副本由手机完全控制。", 12f, color(R.color.muted))), lp(top = 4))
             card.addView(ab, lp(width = -1))
         }, lp(bottom = 8, width = -1))

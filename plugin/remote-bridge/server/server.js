@@ -78,8 +78,16 @@ let seq = 0;
 let attachMode = 'none';            // 'none' | 'mirror'（只读镜像）| 'live'（真同步：镜像 + 消息管道注入原会话）| 'child'（本服务自己的 CLI 子进程，可写）
 let sessionInfo = { session_id: null, cwd: CWD, model: null, name: '', permission_mode: '' };
 let busy = false;
-const pendingPermissions = new Map(); // request_id -> { tool_name, input, description, suggestions }
-const pendingControl = new Map();     // request_id -> { subtype, mode? }
+let pendingPermissions = new Map(); // request_id -> { tool_name, input, description, suggestions }
+let pendingControl = new Map();     // request_id -> { subtype, mode? }
+// 手机会话切走后继续在后台跑：sid -> 上下文快照（见 grabCtx / applyCtx / inCtx / parkCurrentChild）
+const parkedCtxs = new Map();
+let ctxDeadFlag = false;              // 后台上下文处理完后作废（分支没起来就退出 / 进程已退出）
+const PARK_IDLE_TTL_MS = 15 * 60 * 1000; // 空闲后台会话进程保留多久（正在生成的一直保留到轮次结束）
+let muted = false;                    // 正在处理后台会话的事件：只记进它自己的转录，不推给当前在看的客户端
+let bgFg = null;                      // withCtx 处理后台事件期间保存的真实前台上下文（buildSessions 等靠它看前台）
+let bgLiveCtx = null;                 // muted 期间切到前台计算时，暂存的当前后台上下文（列表里要显示它仍在运行/忙碌）
+const MUTED_STILL_BROADCAST = new Set(['sessions', 'session_completed', 'session_dirs', 'permission_request', 'permission_resolved']);
 
 // 子进程（attachMode === 'child'）
 let child = null;
@@ -105,7 +113,7 @@ const sidePending = new Map();      // request_id -> { ws, clientReq, question, 
 // 工具描述转成进行时（"Read rest of …" → "Reading rest of …"），超过 72 字符按桌面端样式截断成 "...".
 let activity = null;                // null | { kind: 'thinking'|'text'|'tool', label, since }
 let turnAnchor = 0;                 // 本轮起点（用户消息时间）；0 = 当前没有进行中的轮次
-const runningTools = new Map();     // toolUseId -> { name, label, since }（正在执行、还没返回结果的工具调用）
+let runningTools = new Map();     // toolUseId -> { name, label, since }（正在执行、还没返回结果的工具调用）
 let thinkTimer = null;              // 新请求开始后延迟切到 Thinking 的定时器（桌面端等思考真正开始流式输出时才从工具标签切走）
 const THINK_SWITCH_MS = 1300;
 function turnSince(fallback) { return turnAnchor || fallback || Date.now(); }
@@ -218,7 +226,7 @@ function emitActivity(next, quiet = false) {
   if (next) broadcast({ type: 'activity', active: true, kind: next.kind, label: next.label, since: next.since, elapsed_ms: Math.max(0, Date.now() - next.since) }, { store: false });
   else broadcast({ type: 'activity', active: false }, { store: false });
 }
-const callStarted = new Map(); // toolUseId -> { label, since }（转录里 call-started 行的真实开始时间与描述）
+let callStarted = new Map(); // toolUseId -> { label, since }（转录里 call-started 行的真实开始时间与描述）
 function activityToolStart(id, name, input, desc, since, quiet = false) {
   if (!id) return;
   cancelThinkTimer();
@@ -273,7 +281,7 @@ const REWIND_WAIT_MS = 2000;
 const REWIND_FOLLOW_MS = 15 * 60 * 1000;
 
 // 用户消息身份：msg_id（转录行 uuid）→ { parent, text, att }，供长按菜单的 Fork / Rewind / Edit 定位切点
-const userMarks = new Map();
+let userMarks = new Map();
 function rememberMark(msgId, parent, text, att) {
   if (!msgId) return;
   userMarks.set(msgId, { parent: parent || '', text: text || '', att: !!att });
@@ -364,6 +372,7 @@ function historyPage({ beforeSeq = 0, limit = INITIAL_HISTORY_EVENTS, maxBytes =
 }
 function broadcast(ev, { store = true } = {}) {
   if (store) record(ev);
+  if (muted && !MUTED_STILL_BROADCAST.has(ev.type)) return;
   const s = JSON.stringify(ev);
   for (const c of clients) { try { c.send(s); } catch {} }
 }
@@ -1069,6 +1078,7 @@ function buildSessions() {
       session_id: sessionInfo.session_id, name: sessionInfo.name || '', cwd: sessionInfo.cwd,
       owner: 'remote', live: !waitingNow, status: waitingNow ? '' : (busy ? 'busy' : 'idle'), updated_at: Date.now(),
       env: sessionInfo.env || '', waiting: waitingNow || undefined,
+      waiting_perm: pendingPermissions.size > 0 || undefined,
     });
   }
   // 手机独立对话（Fork / 新建 / 续接 / 回退 / 编辑 产生）：branches.json 里的每一条都单列出来（含还没发过消息的）
@@ -1076,7 +1086,12 @@ function buildSessions() {
     if (!bi || overrideOf(bsid).deleted) continue;
     if (desktopLiveSids.has(bsid)) continue; // 桌面端正开着同名 cli 会话：按桌面会话显示，不当作手机分支
     const cur = attachMode === 'child' && sessionInfo.session_id === bsid;
-    const running = cur && (!!child || !!pendingAttach || (childLaunch && childLaunch.sid === bsid));
+    const pk = !cur ? parkedView(bsid) : null; // 切走后在后台继续跑的会话
+    const running = cur
+      ? (!!child || !!pendingAttach || (childLaunch && childLaunch.sid === bsid))
+      : !!(pk && (pk.child || pk.pendingAttach || (pk.childLaunch && pk.childLaunch.sid === bsid)));
+    const runBusy = cur ? busy : !!(pk && pk.busy);
+    const runWaitPerm = cur ? pendingPermissions.size > 0 : !!(pk && pk.pendingPermissions && pk.pendingPermissions.size > 0);
     const prev = out.get(bsid);
     // Fork 分支的显示名：还没加 (fork) 后缀的旧记录补上；已经有后缀（新建时按桌面规则命名）不再重复加
     const rawForkName = bi.kind === 'fork' ? (bi.name || (prev && prev.name) || '') : '';
@@ -1085,7 +1100,8 @@ function buildSessions() {
       name: forkName || bi.name || (prev && prev.name) || '',
       session_id: bsid,
       cwd: bi.cwd || (prev && prev.cwd) || CWD,
-      owner: 'remote', live: !!running, status: running && busy ? 'busy' : (running ? 'idle' : ''),
+      owner: 'remote', live: !!running, status: running ? (runBusy ? 'busy' : 'idle') : '',
+      waiting_perm: runWaitPerm || undefined,
       updated_at: bi.updated_at || (prev && prev.updated_at) || Date.now(), env: bi.env || '',
       branch: bi.kind || 'fork', phone_branch: true,
       forked_from: bi.kind === 'fork' ? (bi.from || bi.resumeSid || '') : '',
@@ -1228,6 +1244,9 @@ function listProjects() {
 
 /** 轻量目录骨架：仅读取桌面端分组/预设目录/当前运行中会话与轻量元数据，不扫描 .jsonl 历史转录，供首屏秒出目录名。 */
 function sessionDirsPayload() {
+  return withForeground(() => sessionDirsPayloadInner());
+}
+function sessionDirsPayloadInner() {
   const prefs = desktopPrefs();
   const secInfo = sectionsInfo();
   const dirs = [];
@@ -1256,6 +1275,18 @@ function sessionDirsPayload() {
       runningBestAt = at;
     }
   }
+  if (!runningSid) {
+    // 后台继续跑的手机会话也算「运行中」（优先正在生成的那条）
+    for (const sid of new Set([...parkedCtxs.keys(), ...(bgLiveCtx ? [bgLiveCtx.sessionInfo.session_id] : [])])) {
+      const ctx = parkedView(sid);
+      if (!ctx || overrideOf(sid).deleted) continue;
+      const isBusy = ctx.busy ? 1 : 0;
+      const at = ctx.lastAt || ctx.parkedAt || 0;
+      if (isBusy > runningBestBusy || (isBusy === runningBestBusy && at > runningBestAt)) {
+        runningSid = sid; runningBestBusy = isBusy; runningBestAt = at;
+      }
+    }
+  }
   if (!runningSid && attachMode !== 'none' && attachMode !== 'waiting' && sessionInfo.session_id) {
     runningSid = sessionInfo.session_id;
   }
@@ -1273,7 +1304,8 @@ function sessionDirsPayload() {
   if (runningSid) {
     // 与 buildSessions 的 status 口径一致：当前附着的会话以服务端 busy 为准，其余以桌面端注册表 status 为准
     const attached = attachMode !== 'none' && attachMode !== 'waiting' && runningSid === sessionInfo.session_id;
-    const runningBusy = attached ? busy : runningBestBusy === 1;
+    const pk = !attached ? parkedView(runningSid) : null;
+    const runningBusy = attached ? busy : (pk ? !!pk.busy : runningBestBusy === 1);
     pushDir({ key: 'running', name: '运行中', icon: 'spark', running: true, busy: runningBusy });
   }
   if (hasPinned) pushDir({ key: 'pinned', name: '置顶', icon: 'pin', accent: true });
@@ -1334,7 +1366,7 @@ function sessionDirsPayload() {
 }
 
 function sessionsPayload() {
-  return { type: 'sessions', items: buildSessions(), active: attachMode !== 'none' ? sessionInfo.session_id : null, ...sectionsInfo() };
+  return withForeground(() => ({ type: 'sessions', items: buildSessions(), active: attachMode !== 'none' ? sessionInfo.session_id : null, ...sectionsInfo() }));
 }
 
 // =====================================================================
@@ -1417,7 +1449,7 @@ const PLAN_MAX_STEPS = 12;
 const PLAN_TOOL_RE = /^mcp__ccd_(?:turn|tool)__update_plan$/;
 const WRAP_TOOL_RE = /^mcp__ccd_(?:turn|tool)__wrap_up$/;
 let turnPlan = null;                 // null | { intro, steps: [{content, status}], checked: ''|'current'|'all' }
-const pendingPlanCalls = new Map();  // tool_use_id -> { kind: 'plan'|'wrap' }
+let pendingPlanCalls = new Map();  // tool_use_id -> { kind: 'plan'|'wrap' }
 function resetTurnPlan() { turnPlan = null; pendingPlanCalls.clear(); }
 function planCheckedStatus(s) {
   if (!turnPlan) return s;
@@ -1519,8 +1551,8 @@ function endTurnPlan() {
 // 子进程模式还直接消费 CLI stream-json 的 system/task_started、task_notification 等消息。
 // bg_tasks 事件不下发给历史（attached.bg_tasks 给当前状态）；已结束的任务保留一段时间后自动消失。
 const BG_DONE_TTL_MS = 10 * 60 * 1000;
-const bgTasks = new Map();   // taskId -> { id, kind, title, detail, note, status, started_at, ended_at }
-const bgPending = new Map(); // tool_use_id -> { kind, title, detail, at }
+let bgTasks = new Map();   // taskId -> { id, kind, title, detail, note, status, started_at, ended_at }
+let bgPending = new Map(); // tool_use_id -> { kind, title, detail, at }
 let bgChanged = false;       // 自上次广播以来任务列表是否变化（applyTranscriptLine 末尾据此广播）
 function bgReset() { bgTasks.clear(); bgPending.clear(); bgChanged = false; }
 /** CLI 进程退出 / 会话结束：仍在 running 的后台任务都已随进程消失，标记为停止。 */
@@ -2465,7 +2497,10 @@ function branchToChild(src, o) {
   const effort = src.effort || modelsInfo().default_effort;
   const permissionMode = PERMISSION_MODES.includes(src.permissionMode) ? src.permissionMode : PERMISSION_MODE;
   log('消息操作', op, '：从', src.sid, '的切点', anchor || '(开头)', '派生新分支 | cwd', cwd, env ? '| ' + env : '');
-  detachCurrent();
+  // 手机分支上的 Rewind / Edit 会取代旧分支：旧子进程直接结束（不转入后台）；Fork 不影响原对话，原分支照常转入后台继续跑
+  const supersedesOld = op !== 'fork' && src.mode === 'child' && !!src.sid;
+  detachCurrent({ keep: !supersedesOld });
+  if (supersedesOld && parkedCtxs.has(src.sid)) killParkedCtx(src.sid, '被新分支取代');
   resetConversation();
   attachMode = 'child';
   childRoot = root;
@@ -2544,7 +2579,7 @@ function failPendingAttach(reason) {
   log('分支启动失败:', why);
   broadcast({ type: 'notice', text: '无法从这条消息处分出分支：' + why + '。已返回原会话' });
   if (pa && pa.newSid) { forgetBranch(pa.newSid); if (pa.op === 'fork') { /* 空 Fork 没起来：不动旧对话 */ } }
-  detachCurrent();
+  detachCurrent({ keep: false });
   resetConversation();
   if (pa && pa.hideSid) updateOverride(pa.hideSid, { superseded_by: '' });
   if (pa && pa.prevSid) attachSession(pa.prevSid, false);
@@ -2906,11 +2941,13 @@ async function handleHookHttp(req, res) {
     log('hook 审批等待手机超时，交还桌面端:', tool_name);
     entry.respond(null);
     broadcast({ type: 'permission_resolved', request_id, allow: false, expired: true, released: true });
+    broadcast(sessionsPayload(), { store: false });
   }, HOOK_WAIT_MS);
-  res.on('close', () => { if (!done) { done = true; clearTimeout(timer); pendingPermissions.delete(request_id); broadcast({ type: 'permission_resolved', request_id, allow: false, expired: true, released: true }); } });
+  res.on('close', () => { if (!done) { done = true; clearTimeout(timer); pendingPermissions.delete(request_id); broadcast({ type: 'permission_resolved', request_id, allow: false, expired: true, released: true }); broadcast(sessionsPayload(), { store: false }); } });
   pendingPermissions.set(request_id, entry);
   log('hook 审批 → 手机:', tool_name, '| 会话', hookSid.slice(0, 8), '| 桌面模式', body.permission_mode || '');
   broadcast(buildPermissionPayload(request_id, { tool_name, input, description: '', permission_suggestions: suggestions, source: 'hook' }));
+  broadcast(sessionsPayload(), { store: false });
 }
 
 /** 把所有等待手机的 hook 审批以“不做决策”释放（手机关掉/切换会话/会话结束时），桌面端原生审批框随即出现。 */
@@ -2923,7 +2960,7 @@ function releaseHookPendings(reason) {
     broadcast({ type: 'permission_resolved', request_id: id, allow: false, expired: true, released: true, reason });
     n++;
   }
-  if (n) log('释放 hook 审批', n, '个（' + reason + '）');
+  if (n) { log('释放 hook 审批', n, '个（' + reason + '）'); broadcast(sessionsPayload(), { store: false }); }
   return n;
 }
 
@@ -3018,11 +3055,12 @@ function killProcTree(c) {
 }
 
 function killChild() {
-  spawnSeq++; // 让旧进程的 exit/data 回调全部失效
+  spawnSeq++; // 计数只用于日志/调试；事件归属按 child.__killed 判断
   if (!child) return;
   const c = child;
   child = null;
   childReady = false;
+  c.__killed = true; // 让这个进程之后的 stdout / exit 回调全部失效
   try { c.stdin.end(); } catch {}
   killProcTree(c);
 }
@@ -3045,7 +3083,6 @@ function sendFlagSettings(settings) {
 
 function spawnChild(opts = {}) {
   killChild();
-  const mySeq = spawnSeq;
   const cwd = opts.cwd || sessionInfo.cwd || CWD;
   const root = opts.root || childRoot || winRoot();
   lastChildOpts = { ...opts };
@@ -3069,46 +3106,75 @@ function spawnChild(opts = {}) {
     c = spawn(CLAUDE_BIN, args, { cwd, env: buildChildEnv(), shell: IS_WIN, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   }
   child = c;
+  c.__killed = false;
+  c.__sid = opts.newSid || sessionInfo.session_id || '';
   broadcast({ type: 'status', state: busy ? 'busy' : 'ready' }, { store: false });
+
+  // 事件归属：子进程可能已经切到后台（会话列表里仍在跑）——按它属于哪个会话来处理，
+  // 后台期间只写它自己的转录、不推给正在看别的会话的客户端。
+  const route = (fn) => {
+    if (!c || c.__killed) return;
+    if (child === c) { fn(); return; }
+    const sid = c.__sid;
+    const ctx = sid && parkedCtxs.get(sid);
+    if (!ctx || ctx.child !== c) return; // 已被弃管的进程
+    inCtx(sid, fn);
+  };
 
   c.stdout.setEncoding('utf8');
   c.stdout.on('data', (chunk) => {
-    if (mySeq !== spawnSeq) return;
-    stdoutBuf += chunk;
-    let i;
-    while ((i = stdoutBuf.indexOf('\n')) >= 0) {
-      const line = stdoutBuf.slice(0, i).trim();
-      stdoutBuf = stdoutBuf.slice(i + 1);
-      if (!line) continue;
-      let msg; try { msg = JSON.parse(line); } catch { continue; }
-      try { onCliMessage(msg); } catch (e) { log('处理 CLI 消息出错:', e.message); }
-    }
+    route(() => {
+      stdoutBuf += chunk;
+      let i;
+      while ((i = stdoutBuf.indexOf('\n')) >= 0) {
+        const line = stdoutBuf.slice(0, i).trim();
+        stdoutBuf = stdoutBuf.slice(i + 1);
+        if (!line) continue;
+        let msg; try { msg = JSON.parse(line); } catch { continue; }
+        try { onCliMessage(msg); } catch (e) { log('处理 CLI 消息出错:', e.message); }
+      }
+    });
   });
   c.stderr.setEncoding('utf8');
   c.stderr.on('data', (d) => {
-    if (mySeq !== spawnSeq) return;
-    const t = String(d).trim();
-    if (t) { lastChildStderr = (lastChildStderr + '\n' + t).slice(-2000); log('[claude stderr]', t.slice(0, 300)); }
+    route(() => {
+      const t = String(d).trim();
+      if (t) { lastChildStderr = (lastChildStderr + '\n' + t).slice(-2000); log('[claude stderr]', t.slice(0, 300)); }
+    });
   });
   c.on('exit', (code, signal) => {
-    if (mySeq !== spawnSeq) return; // 已被切换/杀死替换掉的旧进程
-    log('claude 子进程退出', code, signal || '');
-    child = null; childReady = false;
-    activityClear();
-    for (const id of pendingPermissions.keys()) broadcast({ type: 'permission_resolved', request_id: id, allow: false, expired: true });
-    pendingPermissions.clear();
-    busy = false;
-    bgEndAll('stopped');
-    // Fork / Rewind / Edit 分支的 CLI 没起来就退出：回滚到原会话并说明原因
-    if (pendingAttach) { failPendingAttach(lastChildStderr || ('Claude 进程退出 (code ' + code + ')')); return; }
-    broadcast({ type: 'status', state: 'exited', code });
-    broadcast(sessionsPayload(), { store: false });
+    if (c.__killed) return; // 已被杀死/替换掉的旧进程
+    route(() => {
+      log('claude 子进程退出', code, signal || '', muted ? '（后台会话）' : '');
+      child = null; childReady = false;
+      activityClear();
+      for (const id of pendingPermissions.keys()) broadcast({ type: 'permission_resolved', request_id: id, allow: false, expired: true });
+      pendingPermissions.clear();
+      broadcast(sessionsPayload(), { store: false });
+      busy = false;
+      bgEndAll('stopped');
+      // Fork / Rewind / Edit 分支的 CLI 没起来就退出：回滚到原会话并说明原因
+      if (pendingAttach) {
+        if (muted) rollbackPendingAttachBg(lastChildStderr || ('Claude 进程退出 (code ' + code + ')'));
+        else failPendingAttach(lastChildStderr || ('Claude 进程退出 (code ' + code + ')'));
+        return;
+      }
+      broadcast({ type: 'status', state: 'exited', code });
+      broadcast(sessionsPayload(), { store: false });
+      if (muted) ctxDeadFlag = true; // 后台进程已退出：收回快照，切回时按转录续接
+    });
   });
   c.on('error', (e) => {
-    if (mySeq !== spawnSeq) return;
-    log('启动 claude 失败:', e.message);
-    if (pendingAttach) { failPendingAttach(e.message); return; }
-    broadcast({ type: 'notice', text: '启动 claude 失败: ' + e.message });
+    if (c.__killed) return;
+    route(() => {
+      log('启动 claude 失败:', e.message, muted ? '（后台会话）' : '');
+      if (pendingAttach) {
+        if (muted) rollbackPendingAttachBg(e.message);
+        else failPendingAttach(e.message);
+        return;
+      }
+      broadcast({ type: 'notice', text: '启动 claude 失败: ' + e.message });
+    });
   });
 }
 
@@ -3251,6 +3317,8 @@ function buildPermissionPayload(request_id, req) {
     description: req.description || '', summary: summarizeInput(name, input),
     detail: detailInput(input), has_suggestions: suggestions.length > 0, kind: 'tool',
     source: req.source || 'control',
+    // 后台会话在等审批：带上会话 id，客户端提示用户切过去处理
+    ...(muted && sessionInfo.session_id ? { session_id: sessionInfo.session_id, background: true } : {}),
   };
   if (name === 'AskUserQuestion' && Array.isArray(input.questions)) {
     base.kind = 'question';
@@ -3407,8 +3475,9 @@ function onCliMessage(m) {
     case 'control_request': {
       const req = m.request || {};
       if (req.subtype === 'can_use_tool') {
-        pendingPermissions.set(m.request_id, { tool_name: req.tool_name, input: req.input || {}, description: req.description || '', suggestions: Array.isArray(req.permission_suggestions) ? req.permission_suggestions : [], source: 'control' });
+        pendingPermissions.set(m.request_id, { tool_name: req.tool_name, input: req.input || {}, description: req.description || '', suggestions: Array.isArray(req.permission_suggestions) ? req.permission_suggestions : [], source: 'control', sid: sessionInfo.session_id || '' });
         broadcast(buildPermissionPayload(m.request_id, req));
+        broadcast(sessionsPayload(), { store: false });
       } else {
         log('未处理的 control_request:', req.subtype);
         writeCli({ type: 'control_response', response: { subtype: 'error', request_id: m.request_id, error: 'unsupported' } });
@@ -3500,8 +3569,9 @@ function onCliMessage(m) {
         emitSessionCompleted(sessionInfo.session_id, sessionInfo.name, baseNameOf(sessionInfo.cwd), !!m.is_error);
       }
       broadcast(sessionsPayload(), { store: false });
-      // 手机端新建 / Fork / 回退 / 编辑产生的会话，首轮落盘后自动经 claude://resume?session=<uuid> 导入桌面端侧栏
-      if (attachMode === 'child' && !m.is_error && sessionInfo.session_id && (!childRoot || childRoot.kind === 'win')) {
+      // 手机端新建 / Fork / 回退 / 编辑产生的会话，首轮落盘后自动导入桌面端侧栏
+      // （Windows 本机：claude://resume 深链；WSL：直接写桌面端原生 WSL 记录，见 wslDesktopRecordWrite）
+      if (attachMode === 'child' && !m.is_error && sessionInfo.session_id) {
         autoImportToDesktop(sessionInfo.session_id);
       }
       break;
@@ -3620,9 +3690,11 @@ function broadcastAttached() {
 function resetConversation() {
   releaseHookPendings('切换会话');
   clearTranscript();
-  activityClear(true);
-  pendingPermissions.clear();
-  pendingControl.clear();
+  cancelThinkTimer();
+  activity = null; turnAnchor = 0;
+  runningTools = new Map(); callStarted = new Map();
+  pendingPermissions = new Map();
+  pendingControl = new Map();
   pendingAttach = null; // 任何切换都会作废尚未生效的分支派生
   busy = false;
   resetDesktopTurnUsage();
@@ -3630,13 +3702,153 @@ function resetConversation() {
   childRoot = null;
   // childContextUsed / childContextWindow / lastTurnModel 只属于上一个子进程的会话；
   // 切到只读镜像/真同步（桌面端持有的进程）后不能再拿旧子进程的用量当本会话的估算值
-  childContextUsed = null; childContextWindow = null; lastTurnModel = '';
+  childContextUsed = null; childContextWindow = null; lastTurnModel = ''; contextCache = { at: 0, data: null };
+  child = null; childReady = false; stdoutBuf = '';
+  lastChildOpts = null; lastChildStderr = ''; childLaunch = null;
+  turnPlan = null; pendingPlanCalls = new Map();
+  bgTasks = new Map(); bgPending = new Map(); bgChanged = false;
+  userMarks = new Map();
   clearDesktopWait();
   killSideChild();
 }
 
-function detachCurrent() {
+// ---------- 手机子进程后台继续跑：切到别的会话时不杀进程，把当前会话的状态快照存起来 ----------
+// 切回时把快照换回全局，事件继续写它自己的转录；后台期间的输出只记进它的转录（不推给正在看别的会话的客户端），
+// 但 sessions / session_completed 照常推送（列表里的运行状态与完成提醒）。
+// 只换「按会话的状态」，不换 spawnSeq（全局单调计数）和旁聊子进程（只服务当前在看的会话）。
+
+function grabCtx() { return {
+  transcript, seq, transcriptBytes, transcriptGen, attachMode, sessionInfo, busy, pendingPermissions, pendingControl,
+  pendingAttach, child, childRoot, childReady, stdoutBuf, childContextWindow, childContextUsed, lastTurnModel, contextCache,
+  activity, turnAnchor, runningTools, thinkTimer, callStarted, mirror, wait, userMarks, desktopTurnUsage,
+  turnPlan, pendingPlanCalls, bgTasks, bgPending, bgChanged, lastChildOpts, lastChildStderr, childLaunch,
+}; }
+function applyCtx(c) {
+  transcript = c.transcript; seq = c.seq; transcriptBytes = c.transcriptBytes; transcriptGen = c.transcriptGen;
+  attachMode = c.attachMode; sessionInfo = c.sessionInfo; busy = c.busy;
+  pendingPermissions = c.pendingPermissions; pendingControl = c.pendingControl; pendingAttach = c.pendingAttach;
+  child = c.child; childRoot = c.childRoot; childReady = c.childReady; stdoutBuf = c.stdoutBuf;
+  childContextWindow = c.childContextWindow; childContextUsed = c.childContextUsed; lastTurnModel = c.lastTurnModel; contextCache = c.contextCache;
+  activity = c.activity; turnAnchor = c.turnAnchor; runningTools = c.runningTools; thinkTimer = c.thinkTimer; callStarted = c.callStarted;
+  mirror = c.mirror; wait = c.wait; userMarks = c.userMarks; desktopTurnUsage = c.desktopTurnUsage;
+  turnPlan = c.turnPlan; pendingPlanCalls = c.pendingPlanCalls; bgTasks = c.bgTasks; bgPending = c.bgPending; bgChanged = c.bgChanged;
+  lastChildOpts = c.lastChildOpts; lastChildStderr = c.lastChildStderr; childLaunch = c.childLaunch;
+}
+
+/** 当前前台会话如果是活着的 child 子进程，切走时把它（连同全部会话状态）存进后台，而不是杀掉。返回是否已停放。 */
+function parkCurrentChild() {
+  if (attachMode !== 'child') return false;
+  const sid = sessionInfo.session_id;
+  if (!sid || !UUID_RE.test(sid)) return false;
+  if (parkedCtxs.has(sid)) return true;
+  if (!child || child.__killed) return false; // 没有活着的进程：退出事件已清空，无需保留
+  const now = Date.now();
+  const ctx = grabCtx();
+  // thinkTimer 的延时回调读的是全局上下文，不能跟着快照走：停放时清掉它（activity 维持现状，result 时会清）
+  if (ctx.thinkTimer) { try { clearTimeout(ctx.thinkTimer); } catch {} ctx.thinkTimer = null; }
+  thinkTimer = null;
+  ctx.parkedAt = now; ctx.lastAt = now;
+  parkedCtxs.set(sid, ctx);
+  log('会话转入后台继续运行:', sid.slice(0, 8), busy ? '（正在生成，切走不打断）' : '（空闲，保持进程可随时切回）');
+  return true;
+}
+
+/** 把后台会话的快照换回全局（调用方已 detach + reset 前台）。 */
+function restoreParkedCtx(sid) {
+  const ctx = parkedCtxs.get(sid);
+  if (!ctx) return false;
+  parkedCtxs.delete(sid);
+  applyCtx(ctx);
+  attachMode = 'child';
+  log('切回后台会话:', sid.slice(0, 8), ctx.child && !ctx.child.__killed ? '（进程仍在，直接接着看）' : (ctx.pendingAttach ? '（进程启动中）' : '（进程已退出，发消息时按原会话续接）'));
+  return true;
+}
+
+/** 在某个后台会话的上下文里同步执行 fn：事件只写它自己的转录，不推给正在看别的会话的客户端。 */
+function inCtx(sid, fn) {
+  if (!sid) return;
+  if (muted) return fn(); // 已在某个后台上下文里（同步嵌套：只会来自同一个进程的事件）
+  if (attachMode === 'child' && sessionInfo.session_id === sid) return fn();
+  const ctx = parkedCtxs.get(sid);
+  if (!ctx) return;
+  const fg = grabCtx();
+  applyCtx(ctx);
+  bgFg = fg; muted = true; ctxDeadFlag = false;
+  try { fn(); } finally {
+    muted = false;
+    const updated = grabCtx();
+    updated.lastAt = Date.now();
+    if (!updated.busy) updated.idleAt = updated.idleAt || updated.lastAt;
+    if (updated.busy) updated.idleAt = 0;
+    const fgBack = bgFg; bgFg = null;
+    applyCtx(fgBack);
+    if (ctxDeadFlag) { ctxDeadFlag = false; if (updated.child) { try { updated.child.__killed = true; killProcTree(updated.child); } catch {} } parkedCtxs.delete(sid); }
+    else parkedCtxs.set(sid, updated);
+  }
+}
+
+/** 在后台上下文处理期间需要读/广播前台状态（会话列表等）时，临时换回前台上下文执行。 */
+function withForeground(fn) {
+  if (!muted || !bgFg) return fn();
+  const parked = grabCtx();
+  bgLiveCtx = parked;
+  applyCtx(bgFg);
+  muted = false;
+  try { return fn(); } finally {
+    muted = true;
+    applyCtx(parked);
+    bgLiveCtx = null;
+  }
+}
+
+/** 某个手机分支的后台状态（正在处理后台事件时以暂存的后台上下文为准，其次是已停放快照）。 */
+function parkedView(sid) {
+  if (bgLiveCtx && bgLiveCtx.attachMode === 'child' && bgLiveCtx.sessionInfo.session_id === sid) return bgLiveCtx;
+  return parkedCtxs.get(sid) || null;
+}
+
+/** 后台分支没起来就退出/报错：只回滚它自己的记录，不切前台。 */
+function rollbackPendingAttachBg(reason) {
+  const pa = pendingAttach; pendingAttach = null;
+  const why = String(reason || '未知错误').replace(/\s+/g, ' ').trim().slice(0, 240);
+  log('后台分支启动失败:', why);
+  if (pa && pa.newSid) forgetBranch(pa.newSid);
+  if (pa && pa.hideSid) updateOverride(pa.hideSid, { superseded_by: '' });
+  childLaunch = null;
+  ctxDeadFlag = true;
+  broadcast(sessionsPayload(), { store: false });
+}
+
+/** 杀掉并丢弃一个后台会话（删除会话 / 空闲太久 / 服务退出）。 */
+function killParkedCtx(sid, why = '') {
+  const ctx = parkedCtxs.get(sid);
+  if (!ctx) return false;
+  parkedCtxs.delete(sid);
+  if (ctx.child && !ctx.child.__killed) {
+    ctx.child.__killed = true;
+    try { ctx.child.stdin.end(); } catch {}
+    killProcTree(ctx.child);
+  }
+  log('结束后台会话进程:', String(sid).slice(0, 8), why ? '（' + why + '）' : '');
+  return true;
+}
+
+/** 审批请求 id → 登记时所属的会话 id（后台会话的审批在它自己的上下文里登记）。 */
+function pendingSidOfRequest(id) {
+  for (const [sid, ctx] of parkedCtxs) {
+    if (ctx.pendingPermissions && ctx.pendingPermissions.has(id)) return sid;
+  }
+  return '';
+}
+
+function killAllChildren() {
   killChild();
+  for (const sid of [...parkedCtxs.keys()]) killParkedCtx(sid, '服务退出');
+}
+
+function detachCurrent({ keep = true } = {}) {
+  if (keep) { if (!parkCurrentChild()) killChild(); } // 切走：手机子进程转入后台继续跑，不杀；其余照旧杀掉
+  else killChild();                                  // 删除当前会话：彻底杀掉，不转入后台
   killSideChild();
   clearDesktopWait();
   if (mirror) {
@@ -3745,6 +3957,119 @@ function branchCwdExists(info) {
   } catch { return false; }
 }
 
+// ---------- WSL 手机分支 → 桌面端记录 ----------
+// 桌面端的 claude://resume 深链 importCliSession 只认 Windows 本机的 ~/.claude/projects（CliSessionDiscovery），
+// 生成的记录是普通本机会话、没有 wslConfig，打开时桌面端拿 /home/... 去本机查目录，报「Working directory no longer exists」。
+// 原生 WSL 会话记录是桌面端自己连 WSL 时写的（wslConfig:{distro} + sshRemoteProcessId + sshRemoteTranscriptPath 等）。
+// 这里按同样形状直接往桌面端会话存储目录写一条 WSL 记录（不复制转录：sshRemoteTranscriptPath 指向 WSL 里的原文件）。
+// 桌面端只在启动时读盘、运行中内存里的同名记录会覆盖磁盘，所以和 Fork 父关系一样：每 5 秒巡检补写，退出时再补一次。
+const wslRecSeen = new Map(); // 记录文件 → 已处理过的 mtime:size 或 'written'
+function buildWslDesktopRecord(sid, bi, root, cwd, file, meta, prev) {
+  const now = Date.now();
+  const title = bi.name || meta.name || meta.firstPrompt || '';
+  const model = bi.model || (meta.model ? meta.model + '[1m]' : '') || '';
+  const rec = {
+    recordKind: 'ccd',
+    sessionId: 'local_' + sid,
+    cliSessionId: sid,
+    cwd, originCwd: cwd,
+    title, titleSource: 'auto',
+    model,
+    effort: bi.effort || '',
+    permissionMode: bi.permissionMode || '',
+    wslConfig: { distro: root.distro },
+    // 覆盖旧记录时沿用它的 sshRemoteProcessId（有就保留，桌面端看到的是同一条远程进程标识），没有就新生成
+    sshRemoteProcessId: (prev && typeof prev.sshRemoteProcessId === 'string' && UUID_RE.test(prev.sshRemoteProcessId)) ? prev.sshRemoteProcessId : crypto.randomUUID(),
+    sshRemoteTranscriptPath: (root.linuxHome || ('/home/' + (root.user || ''))) + '/.claude' + String(file).slice(String(root.claude).length).replace(/\\/g, '/'),
+    createdAt: bi.createdAt || (bi.updated_at || now),
+    lastActivityAt: (meta.mtime || now),
+    lastFocusedAt: (bi.updated_at || now),
+    indexedAt: now,
+    isArchived: false,
+    startedFromEnvironmentId: null,
+    steeredByRemoteClient: false,
+    remoteControlAutoEligible: false,
+    remoteMcpServersConfig: [],
+    reportFindingsCard: true,
+    sessionPermissionUpdates: [],
+    alwaysAllowedReasons: [],
+    spawnSeed: {},
+    priorCliSessionIds: [], givenUpCliSessionIds: [],
+  };
+  if (meta.lastAssistantUuid) rec.lastAssistantUuid = meta.lastAssistantUuid;
+  if (meta.lastUserUuid) rec.latestUserFrameAt = meta.lastUserTs || now;
+  return rec;
+}
+function wslDesktopRecordWrite(sid, bi) {
+  if (!IS_WIN || !bi || !UUID_RE.test(sid)) return false;
+  try { if (overrideOf(sid).deleted) return false; } catch {}
+  const root = branchRootOf(bi);
+  if (root.kind !== 'wsl' || !root.distro) return false;
+  try { desktopCache.at = 0; } catch {}
+  const ds = desktopStore();
+  const existing = ds.byCli.get(sid) || null;
+  if (existing && existing.distro) return false; // 已是带 wslConfig 的原生 WSL 记录：不动
+  const cwd = bi.cwd || '';
+  const file = findTranscriptInRoot(root, sid, cwd);
+  if (!file) return false;
+  let st; try { st = fs.statSync(file); } catch { return false; }
+  if (!st.size) return false;
+  const dirs = findDesktopStoreDirs();
+  if (!dirs.length) return false;
+  // 已有同名的「非 WSL」记录（旧版深链导入留下的、或桌面端内存里那份）：直接覆盖成带 wslConfig 的 WSL 记录
+  let targetFile = '';
+  for (const d of dirs) { const p = path.join(d, 'local_' + sid + '.json'); if (fs.existsSync(p)) { targetFile = p; break; } }
+  if (!targetFile) {
+    // 新建记录放到记录最多的那个存储目录（主账号/主工作区）
+    let best = dirs[0], n = -1;
+    for (const d of dirs) { try { const c = fs.readdirSync(d).filter((f) => /^local_.*\.json$/.test(f)).length; if (c > n) { n = c; best = d; } } catch {} }
+    targetFile = path.join(best, 'local_' + sid + '.json');
+  }
+  let cur = {};
+  try { cur = JSON.parse(fs.readFileSync(targetFile, 'utf8')) || {}; } catch {}
+  // 签名 = 转录 mtime:size + 磁盘记录里是否带 wslConfig：同一版本且磁盘已带 wslConfig 时不重复写；
+  // 桌面端内存里的旧记录把磁盘覆盖回无 wslConfig 的样子时签名变了，会重新补写
+  const baseKey = Math.round(st.mtimeMs) + ':' + st.size;
+  const diskWsl = !!(cur.wslConfig && cur.wslConfig.distro);
+  if (wslRecSeen.get(sid) === baseKey + (diskWsl ? 'w' : 'x')) return false;
+  let meta; try { meta = extractHistoryMeta(file, st.size); } catch { return false; }
+  const rec = { ...cur, ...buildWslDesktopRecord(sid, bi, root, cwd, file, {
+    name: meta.name || '', model: meta.model || '', firstPrompt: meta.firstPrompt || '', mtime: Math.round(st.mtimeMs),
+    lastAssistantUuid: '', lastUserUuid: '', lastUserTs: 0,
+  }, cur) };
+  // 保留桌面端在这条旧记录上已经选过的标题/置顶/归档，避免覆盖掉用户设置
+  if (!bi.name && cur.title && cur.titleSource !== 'auto') { rec.title = cur.title; rec.titleSource = cur.titleSource || 'user'; }
+  if (cur.isStarred !== undefined) rec.isStarred = cur.isStarred;
+  if (cur.isArchived !== undefined) rec.isArchived = cur.isArchived;
+  delete rec.priorErrorMark; // 旧的 cwd_not_found 失败标记带 wslConfig 后已不适用
+  delete rec.error; delete rec.errorCode; delete rec.errorCategory; delete rec.errorAt; delete rec.errorRows;
+  try {
+    const tmp = targetFile + '.claude-remote.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(rec));
+    fs.renameSync(tmp, targetFile);
+    try { desktopCache.at = 0; } catch {}
+    wslRecSeen.set(sid, baseKey + 'w');
+    rememberBranch(sid, { desktop_imported: true, desktop_wsl_written: true });
+    log('已为 WSL 手机分支写入桌面端 WSL 记录:', sid.slice(0, 8), '| distro', root.distro, '| title', rec.title || '(无)', '| →', path.basename(targetFile));
+    return true;
+  } catch (e) { log('写入桌面端 WSL 记录失败:', sid.slice(0, 8), e.message); return false; }
+}
+/** 巡检所有 WSL 手机分支：桌面端还没有 WSL 记录的（或只有旧版无 wslConfig 记录的）就补写。 */
+function reconcileWslDesktopRecords() {
+  if (!IS_WIN) return 0;
+  let n = 0;
+  try {
+    for (const [sid, bi] of Object.entries(loadBranches())) {
+      if (!bi || !UUID_RE.test(sid)) continue;
+      // 记录写过之后不因 desktop_wsl_written 而跳过：桌面端内存里的旧记录可能把磁盘覆盖回无 wslConfig 的样子，靠签名判断是否需重写
+      const root = bi.root && bi.root.kind === 'wsl' ? bi.root : null;
+      if (!root) continue;
+      if (wslDesktopRecordWrite(sid, bi)) n++;
+    }
+  } catch (e) { log('巡检 WSL 桌面端记录失败:', e.message); }
+  return n;
+}
+
 /** 手机分支转录落盘后，若本机 Claude 桌面端正在运行，自动通过官方 claude://resume?session=<uuid> 深链触发桌面端 importCliSession，直接出现在桌面端侧栏。 */
 const desktopImportedSids = new Set();
 function isClaudeDesktopRunning(cb) {
@@ -3771,6 +4096,25 @@ function autoImportToDesktop(sid, { force = false, silent = true, ws = null } = 
   const bi = branchInfoFor(sid);
   if (!force && (desktopImportedSids.has(sid) || (bi && bi.desktop_imported))) return;
   try { desktopCache.at = 0; } catch {}
+  // WSL 分支：桌面端深链导入只能生成「本机会话」记录（无 wslConfig，打开时报目录不存在），
+  // 改为按桌面端原生 WSL 记录的形状直接写记录（转录留在 WSL 里由桌面端通过 WSL 后端读取）
+  const wslRootOfBranch = bi && bi.root && bi.root.kind === 'wsl' ? bi.root : null;
+  if (wslRootOfBranch) {
+    const rec = desktopRecordForCli(sid);
+    if (rec && rec.distro) {
+      desktopImportedSids.add(sid);
+      if (!bi.desktop_imported) rememberBranch(sid, { desktop_imported: true });
+      notify('该会话已在桌面端侧栏中');
+      return;
+    }
+    if (wslDesktopRecordWrite(sid, bi)) {
+      desktopImportedSids.add(sid);
+      notify('已写入桌面端的 WSL 会话记录：重启桌面端后会在侧栏出现');
+      return;
+    }
+    notify('请先发一条消息让对话落盘，首轮完成后会自动同步到桌面端');
+    return;
+  }
   if (desktopRecordForCli(sid)) {
     desktopImportedSids.add(sid);
     if (bi && !bi.desktop_imported) rememberBranch(sid, { desktop_imported: true });
@@ -3941,6 +4285,20 @@ function attachSession(sid, fork, opts = {}, ws = null, resumeReq = null) {
   // 不用桌面端记录/历史目录的元信息（新建或没发过消息的分支还可能没有转录文件）。
   const bi = !fork && !desktopLive ? branchInfoFor(sid) : null;
   if (bi) {
+    // 切回在后台继续跑的分支：把它的上下文快照换回前台，不再重新拉起
+    const pk = parkedCtxs.get(sid);
+    if (pk) {
+      if (pk.child && !pk.child.__killed) {
+        detachCurrent(); resetConversation();
+        restoreParkedCtx(sid);
+        if (ws) sendAttachedTo(ws, resumeReq); else broadcastAttached();
+        broadcast({ type: 'status', state: busy ? 'busy' : 'ready' }, { store: false });
+        broadcast(sessionsPayload(), { store: false });
+        return;
+      }
+      // 进程已退出（空闲太久被回收 / 启动失败）：丢掉快照，按下面的普通路径续接
+      parkedCtxs.delete(sid);
+    }
     // 当前正在跑的就是这条分支（有 child 进程 / 正在启动）：不重拉进程，直接回复 attached/history（支持增量续接）
     if (attachMode === 'child' && sessionInfo.session_id === sid && (child || pendingAttach || (childLaunch && childLaunch.sid === sid))) {
       if (ws) sendAttachedTo(ws, resumeReq); else broadcastAttached();
@@ -4365,6 +4723,49 @@ const MIRROR_HINT = '当前会话只读（找不到消息管道或令牌）：�
 const LIVE_HINT_INTERRUPT = '真同步模式下无法从手机中断原会话的生成，请在桌面端点停止；或在手机「续接副本」后由手机控制。';
 const LIVE_HINT_MODE = '真同步模式下，权限模式由桌面端原会话进程持有，手机端只能查看不能修改；请在桌面端切换，或点「续接副本」后在手机切换。';
 
+/** 处理手机端的审批回复（前台会话、以及经 inCtx 切进后台会话上下文后的统一入口）。 */
+function handlePermissionResponse(ws, msg, id) {
+  const pending = pendingPermissions.get(id);
+  if (!pending) { if (ws) sendTo(ws, { type: 'permission_resolved', request_id: id, allow: false, expired: true }); return; }
+  pendingPermissions.delete(id);
+  broadcast(sessionsPayload(), { store: false });
+  const allow = !!msg.allow;
+  if (pending.source === 'hook') {
+    // 真同步：把手机端的决定作为 PermissionRequest hook 的决策返回给桌面端 CLI
+    let decision = buildHookDecision(pending, msg, allow);
+    // 手机端先前在模式菜单里选过新权限模式：顺带在下一次允许决策里下发 setMode（若桌面端会话允许）
+    if (allow && mirror && mirror.desiredMode && !(decision.updatedPermissions || []).some((x) => x && x.type === 'setMode')) {
+      decision.updatedPermissions = [...(decision.updatedPermissions || []), { type: 'setMode', mode: mirror.desiredMode, destination: 'session' }];
+      sessionInfo.permission_mode = mirror.desiredMode;
+      mirror.desiredMode = '';
+      emitSessionEvent();
+      broadcast({ type: 'notice', text: `已随审批下发权限模式切换 → ${sessionInfo.permission_mode}` });
+    }
+    try { pending.respond(decision); } catch (e) { log('回写 hook 决策失败:', e.message); }
+    broadcast({ type: 'permission_resolved', request_id: id, allow });
+    return;
+  }
+  let response;
+  if (allow) {
+    let updatedInput = (msg.updated_input && typeof msg.updated_input === 'object') ? msg.updated_input : pending.input;
+    if (pending.tool_name === 'AskUserQuestion' && msg.answers && typeof msg.answers === 'object') {
+      updatedInput = { ...pending.input, answers: msg.answers };
+    }
+    response = { behavior: 'allow', updatedInput };
+    if (msg.use_suggestions && pending.suggestions && pending.suggestions.length) response.updatedPermissions = pending.suggestions;
+  } else {
+    response = { behavior: 'deny', message: typeof msg.message === 'string' && msg.message ? msg.message : '用户在远程端拒绝了此操作' };
+  }
+  writeCli({ type: 'control_response', response: { subtype: 'success', request_id: id, response } });
+  broadcast({ type: 'permission_resolved', request_id: id, allow });
+  if (allow && pending.tool_name === 'ExitPlanMode') {
+    // 批准计划后切到“自动接受编辑”，与桌面端 / Paseo 的行为一致
+    const rid = 'mode-' + crypto.randomUUID();
+    pendingControl.set(rid, { subtype: 'set_permission_mode', mode: 'acceptEdits' });
+    writeCli({ type: 'control_request', request_id: rid, request: { subtype: 'set_permission_mode', mode: 'acceptEdits' } });
+  }
+}
+
 function handleClientMessage(ws, msg) {
   if (!msg || typeof msg !== 'object') return;
   switch (msg.type) {
@@ -4466,44 +4867,13 @@ function handleClientMessage(ws, msg) {
       break;
     case 'permission_response': {
       const id = msg.request_id;
-      const pending = pendingPermissions.get(id);
-      if (!pending) return;
-      pendingPermissions.delete(id);
-      const allow = !!msg.allow;
-      if (pending.source === 'hook') {
-        // 真同步：把手机端的决定作为 PermissionRequest hook 的决策返回给桌面端 CLI
-        let decision = buildHookDecision(pending, msg, allow);
-        // 手机端先前在模式菜单里选过新权限模式：顺带在下一次允许决策里下发 setMode（若桌面端会话允许）
-        if (allow && mirror && mirror.desiredMode && !(decision.updatedPermissions || []).some((x) => x && x.type === 'setMode')) {
-          decision.updatedPermissions = [...(decision.updatedPermissions || []), { type: 'setMode', mode: mirror.desiredMode, destination: 'session' }];
-          sessionInfo.permission_mode = mirror.desiredMode;
-          mirror.desiredMode = '';
-          emitSessionEvent();
-          broadcast({ type: 'notice', text: `已随审批下发权限模式切换 → ${sessionInfo.permission_mode}` });
-        }
-        try { pending.respond(decision); } catch (e) { log('回写 hook 决策失败:', e.message); }
-        broadcast({ type: 'permission_resolved', request_id: id, allow });
-        break;
+      // 后台会话发来的审批请求：它不在当前全局上下文里，按登记时的 sid 路由回那个上下文
+      const hitSid = pendingSidOfRequest(id);
+      if (hitSid && !(attachMode === 'child' && sessionInfo.session_id === hitSid) && parkedCtxs.has(hitSid)) {
+        inCtx(hitSid, () => handlePermissionResponse(ws, msg, id));
+        return;
       }
-      let response;
-      if (allow) {
-        let updatedInput = (msg.updated_input && typeof msg.updated_input === 'object') ? msg.updated_input : pending.input;
-        if (pending.tool_name === 'AskUserQuestion' && msg.answers && typeof msg.answers === 'object') {
-          updatedInput = { ...pending.input, answers: msg.answers };
-        }
-        response = { behavior: 'allow', updatedInput };
-        if (msg.use_suggestions && pending.suggestions && pending.suggestions.length) response.updatedPermissions = pending.suggestions;
-      } else {
-        response = { behavior: 'deny', message: typeof msg.message === 'string' && msg.message ? msg.message : '用户在远程端拒绝了此操作' };
-      }
-      writeCli({ type: 'control_response', response: { subtype: 'success', request_id: id, response } });
-      broadcast({ type: 'permission_resolved', request_id: id, allow });
-      if (allow && pending.tool_name === 'ExitPlanMode') {
-        // 批准计划后切到“自动接受编辑”，与桌面端 / Paseo 的行为一致
-        const rid = 'mode-' + crypto.randomUUID();
-        pendingControl.set(rid, { subtype: 'set_permission_mode', mode: 'acceptEdits' });
-        writeCli({ type: 'control_request', request_id: rid, request: { subtype: 'set_permission_mode', mode: 'acceptEdits' } });
-      }
+      handlePermissionResponse(ws, msg, id);
       break;
     }
     case 'permission_release': {
@@ -4513,6 +4883,7 @@ function handleClientMessage(ws, msg) {
       pendingPermissions.delete(msg.request_id);
       try { pending.respond(null); } catch {}
       broadcast({ type: 'permission_resolved', request_id: msg.request_id, allow: false, released: true });
+      broadcast(sessionsPayload(), { store: false });
       break;
     }
     case 'interrupt': {
@@ -4528,6 +4899,7 @@ function handleClientMessage(ws, msg) {
             try { p.respond({ behavior: 'deny', message: '用户已从手机端中断了当前任务', interrupt: true }); } catch {}
             broadcast({ type: 'permission_resolved', request_id: id, allow: false, interrupted: true });
           }
+          broadcast(sessionsPayload(), { store: false });
           broadcast({ type: 'notice', text: '已中断当前任务' });
           break;
         }
@@ -4628,9 +5000,10 @@ function handleClientMessage(ws, msg) {
       const sid = String(msg.session_id || sessionInfo.session_id || '');
       if (!sid) break;
       updateOverride(sid, { deleted: true });
-      if (branchInfoFor(sid)) forgetBranch(sid); // 手机分支：从列表移除；磁盘转录保留
+      if (branchInfoFor(sid)) forgetBranch(sid); // 手机分支：从列表移除
+      if (parkedCtxs.has(sid)) killParkedCtx(sid, '删除会话');
       if (sessionInfo.session_id === sid && attachMode !== 'none') {
-        detachCurrent(); resetConversation();
+        detachCurrent({ keep: false }); resetConversation();
         broadcastAttached();
       }
       broadcast({ type: 'notice', text: '已从列表移除该会话（仅本服务隐藏，桌面端原记录与转录文件未改动）' });
@@ -4709,7 +5082,7 @@ const server = http.createServer((req, res) => {
   }
   if (url.pathname === '/health') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'claude-remote', pid: process.pid, followDesktop: FOLLOW_DESKTOP, scriptPath: __filename, scriptMtime: SCRIPT_MTIME, mode: attachMode, session_id: sessionInfo.session_id, busy, hasChild: !!child, hasPipe: !!(mirror && mirror.token), hookInstalled: hookInstalled(), wslHookInstalled: wslRoots().map((r) => ({ distro: r.distro, installed: hookInstalled(r) })), wslRoots: wslRoots().length, hookHits, clients: clients.size, cwd: sessionInfo.cwd || CWD, platform: process.platform }));
+    res.end(JSON.stringify({ ok: true, service: 'claude-remote', pid: process.pid, followDesktop: FOLLOW_DESKTOP, scriptPath: __filename, scriptMtime: SCRIPT_MTIME, mode: attachMode, session_id: sessionInfo.session_id, busy, hasChild: !!child, parked: [...parkedCtxs.entries()].map(([sid, c]) => ({ session_id: sid, busy: !!c.busy, hasChild: !!c.child && !c.child.__killed })), hasPipe: !!(mirror && mirror.token), hookInstalled: hookInstalled(), wslHookInstalled: wslRoots().map((r) => ({ distro: r.distro, installed: hookInstalled(r) })), wslRoots: wslRoots().length, hookHits, clients: clients.size, cwd: sessionInfo.cwd || CWD, platform: process.platform }));
     return;
   }
   if (url.pathname === '/shutdown' && req.method === 'POST') {
@@ -4779,6 +5152,15 @@ setInterval(() => {
     bgPrune();
     if (bgTasks.size !== before) { bgChanged = true; flushBg(); }
   } catch {}
+  // 后台手机会话的空闲回收：轮次结束后还保留一段时间供随时切回；正在生成（busy）或等待/启动中的一直保留
+  try {
+    const now = Date.now();
+    for (const [sid, ctx] of [...parkedCtxs]) {
+      if (ctx.busy || ctx.pendingAttach || (ctx.childLaunch && ctx.childLaunch.sid === sid)) continue;
+      const idleAt = ctx.idleAt || ctx.lastAt || ctx.parkedAt || now;
+      if (now - idleAt > PARK_IDLE_TTL_MS) killParkedCtx(sid, '空闲超时');
+    }
+  } catch {}
   if (clients.size === 0) { trackedBusySessions.clear(); return; }
   try {
     const lives = listLiveSessions();
@@ -4815,6 +5197,7 @@ function startDesktopWatchdog() {
     if (checking) return;
     checking = true;
     try { reconcileDesktopForkLinks(); } catch {}
+    try { reconcileWslDesktopRecords(); } catch {}
     isClaudeDesktopRunning((running) => {
       checking = false;
       if (running) { missed = 0; return; }
@@ -4841,17 +5224,20 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log('==============================================');
   try { restampPhoneBranches(); } catch (e) { log('启动改标手机分支失败:', e.message); }
   try { reconcileDesktopForkLinks(); } catch {}
-  for (const ms of [2500, 6000]) { const t = setTimeout(() => { try { reconcileDesktopForkLinks(); } catch {} }, ms); if (t.unref) t.unref(); }
+  try { reconcileWslDesktopRecords(); } catch {}
+  for (const ms of [2500, 6000]) { const t = setTimeout(() => { try { reconcileDesktopForkLinks(); try { reconcileWslDesktopRecords(); } catch {} } catch {} }, ms); if (t.unref) t.unref(); }
   startDesktopWatchdog();
   if (SESSION_ARG) attachSession(SESSION_ARG, false);
 });
 
 function shutdown() {
-  // 桌面端退出时可能刚按内存里的会话把记录覆盖过一遍：退出前再补一次 Fork 父关系，保证下次启动读到
+  // 桌面端退出时可能刚按内存里的会话把记录覆盖过一遍：退出前再补一次 Fork 父关系和 WSL 记录，保证下次启动读到
   try { reconcileDesktopForkLinks(); } catch {}
+  try { reconcileWslDesktopRecords(); } catch {}
   if (desktopWatchTimer) { clearInterval(desktopWatchTimer); desktopWatchTimer = null; }
   releaseHookPendings('桥接服务退出');
-  detachCurrent();
+  killSideChild();
+  killAllChildren();
   try { wss.close(); server.close(); } catch {}
   process.exit(0);
 }

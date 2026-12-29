@@ -1770,6 +1770,7 @@ function sessionRow(it, opt) {
   nmText.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;' + (it.archived ? 'color:var(--muted);' : '');
   nm.appendChild(nmText);
   if (it.env) nm.appendChild(el('span', 'env', it.env));
+  if (it.waiting_perm) nm.appendChild(el('span', 'env', '待审批'));
   main.appendChild(nm);
   const sub = [it.project || shortCwd(it.cwd)];
   if (it.effort) sub.push(EFF[it.effort] || it.effort);
@@ -2764,7 +2765,14 @@ function render(ev, replay) {
       }
       scroll(); break;
     }
-    case 'permission_request': renderPerm(ev); break;
+    case 'permission_request': {
+      if (ev.background && ev.session_id && ev.session_id !== activeSid) {
+        const nm = (S.items.find(x => x.session_id === ev.session_id) || {}).name || String(ev.session_id).slice(0, 8);
+        toast(`后台会话「${nm}」等待审批：点击会话列表进入处理`);
+        break;
+      }
+      renderPerm(ev); break;
+    }
     case 'permission_resolved': {
       const d = perms.get(ev.request_id); if (!d) break;
       const host = d.querySelector('.pactions');
