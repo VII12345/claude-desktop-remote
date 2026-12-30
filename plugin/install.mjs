@@ -25,6 +25,9 @@ const SETTINGS = path.join(CLAUDE_DIR, 'settings.json');
 const PLUGIN_NAME = 'remote-bridge';
 const MARKETPLACE_NAME = 'remote-bridge';
 const HOOK_URL_RE = /^http:\/\/127\.0\.0\.1:\d+\/hook\/permission\/?$/;
+const WATCH_SRC = path.join(PLUGIN_DIR, PLUGIN_NAME, 'scripts', 'watch-desktop.mjs');
+const WATCH_DEST = path.join(CONF_DIR, 'watch-desktop.mjs');
+const STARTUP_VBS_NAME = 'claude-remote-watch.vbs';
 
 const argv = process.argv.slice(2);
 function arg(name, def) { const i = argv.indexOf('--' + name); return i >= 0 && argv[i + 1] ? argv[i + 1] : def; }
@@ -188,16 +191,66 @@ function removeHook() {
   }
 }
 
+function startupVbsPath() {
+  if (process.platform !== 'win32' || !process.env.APPDATA) return '';
+  return path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', STARTUP_VBS_NAME);
+}
+
+function vbsEscape(s) {
+  return String(s).replace(/"/g, '""');
+}
+
+function installStartup(cfg) {
+  const vbs = startupVbsPath();
+  if (!vbs || argv.includes('--no-autostart') || cfg.followDesktop === false) return false;
+  if (!fs.existsSync(WATCH_SRC)) {
+    log('未找到桌面端监听脚本:', WATCH_SRC);
+    return false;
+  }
+  try {
+    fs.mkdirSync(CONF_DIR, { recursive: true });
+    fs.copyFileSync(WATCH_SRC, WATCH_DEST);
+    fs.mkdirSync(path.dirname(vbs), { recursive: true });
+    const content = [
+      'Set WshShell = CreateObject("WScript.Shell")',
+      `WshShell.Run """${vbsEscape(process.execPath)}"" ""${vbsEscape(WATCH_DEST)}""", 0, False`,
+      '',
+    ].join('\r\n');
+    fs.writeFileSync(vbs, content, 'utf8');
+    log('已注册 Windows 开机自启监听:', vbs, '→', WATCH_DEST);
+    return true;
+  } catch (err) {
+    log('注册开机自启失败:', err.message);
+    return false;
+  }
+}
+
+function removeStartup() {
+  const vbs = startupVbsPath();
+  if (!vbs) return;
+  try {
+    if (fs.existsSync(vbs)) {
+      fs.unlinkSync(vbs);
+      log('已移除 Windows 开机自启:', vbs);
+    }
+  } catch (err) {
+    log('移除开机自启失败:', err.message);
+  }
+}
+
 function status(cfg) {
   const inst = pluginInstalled();
+  const vbs = startupVbsPath();
   log('配置:', CONF_FILE, '| 端口', cfg.port);
   log('插件', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`, ':', inst ? '已启用' : '未启用');
   log('PermissionRequest hook [本机]:', hasOurs(SETTINGS) ? '已安装' : '未安装');
   for (const t of wslSettingsTargets()) log(`PermissionRequest hook [${t.label}]:`, hasOurs(t.file) ? '已安装' : '未安装');
+  if (vbs) log('Windows 开机自启监听:', fs.existsSync(vbs) ? '已注册' : '未注册');
   log('下一步：重启 Claude 桌面端（或新开一个会话）后生效；手机端连接 ws://<本机IP>:' + cfg.port + '/ws');
 }
 
 if (UNINSTALL) {
+  removeStartup();
   removeHook();
   uninstallPlugin();
   log('已卸载（配置 ' + CONF_FILE + ' 保留，可手动删除）。');
@@ -211,4 +264,5 @@ if (!fs.existsSync(PLUGIN_DIR) || !fs.existsSync(path.join(PLUGIN_DIR, '.claude-
 const cfg = writeConfig();
 installPlugin();
 installHook(cfg.port);
+installStartup(cfg);
 status(cfg);
