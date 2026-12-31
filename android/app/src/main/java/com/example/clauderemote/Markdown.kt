@@ -35,7 +35,115 @@ object Markdown {
         val border: Int = 0,
     )
 
+    enum class TableAlign { LEFT, CENTER, RIGHT }
+
+    sealed class Block {
+        data class RichText(val markdown: String) : Block()
+        data class Table(
+            val headers: List<String>,
+            val alignments: List<TableAlign>,
+            val rows: List<List<String>>,
+            val rawMarkdown: String,
+        ) : Block()
+        data class Code(val lang: String, val code: String) : Block()
+    }
+
     private const val MONO = "monospace"
+    private val FENCE_RE = Regex("^\\s{0,3}(`{3,}|~{3,})\\s*([^`\\s]*)\\s*$")
+    private val CLOSE_RE = Regex("^\\s{0,3}(`{3,}|~{3,})\\s*$")
+    private val TABLE_SEP_RE = Regex("^\\s*\\|?\\s*:?-+:?\\s*(\\|\\s*:?-+:?\\s*)+\\|?\\s*$")
+
+    /** 快速判断是否含需要独立视图承载的块（表格或围栏代码块）。 */
+    fun hasBlockElements(raw: String): Boolean =
+        raw.indexOf('|') >= 0 || raw.indexOf("```") >= 0 || raw.indexOf("~~~") >= 0
+
+    /**
+     * 把 Markdown 拆成有序块列表：富文本段、表格块、围栏代码块。
+     * 表格与代码块由独立原生控件承载（支持横/竖版切换、横向滚动、复制、全屏查看），
+     * 其余段落继续交给 render() 输出 Spannable。
+     */
+    fun parseBlocks(raw: String): List<Block> {
+        if (raw.isEmpty()) return emptyList()
+        if (!hasBlockElements(raw)) return listOf(Block.RichText(raw))
+        val src = raw.replace("\r\n", "\n").replace('\r', '\n')
+        val lines = src.split('\n')
+        val blocks = ArrayList<Block>()
+        val textBuf = ArrayList<String>()
+
+        fun flushText() {
+            while (textBuf.isNotEmpty() && textBuf.first().isBlank()) textBuf.removeAt(0)
+            while (textBuf.isNotEmpty() && textBuf.last().isBlank()) textBuf.removeAt(textBuf.size - 1)
+            if (textBuf.isNotEmpty()) {
+                blocks.add(Block.RichText(textBuf.joinToString("\n")))
+                textBuf.clear()
+            }
+        }
+
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            val open = FENCE_RE.find(line)
+            if (open != null) {
+                flushText()
+                val fenceChar = open.groupValues[1][0]
+                val fenceLen = open.groupValues[1].length
+                val lang = open.groupValues[2].trim()
+                val codeBuf = ArrayList<String>()
+                i++
+                while (i < lines.size) {
+                    val m = CLOSE_RE.find(lines[i])
+                    if (m != null && m.groupValues[1][0] == fenceChar && m.groupValues[1].length >= fenceLen) {
+                        i++
+                        break
+                    }
+                    codeBuf.add(lines[i])
+                    i++
+                }
+                blocks.add(Block.Code(lang, codeBuf.joinToString("\n")))
+                continue
+            }
+            if (line.contains('|') && i + 1 < lines.size && TABLE_SEP_RE.matches(lines[i + 1])) {
+                flushText()
+                val rawLines = ArrayList<String>()
+                rawLines.add(line)
+                rawLines.add(lines[i + 1])
+                val headers = tableCells(line)
+                val sepCells = tableCells(lines[i + 1])
+                val rows = ArrayList<List<String>>()
+                i += 2
+                while (i < lines.size && lines[i].isNotBlank() && lines[i].contains('|')) {
+                    rawLines.add(lines[i])
+                    rows.add(tableCells(lines[i]))
+                    i++
+                }
+                val colCount = maxOf(headers.size, sepCells.size, rows.maxOfOrNull { it.size } ?: 0).coerceAtLeast(1)
+                val normHeaders = List(colCount) { idx -> headers.getOrElse(idx) { "" } }
+                val aligns = List(colCount) { idx ->
+                    val s = sepCells.getOrElse(idx) { "" }.trim()
+                    when {
+                        s.startsWith(":") && s.endsWith(":") -> TableAlign.CENTER
+                        s.endsWith(":") -> TableAlign.RIGHT
+                        else -> TableAlign.LEFT
+                    }
+                }
+                val normRows = rows.map { r -> List(colCount) { idx -> r.getOrElse(idx) { "" } } }
+                blocks.add(Block.Table(normHeaders, aligns, normRows, rawLines.joinToString("\n")))
+                continue
+            }
+            textBuf.add(line)
+            i++
+        }
+        flushText()
+        return blocks
+    }
+
+    /** 仅渲染行内 Markdown（供表格单元格等处复用）。 */
+    fun renderInline(src: String, st: Style, bold: Boolean = false): CharSequence {
+        if (src.isEmpty()) return ""
+        val out = SpannableStringBuilder()
+        inline(src, out, st, Refs(), bold = bold, linkColor = st.accent)
+        return out
+    }
 
     fun render(raw: String, st: Style, baseSize: Float): CharSequence {
         if (raw.isEmpty()) return ""

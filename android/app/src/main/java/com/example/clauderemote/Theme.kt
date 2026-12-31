@@ -120,6 +120,7 @@ object Prefs {
     const val SHOW_TOOL_RESULT = "show_tool_result" // 工具结果摘要（已展开时的内容）
     const val SHOW_FORK_BUTTON = "show_fork_button" // 输入框上方「续接副本」条（默认关闭）
     const val TOOL_EXPANDED = "tool_expanded" // 工具调用默认展开
+    const val AUTO_CONNECT = "auto_connect"   // 启动时自动连接上次主机（默认关闭，先在连接页选择主机）
 
     fun settings(ctx: Context): SharedPreferences = ctx.getSharedPreferences(SETTINGS, Context.MODE_PRIVATE)
 

@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
@@ -29,9 +30,12 @@ import android.view.WindowInsetsController
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.TableLayout
+import android.widget.TableRow
 import android.widget.TextView
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -65,6 +69,18 @@ class MainActivity : Activity() {
     private var lastEventSeq = 0L
     private var sessionEpoch = ""
     private var pendingFullHistoryClear = false
+    // 本地历史缓存：每个会话最近同步到的历史事件 + 内容指纹（fp）存到 filesDir/chatcache/<sid>.json；
+    // 再次打开该会话时先用本地缓存直接渲染（不等网络），并带 resume_fp 向服务端要增量/校验。
+    private var cacheFp = ""               // 当前缓存的会话历史内容指纹（服务端下发的 fp）
+    private var cacheLoadedSid = ""        // 当前 UI 上渲染着的历史属于哪个会话（判断是否需要换缓存）
+    private val cacheEvents = ArrayList<JSONObject>()   // 当前会话已同步的历史事件（按 seq 升序）
+    private var cacheSeq = 0L              // cacheEvents 里最后一条事件的 seq
+    private var cacheHasMore = false       // 缓存最早一条之前，服务端是否还有更早的历史
+    private var cacheRemaining = 0
+    private var cacheBeforeSeq = 0L
+    private var cacheDirty = false
+    private var cacheSaveRunnable: Runnable? = null
+    private val CACHE_MAX_EVENTS = 2000    // 单个会话缓存最多保留条数（更早的通过 load_history 分页再取）
     private var currentUrl = ""
     private var currentToken = ""
     private var screen = "login"          // login | list | chat | settings
@@ -91,6 +107,7 @@ class MainActivity : Activity() {
     private var showToolResult = true
     private var showForkButton = false       // 输入框上方「续接副本」条（默认关闭，可在设置里打开）
     private var toolDefaultExpanded = false  // 工具调用行默认展开
+    private var autoConnect = false          // 启动时自动连接上次主机（默认关闭，先选已保存主机）
     private var settingsReturnScreen = "list"
 
     // 尺寸（竖屏/横屏切换时会重算并重建界面）
@@ -155,6 +172,14 @@ class MainActivity : Activity() {
     private val PICK_IMAGE = 4103
     private var pendingCamUri: android.net.Uri? = null
     private var pendingCamName: String = ""
+
+    // 历史气泡里的图片附件：事件只带 {id, name, kind, mime}，位图按 id 向后端取一次后缓存；
+    // 同一张图在多个气泡引用（回放/重进）时共用一份解码结果。
+    private val attBitmapCache = LinkedHashMap<String, android.graphics.Bitmap>()
+    private val attImageViews = HashMap<String, MutableList<Pair<ImageView, View>>>()
+    private val attRequested = HashSet<String>()
+    private var pendingAttViewerId = ""
+    private var pendingAttViewerName = ""
 
     // 侧聊状态
     private var sideChatOpen = false
@@ -246,7 +271,8 @@ class MainActivity : Activity() {
     private var chipContext: TextView? = null
 
     // 登录页
-    private lateinit var loginView: LinearLayout
+    private lateinit var loginView: ScrollView
+    private lateinit var loginHostsBox: LinearLayout
     private lateinit var urlEdit: EditText
     private lateinit var tokenEdit: EditText
     private lateinit var loginErr: TextView
@@ -280,10 +306,15 @@ class MainActivity : Activity() {
     private lateinit var msgScroll: ScrollView
     private lateinit var msgBox: LinearLayout
     private lateinit var input: EditText
+    private var scrollDownBtn: LinearLayout? = null
+    private var scrollDownLabel: TextView? = null
+    private var scrollDownIcon: ImageView? = null
+    private var hasUnreadBelow = false
+    private var savedOrientation: Int? = null
 
     // 流式累积
-    private var textBubble: TextView? = null
-    private val textRaw = StringBuilder()   // 正文原始 Markdown（渲染成 Spannable 之前的文本）
+    private var textBubble: LinearLayout? = null
+    private val textRaw = StringBuilder()   // 正文原始 Markdown（渲染成块级视图之前的文本）
     private var textLastRender = 0L
     private var thinkText: TextView? = null
     private var thinkRow: LinearLayout? = null
@@ -411,7 +442,7 @@ class MainActivity : Activity() {
             head.addView(lead, lp(end = 9, width = 22, height = 22))
             head.addView(headText, LinearLayout.LayoutParams(0, -2, 1f))
             head.addView(arrow, lp(start = 6, width = 13, height = 13))
-            head.setOnClickListener { applyGroupExpanded(!expanded); scrollBottom() }
+            head.setOnClickListener { applyGroupExpanded(!expanded) }
             root.addView(head, lp(width = -1))
             root.addView(body, lp(start = 14, width = -1))
         }
@@ -604,6 +635,7 @@ class MainActivity : Activity() {
         showToolResult = sp.getBoolean(Prefs.SHOW_TOOL_RESULT, true)
         showForkButton = sp.getBoolean(Prefs.SHOW_FORK_BUTTON, false)
         toolDefaultExpanded = sp.getBoolean(Prefs.TOOL_EXPANDED, false)
+        autoConnect = sp.getBoolean(Prefs.AUTO_CONNECT, false)
         computeSizes()
         setContentView(buildUi())
         applySystemBars()
@@ -612,12 +644,12 @@ class MainActivity : Activity() {
         val prefs = getSharedPreferences("conn", Context.MODE_PRIVATE)
         urlEdit.setText(prefs.getString("url", ""))
         tokenEdit.setText(prefs.getString("token", ""))
+        renderLoginHosts()
         handleNotificationIntent(intent)
-        // 上次连接过：直接尝试重连（免去每次打开 App 都手点）
+        // 启动时默认停在连接页以便选择已保存主机；仅当点击通知直达会话，或在设置中开启「启动时自动连接」时自动连接
         if (urlEdit.text.isNotEmpty() && tokenEdit.text.isNotEmpty() && intent?.getBooleanExtra("stay_list", false) != true) {
             if (savedInstanceState == null && !wantConnected) {
-                // 仅在首次启动且之前成功连接过时自动连（用共享偏好里的 last_ok 标记）
-                if (getSharedPreferences("conn", MODE_PRIVATE).getBoolean("last_ok", false) || pendingOpenSid.isNotEmpty()) startConnect()
+                if (pendingOpenSid.isNotEmpty() || (autoConnect && prefs.getBoolean("last_ok", false))) startConnect()
             }
         }
     }
@@ -645,8 +677,8 @@ class MainActivity : Activity() {
         pendingOpenSid = sid
         initialAutoOpenPending = false
         if (authed) {
-            // 发送失败时保留 pendingOpenSid，等重连 hello 后再补发 attach
-            if (send(JSONObject().put("type", "attach_session").put("session_id", sid))) pendingOpenSid = ""
+            // 先用本地缓存直接铺出该会话，再发 attach（发送失败时保留 pendingOpenSid，等重连 hello 后再补发）
+            if (openSessionFromCache(sid)) pendingOpenSid = ""
         } else if (!wantConnected && urlEdit.text.isNotEmpty() && tokenEdit.text.isNotEmpty()) {
             startConnect()
         }
@@ -738,7 +770,8 @@ class MainActivity : Activity() {
         when {
             prevScreen == "chat" && prevSid.isNotEmpty() && authed -> {
                 activeSid = prevSid
-                send(JSONObject().put("type", "attach_session").put("session_id", prevSid))
+                // 原地重建后视图是新的空聊天区：先用本地缓存（若有）把画面铺回来，再带 resume_fp 续接
+                openSessionFromCache(prevSid, sessionName)
             }
             prevScreen == "settings" -> openSettings()
             prevScreen == "list" && authed -> { showScreen("list"); send(JSONObject().put("type", "list_sessions")) }
@@ -929,6 +962,10 @@ class MainActivity : Activity() {
 
     /** 关掉当前弹层（底部抽屉向下滑出，居中卡片/菜单缩放淡出）。 */
     private fun hideOverlay(instant: Boolean = false) {
+        savedOrientation?.let { prev ->
+            savedOrientation = null
+            try { requestedOrientation = prev } catch (_: Exception) { }
+        }
         val ov = overlay ?: return
         overlay = null
         if (instant) { (ov.parent as? ViewGroup)?.removeView(ov); return }
@@ -987,6 +1024,7 @@ class MainActivity : Activity() {
         closeRightPanel(instant = true)
         if (s != "chat") { activityOn = false; main.removeCallbacks(activityTick); stopActivityAnim(); stopDotAnim() }
         screen = s
+        if (s == "login" && ::loginHostsBox.isInitialized) renderLoginHosts()
         loginView.visibility = if (s == "login") View.VISIBLE else View.GONE
         listView.visibility = if (s == "list") View.VISIBLE else View.GONE
         chatView.visibility = if (s == "chat") View.VISIBLE else View.GONE
@@ -1016,7 +1054,8 @@ class MainActivity : Activity() {
             tintInput(this)
         }
 
-    private fun buildLogin(): LinearLayout {
+    private fun buildLogin(): ScrollView {
+        val scroll = tidyScroll(ScrollView(this).apply { isFillViewport = true })
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(28), dp(20), dp(28))
@@ -1037,7 +1076,10 @@ class MainActivity : Activity() {
         card.addView(logo, lp(width = 64, height = 64, bottom = 16))
         bounceIn(logo, 80)
         card.addView(text("Claude 远程", 24f, color(R.color.text), bold = true).apply { gravity = Gravity.CENTER; letterSpacing = -0.01f }, lp(width = -1))
-        card.addView(text("连接到电脑上运行的桥接服务（server.js）", 13f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 6, bottom = 24, width = -1))
+        card.addView(text("连接到电脑上运行的桥接服务（server.js）", 13f, color(R.color.muted)).apply { gravity = Gravity.CENTER }, lp(top = 6, bottom = 20, width = -1))
+
+        loginHostsBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        card.addView(loginHostsBox, lp(width = -1))
 
         urlEdit = editField("ws://192.168.x.x:8787/ws")
         card.addView(urlEdit, lp(width = -1))
@@ -1057,7 +1099,65 @@ class MainActivity : Activity() {
         loginErr = text("", 13f, color(R.color.err)).apply { gravity = Gravity.CENTER }
         card.addView(loginErr, lp(top = 12, width = -1))
         box.addView(card, lp(width = loginW))
-        return box
+        scroll.addView(box, ViewGroup.LayoutParams(-1, -2))
+        renderLoginHosts()
+        return scroll
+    }
+
+    /** 在连接页渲染已保存的主机列表，支持刚打开软件时一键选择连接或删除。 */
+    private fun renderLoginHosts() {
+        loginHostsBox.removeAllViews()
+        val hosts = Prefs.loadHosts(this)
+        if (hosts.length() == 0) {
+            loginHostsBox.visibility = View.GONE
+            return
+        }
+        loginHostsBox.visibility = View.VISIBLE
+        loginHostsBox.addView(closeable(text("已保存的主机（点按直接连接）", 12f, color(R.color.muted), medium = true)), lp(bottom = 8, width = -1))
+        val connPrefs = getSharedPreferences("conn", Context.MODE_PRIVATE)
+        val lastUrl = connPrefs.getString("url", "") ?: ""
+        val lastTok = connPrefs.getString("token", "") ?: ""
+        for (i in 0 until hosts.length()) {
+            val h = hosts.optJSONObject(i) ?: continue
+            val hUrl = h.optString("url")
+            val hTok = h.optString("token")
+            val hName = h.optString("name", hUrl)
+            val isLast = hUrl.isNotEmpty() && hUrl == lastUrl && hTok == lastTok
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(14), dp(11), dp(6), dp(11))
+                background = rippleBg(color(R.color.surface2), 14, dp(1), if (isLast) color(R.color.border_accent) else color(R.color.border))
+                isClickable = true; isFocusable = true
+                setOnClickListener { connectToHost(hUrl, hTok) }
+            }
+            addPressScale(row, 0.98f)
+            row.addView(icon(if (hName == "本机") R.drawable.ic_power else R.drawable.ic_server, 16, if (isLast) color(R.color.accent_bright) else color(R.color.muted)), lp(end = 10, width = 16, height = 16))
+            val hc = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            hc.addView(closeable(text(hName + (if (isLast) "  · 上次" else ""), 14f, color(R.color.text), medium = true)), lp(width = -1))
+            hc.addView(closeable(text(hUrl, 12f, color(R.color.muted))).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE }, lp(top = 2, width = -1))
+            row.addView(hc, LinearLayout.LayoutParams(0, -2, 1f))
+            row.addView(iconBtn(R.drawable.ic_trash, color(R.color.muted), size = 34, iconSize = 16) {
+                val arr = Prefs.loadHosts(this@MainActivity)
+                val next = JSONArray()
+                for (j in 0 until arr.length()) {
+                    val o = arr.optJSONObject(j) ?: continue
+                    if (o.optString("url") == hUrl && o.optString("token") == hTok) continue
+                    next.put(o)
+                }
+                Prefs.saveHosts(this@MainActivity, next)
+                renderLoginHosts()
+            })
+            loginHostsBox.addView(row, lp(bottom = 8, width = -1))
+        }
+        val sep = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        sep.addView(divider(), LinearLayout.LayoutParams(0, dp(1), 1f))
+        sep.addView(closeable(text("或手动连接", 11f, color(R.color.extra_muted))), lp(start = 10, end = 10))
+        sep.addView(divider(), LinearLayout.LayoutParams(0, dp(1), 1f))
+        loginHostsBox.addView(sep, lp(top = 8, bottom = 14, width = -1))
     }
 
     /** 会话列表顶栏的菜单：展开/收起左侧抽屉（桌面端分组），以及打开/关闭已归档。 */
@@ -1152,7 +1252,10 @@ class MainActivity : Activity() {
 
         // 消息区 + 居中加载动画遮罩
         val msgArea = FrameLayout(this)
-        msgScroll = tidyScroll(ScrollView(this).apply { isFillViewport = true })
+        msgScroll = tidyScroll(ScrollView(this).apply {
+            isFillViewport = true
+            setOnScrollChangeListener { _, _, _, _, _ -> updateScrollDownBtn() }
+        })
         val frame = FrameLayout(this)
         msgBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1161,6 +1264,28 @@ class MainActivity : Activity() {
         frame.addView(msgBox, fplp(chatW, -2, Gravity.TOP or Gravity.CENTER_HORIZONTAL, top = 0))
         msgScroll.addView(frame, ViewGroup.LayoutParams(-1, -2))
         msgArea.addView(msgScroll, FrameLayout.LayoutParams(-1, -1))
+        // 右下角「回到底部 / 新消息」悬浮按钮（新消息不再自动滚底，由用户按需点击跳转）
+        val downIc = icon(R.drawable.ic_arrow_down, 16, color(R.color.text))
+        val downLbl = closeable(text("新消息", 12.5f, onAccent(), medium = true)).apply { visibility = View.GONE }
+        val downBtn = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(11), dp(8), dp(11), dp(8))
+            background = rippleBg(color(R.color.panel), 999, dp(1), color(R.color.border_accent))
+            elevation = dpf(4f)
+            visibility = View.GONE
+            isClickable = true; isFocusable = true
+            addView(downIc, lp(width = 16, height = 16))
+            addView(downLbl, lp(start = 5))
+            setOnClickListener { scrollBottom(force = true) }
+        }
+        addPressScale(downBtn, 0.94f)
+        scrollDownBtn = downBtn
+        scrollDownLabel = downLbl
+        scrollDownIcon = downIc
+        msgArea.addView(downBtn, FrameLayout.LayoutParams(-2, dp(36), Gravity.BOTTOM or Gravity.END).apply {
+            marginEnd = dp(14); bottomMargin = dp(12)
+        })
         val loadingBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -2167,6 +2292,114 @@ class MainActivity : Activity() {
         renderAttachments()
     }
 
+    // ---------------------------------------------------------------- 气泡里的图片附件：缩略图 / 按需取图 / 大图查看
+    /** 把 ImageView 登记到某个附件 id 下：位图已在缓存 → 立刻显示并接上点击事件；否则向后端请求一次。 */
+    private fun attachImageSlot(id: String, iv: ImageView, host: View) {
+        val cached = attBitmapCache[id]
+        if (cached != null) {
+            iv.setImageBitmap(cached)
+            return
+        }
+        iv.setImageResource(R.drawable.ic_image)
+        iv.setColorFilter(color(R.color.muted))
+        attImageViews.getOrPut(id) { ArrayList() }.add(iv to host)
+        if (attRequested.add(id)) send(JSONObject().put("type", "get_attachment").put("id", id))
+    }
+
+    /** 收到后端 attachment_data：解码位图、填进所有等待中的 ImageView，并给非缩略图宿主接上「点开看大图」。 */
+    private fun onAttachmentData(ev: JSONObject) {
+        val id = ev.optString("id", "")
+        val data = ev.optString("data", "")
+        if (id.isEmpty()) return
+        if (!ev.optBoolean("ok", false) || data.isEmpty()) {
+            attImageViews.remove(id)?.forEach { (iv, _) -> iv.setImageResource(R.drawable.ic_image) }
+            attRequested.remove(id) // 取图失败：下次点击还能重试
+            if (id == pendingAttViewerId) {
+                pendingAttViewerId = ""; pendingAttViewerName = ""
+                addSystem("取回图片失败：服务端没有这张图的数据", true)
+            }
+            return
+        }
+        val bytes = try { android.util.Base64.decode(data, android.util.Base64.DEFAULT) } catch (_: Exception) { ByteArray(0) }
+        val bmp = if (bytes.isNotEmpty()) android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size) else null
+        if (bmp == null) {
+            attImageViews.remove(id)?.forEach { (iv, _) -> iv.setImageResource(R.drawable.ic_image) }
+            attRequested.remove(id)
+            return
+        }
+        putAttBitmap(id, bmp)
+        attImageViews.remove(id)?.forEach { (iv, host) ->
+            iv.clearColorFilter()
+            iv.setImageBitmap(bmp)
+            if (host != iv) { // 宿主不是缩略图本身（大图预取）：点宿主也能打开大图
+                val nm = host.tag as? String ?: "图片"
+                host.isClickable = true; host.isFocusable = true
+                host.setOnClickListener { showImageViewer(bmp, nm) }
+            }
+        }
+        if (id == pendingAttViewerId) {
+            val nm = pendingAttViewerName
+            pendingAttViewerId = ""; pendingAttViewerName = ""
+            showImageViewer(bmp, nm)
+        }
+    }
+
+    private fun putAttBitmap(id: String, bmp: android.graphics.Bitmap) {
+        if (attBitmapCache.size >= 60) {
+            // LRU 淘汰最旧的几张，避免长会话里几十张图占满内存
+            val keys = attBitmapCache.keys.toList()
+            for (k in keys.take(attBitmapCache.size - 58)) attBitmapCache.remove(k)
+        }
+        attBitmapCache[id] = bmp
+    }
+
+    /** 点击图片附件：缓存里有位图就直接弹大图；没有就向后端取一次（取到后再弹）。 */
+    private fun openAttachmentImage(id: String, name: String) {
+        val cached = attBitmapCache[id]
+        if (cached != null) { showImageViewer(cached, name); return }
+        pendingAttViewerId = id; pendingAttViewerName = name
+        if (attRequested.add(id)) send(JSONObject().put("type", "get_attachment").put("id", id))
+    }
+
+    /** 全屏大图查看层：黑色遮罩 + 可滚动缩放显示的位图 + 顶部文件名与关闭按钮。 */
+    private fun showImageViewer(bmp: android.graphics.Bitmap, name: String) {
+        hideOverlay(instant = true)
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(0xE6000000.toInt())
+            isClickable = true
+            setOnClickListener { hideOverlay() }
+        }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), dp(8), dp(8), dp(8))
+        }
+        header.addView(closeable(text(name.ifEmpty { "图片" }, 14f, Color.WHITE, medium = true)).apply {
+            maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        val closeBtn = FrameLayout(this).apply {
+            isClickable = true; isFocusable = true
+            setOnClickListener { hideOverlay() }
+            addView(icon(R.drawable.ic_x, 20, Color.WHITE), FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+        }
+        header.addView(closeBtn)
+        col.addView(header, lp(width = -1))
+        val iv = ImageView(this).apply {
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            setImageBitmap(bmp)
+            adjustViewBounds = true
+            isClickable = true
+            setOnClickListener { hideOverlay() }
+        }
+        val aw = minOf(screenW - dp(16), dp(900))
+        val ah = minOf((screenH * 0.78f).toInt(), aw * 2)
+        col.addView(iv, LinearLayout.LayoutParams(aw, ah).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        scrim.addView(col, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+        rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        overlay = scrim
+    }
+
     private fun renderAttachments() {
         val row = attachRow ?: return
         row.removeAllViews()
@@ -2713,8 +2946,11 @@ class MainActivity : Activity() {
         ws = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 val auth = JSONObject().put("type", "auth").put("token", snapToken)
-                if (snapScreen == "chat" && snapSid.isNotEmpty() && snapEpoch.isNotEmpty() && snapHasMsgs) {
-                    auth.put("resume_sid", snapSid).put("resume_epoch", snapEpoch).put("last_seq", snapSeq)
+                if (snapScreen == "chat" && snapSid.isNotEmpty()) {
+                    // 有本地缓存指纹时按内容指纹续传（服务端只补增量/确认没变），否则退回 epoch+seq 续传
+                    val fp = if (cacheLoadedSid == snapSid && snapHasMsgs) cacheFp else ""
+                    if (fp.isNotEmpty()) auth.put("resume_sid", snapSid).put("resume_fp", fp)
+                    else if (snapEpoch.isNotEmpty() && snapHasMsgs) auth.put("resume_sid", snapSid).put("resume_epoch", snapEpoch).put("last_seq", snapSeq)
                 }
                 if (snapReconn) {
                     auth.put("reconnect", true).put("screen", snapScreen)
@@ -2894,6 +3130,7 @@ class MainActivity : Activity() {
                     "type" -> out.put("type", reader.nextString())
                     "epoch" -> out.put("epoch", reader.nextString())
                     "last_seq" -> out.put("last_seq", reader.nextLong())
+                    "fp" -> out.put("fp", reader.nextString())
                     "has_more" -> serverHasMore = reader.nextBoolean()
                     "before_seq" -> serverBeforeSeq = reader.nextLong()
                     "remaining" -> serverRemaining = reader.nextInt()
@@ -3018,12 +3255,12 @@ class MainActivity : Activity() {
                         val target = pendingOpenSid
                         pendingOpenSid = ""
                         initialAutoOpenPending = false
-                        send(JSONObject().put("type", "attach_session").put("session_id", target))
+                        openSessionFromCache(target)
                     }
                     screen == "chat" && activeSid.isNotEmpty() && activeOnServer != activeSid -> {
                         initialAutoOpenPending = false
-                        val req = JSONObject().put("type", "attach_session").put("session_id", activeSid)
-                        if (sessionEpoch.isNotEmpty() && msgBox.childCount > 0) {
+                        val req = attachRequest(activeSid)
+                        if (cacheLoadedSid != activeSid && sessionEpoch.isNotEmpty() && msgBox.childCount > 0) {
                             req.put("resume_sid", activeSid).put("resume_epoch", sessionEpoch).put("last_seq", lastEventSeq)
                         }
                         send(req)
@@ -3047,7 +3284,7 @@ class MainActivity : Activity() {
                     initialAutoOpenPending = false
                     val runningSid = ev.optString("running_session_id", "")
                     if (runningSid.isNotEmpty()) {
-                        send(JSONObject().put("type", "attach_session").put("session_id", runningSid))
+                        openSessionFromCache(runningSid)
                     } else {
                         showScreen("list")
                         renderSessionDirs(lastSessionDirs)
@@ -3065,7 +3302,7 @@ class MainActivity : Activity() {
                     initialAutoOpenPending = false
                     val running = pickRunningSession(lastSessionsItems)
                     if (running != null) {
-                        send(JSONObject().put("type", "attach_session").put("session_id", running.optString("session_id")))
+                        openSessionFromCache(running.optString("session_id"))
                     } else {
                         showScreen("list")
                     }
@@ -3097,6 +3334,16 @@ class MainActivity : Activity() {
                 activeSid = nextSid
                 activeKind = ev.optString("mode", "")
                 ev.optString("epoch", "").let { if (it.isNotEmpty()) sessionEpoch = it }
+                // 服务端下发的历史内容指纹：只在服务端确认「内容没变（无增量）」时信任，避免增量未落缓存前抢先改指纹
+                if (ev.optBoolean("resume", false) && !ev.optBoolean("has_delta", false) && ev.has("fp") && !ev.isNull("fp")) {
+                    val fp = ev.optString("fp", "")
+                    if (nextSid == cacheLoadedSid) cacheFp = fp
+                }
+                // resume_fp 命中时服务端会给出 anchor_seq（命中的那条事件在当前转录里的 seq）：
+                // 本地缓存的 seq 若是旧一次转录的编号（服务端重启/重建后重排），把缓存的 seq 轴重挂到当前编号上
+                if (ev.optBoolean("resume", false) && nextSid == cacheLoadedSid && ev.has("anchor_seq") && !ev.isNull("anchor_seq")) {
+                    rebaseCacheSeqs(ev.optLong("anchor_seq", 0L))
+                }
                 // 切到另一个会话时清掉上一个会话残留的输入/附件；同一会话的 rewind 会紧跟着发 prefill 事件把原文填回来
                 if (prevSid.isNotEmpty() && prevSid != activeSid) { input.setText(""); if (attachments.isNotEmpty()) { attachments.clear(); renderAttachments() } }
                 // 换了会话：旁聊历史属于上一个会话的上下文，清空并从「继承主会话上下文」的默认模式重新开始
@@ -3114,10 +3361,25 @@ class MainActivity : Activity() {
                 } else if (sameSid && msgBox.childCount > 0) {
                     // 同一会话需要全量重载时，先保留当前画面，等 history 到达时再原子替换，避免网络抖动白屏
                     pendingFullHistoryClear = true
+                } else if (nextSid == cacheLoadedSid && ev.optBoolean("resume", false)) {
+                    // 画面已经由本地缓存铺好（prepareOpenSession / 当前就是该会话）：服务端按 resume_fp 只补增量或确认内容没变。
+                    // 保留缓存画面，等 history_delta 追加（或确认无新内容后直接停留）。
+                    pendingFullHistoryClear = false
+                    hideChatLoading()
+                    if (!ev.optBoolean("has_delta", false)) {
+                        val ls = ev.optLong("last_seq", 0L)
+                        if (ls > lastEventSeq) lastEventSeq = ls
+                    }
+                    scheduleCacheSave()
                 } else {
                     pendingFullHistoryClear = false
-                    lastEventSeq = 0L
-                    clearMessages()
+                    if (msgBox.childCount > 0) {
+                        // 本地缓存铺好了旧画面、但服务端要求整页重发（指纹对不上）：等 history 到达再原子替换，别先清成空白
+                        pendingFullHistoryClear = true
+                    } else {
+                        lastEventSeq = 0L
+                        clearMessages()
+                    }
                 }
                 // 同一会话重新 attached（刷新/回退同步/旋转重建后重新拉取）时保留右侧面板（旁聊等）不关闭，
                 // 否则正在旁聊的输入框会被销毁而失焦；只有从别的页面进来或换了会话才走 showScreen 关面板。
@@ -3199,6 +3461,19 @@ class MainActivity : Activity() {
                 historyBeforeSeq = ev.optLong("before_seq", 0L)
                 historyRemaining = ev.optInt("remaining", 0)
                 historyLocalTruncated = ev.optBoolean("local_truncated", false)
+                // 缓存：本次是服务端下发的这一段历史（全量最新页或分页后的最新一段）。
+                // 用它替换该会话的 cacheEvents 并记下服务端此刻的 fp（has_more 时还有更早页，由 history_more 往前补）。
+                if (activeSid.isNotEmpty()) {
+                    if (ev.has("fp") && !ev.isNull("fp")) cacheFp = ev.optString("fp")
+                    cacheLoadedSid = activeSid
+                    cacheEvents.clear()
+                    for (e in all) if (keepHistoryEvent(e)) cacheEvents.add(e)
+                    cacheSeq = cacheEvents.maxOfOrNull { it.optLong("seq", 0L) } ?: maxSeq
+                    cacheHasMore = historyHasMore
+                    cacheBeforeSeq = historyBeforeSeq
+                    cacheRemaining = historyRemaining
+                    scheduleCacheSave()
+                }
 
                 var start = maxOf(0, all.size - INITIAL_RENDER_EVENTS)
                 var back = 0
@@ -3217,7 +3492,7 @@ class MainActivity : Activity() {
                 } finally { bulkReplay = false }
                 hideChatLoading()
                 updateLoadMoreBanner()
-                if (all.size > start) scrollBottom()
+                if (all.size > start) scrollBottom(force = true)
             }
             "history_delta" -> {
                 val sid = ev.optString("session_id", "")
@@ -3226,6 +3501,7 @@ class MainActivity : Activity() {
                 var maxSeq = ev.optLong("last_seq", 0L)
                 val items = ev.optJSONArray("items")
                 var added = 0
+                val kept = ArrayList<JSONObject>()
                 if (items != null && items.length() > 0) {
                     bulkReplay = true
                     try {
@@ -3237,10 +3513,16 @@ class MainActivity : Activity() {
                             if (type == "permission_request" || type == "permission_resolved" || type == "status" || type == "hello" || type == "history") continue
                             renderHistoryItem(it)
                             added++
+                            kept.add(it)
                         }
                     } finally { bulkReplay = false }
                 }
+                if (activeSid.isNotEmpty() && activeSid == cacheLoadedSid) {
+                    if (ev.has("fp") && !ev.isNull("fp")) ev.optString("fp", "").let { if (it.isNotEmpty()) cacheFp = it }
+                    if (kept.isNotEmpty()) cacheAppendEvents(kept) else scheduleCacheSave()
+                }
                 if (maxSeq > lastEventSeq) lastEventSeq = maxSeq
+                if (cacheSeq > lastEventSeq) lastEventSeq = cacheSeq
                 if (added > 0) scrollBottom()
             }
             "history_more" -> {
@@ -3259,6 +3541,14 @@ class MainActivity : Activity() {
                         if (type == "permission_request" || type == "permission_resolved" || type == "status" || type == "hello" || type == "history") continue
                         list.add(it)
                     }
+                }
+                if (activeSid.isNotEmpty() && activeSid == cacheLoadedSid) {
+                    // 先记服务端给的翻页信息，再往前插更早的事件（插多了会由 trimCacheHead 覆盖成「还有更早」）
+                    cacheHasMore = historyHasMore
+                    cacheBeforeSeq = historyBeforeSeq
+                    cacheRemaining = historyRemaining
+                    cachePrependEvents(list)
+                    scheduleCacheSave()
                 }
                 if (list.isNotEmpty()) prependHistoryItems(list)
                 updateLoadMoreBanner()
@@ -3279,6 +3569,7 @@ class MainActivity : Activity() {
                     slashEnabled = ev.optBoolean("slash_enabled", false)
                     renderSlashPanel()
                 }
+                cacheLiveEvent(ev)
             }
             "status" -> {
                 val st = ev.optString("state")
@@ -3286,14 +3577,14 @@ class MainActivity : Activity() {
                 updateBusyUi(st)
                 if (st == "exited") { clearStreaming(); addSystem("Claude 进程已退出" + if (ev.has("code")) " (code ${ev.optInt("code")})" else "") }
             }
-            "user" -> { clearStreaming(); addUserMessage(ev.optString("text"), ev.optJSONArray("attachments"), ev.optString("msg_id")) }
+            "user" -> { clearStreaming(); addUserMessage(ev.optString("text"), ev.optJSONArray("attachments"), ev.optString("msg_id")); cacheLiveEvent(ev) }
             "prefill" -> {
                 val t = ev.optString("text", "")
                 if (t.isNotEmpty()) { input.setText(t); input.setSelection(t.length); input.requestFocus() }
             }
-            "delta" -> onDelta(ev.optString("kind"), ev.optString("text"), live = true)
-            "tool_use" -> { clearStreaming(); addToolUse(ev.optString("id"), ev.optString("name"), ev.optString("summary"), ev.optString("input", "")) }
-            "tool_result" -> { addToolResult(ev.optString("tool_use_id"), ev.optBoolean("is_error"), ev.optString("preview"), ev.optBoolean("truncated"), ev.optString("full", "")) }
+            "delta" -> { onDelta(ev.optString("kind"), ev.optString("text"), live = true); cacheLiveEvent(ev) }
+            "tool_use" -> { clearStreaming(); addToolUse(ev.optString("id"), ev.optString("name"), ev.optString("summary"), ev.optString("input", "")); cacheLiveEvent(ev) }
+            "tool_result" -> { addToolResult(ev.optString("tool_use_id"), ev.optBoolean("is_error"), ev.optString("preview"), ev.optBoolean("truncated"), ev.optString("full", "")); cacheLiveEvent(ev) }
             "permission_request" -> {
                 // 后台会话的审批：不画进当前会话的聊天流，提示用户切到那个会话（切过去时 attached 的 pending 会补出卡片）
                 if (ev.optBoolean("background", false) && ev.optString("session_id", "") != activeSid) {
@@ -3304,7 +3595,7 @@ class MainActivity : Activity() {
                 } else renderPermission(ev)
             }
             "permission_resolved" -> resolvePermission(ev.optString("request_id"), ev.optBoolean("allow"), ev.optBoolean("expired"), ev.optBoolean("released"), ev.optBoolean("interrupted"))
-            "turn_end" -> { clearStreaming(); onTurnEnd(ev) }
+            "turn_end" -> { clearStreaming(); onTurnEnd(ev); cacheLiveEvent(ev) }
             "context_usage" -> {
                 contextInfo = ev
                 if (!ev.has("error")) chipContext?.text = "上下文 " + ev.optInt("percent", 0) + "%" + (if (ev.optBoolean("estimated", false)) " ≈" else "")
@@ -3329,7 +3620,8 @@ class MainActivity : Activity() {
             "activity" -> handleActivity(ev)
             "plan" -> applyPlan(ev)
             "bg_tasks" -> applyBgTasks(ev)
-            "notice" -> addSystem(ev.optString("text"))
+            "notice" -> { addSystem(ev.optString("text")); cacheLiveEvent(ev) }
+            "attachment_data" -> onAttachmentData(ev)
         }
     }
 
@@ -3401,7 +3693,6 @@ class MainActivity : Activity() {
                         v.visibility = View.GONE
                     }
                     chev.animate().rotation(if (open) 180f else 0f).setDuration(200).setInterpolator(m3Standard).start()
-                    scrollBottom()
                 }
                 card.addView(head, lp(width = -1))
                 card.addView(sep, lp(width = -1, height = 1))
@@ -3426,11 +3717,10 @@ class MainActivity : Activity() {
                     }
                 }
             }
-            val tv = textBubble ?: run {
-                val v = text("", 15f, color(R.color.text), selectable = true).apply {
-                    setLineSpacing(dpf(3f), 1f)
-                    movementMethod = LinkMovementMethod.getInstance()
-                    highlightColor = Color.TRANSPARENT
+            val box = textBubble ?: run {
+                val v = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    tag = HashMap<Int, Boolean>() // 记录本气泡内各表格的横/竖版切换状态
                 }
                 endToolGroup()
                 msgContainer().addView(v, lp(top = 10, bottom = 4, width = -1))
@@ -3445,11 +3735,11 @@ class MainActivity : Activity() {
             if (live) {
                 textRaw.append(t)
                 val now = android.os.SystemClock.uptimeMillis()
-                if (now - textLastRender >= 60L) renderTextBubble(tv)   // 流式时节流重绘，最终在 clearStreaming 里补一次完整渲染
+                if (now - textLastRender >= 60L) renderTextBubble(box)   // 流式时节流重绘，最终在 clearStreaming 里补一次完整渲染
             } else {
                 // 历史回放：delta 是累积全文；若 call 方按增量喂（同一气泡多次调用），这里兼容两种
                 textRaw.setLength(0); textRaw.append(t)
-                renderTextBubble(tv)
+                renderTextBubble(box)
             }
             scrollBottom()
         }
@@ -3465,9 +3755,488 @@ class MainActivity : Activity() {
         border = color(R.color.border),
     )
 
-    private fun renderTextBubble(tv: TextView) {
-        tv.text = Markdown.render(textRaw.toString(), mdStyle(), 15f)
+    private fun renderTextBubble(box: LinearLayout) {
+        renderMarkdownInto(box, textRaw.toString(), 15f)
         textLastRender = android.os.SystemClock.uptimeMillis()
+    }
+
+    private fun makeRichTextView(md: String, st: Markdown.Style, baseSize: Float): TextView =
+        text("", baseSize, color(R.color.text), selectable = true).apply {
+            setLineSpacing(dpf(3f), 1f)
+            movementMethod = LinkMovementMethod.getInstance()
+            highlightColor = Color.TRANSPARENT
+            text = Markdown.render(md, st, baseSize)
+        }
+
+    /**
+     * 将 Markdown 按块渲染到容器中：普通富文本走轻量 TextView，
+     * 表格与围栏代码块走手机端专属适配卡片（支持横/竖版切换、横向滚动、全屏/横屏查看、复制）。
+     */
+    @Suppress("UNCHECKED_CAST")
+    private fun renderMarkdownInto(box: LinearLayout, raw: String, baseSize: Float) {
+        val st = mdStyle()
+        if (!Markdown.hasBlockElements(raw)) {
+            val existing = if (box.childCount == 1) box.getChildAt(0) as? TextView else null
+            if (existing != null) {
+                existing.text = Markdown.render(raw, st, baseSize)
+            } else {
+                box.removeAllViews()
+                box.addView(makeRichTextView(raw, st, baseSize), lp(width = -1))
+            }
+            return
+        }
+        val blocks = Markdown.parseBlocks(raw)
+        if (blocks.size == 1 && blocks[0] is Markdown.Block.RichText) {
+            val md = (blocks[0] as Markdown.Block.RichText).markdown
+            val existing = if (box.childCount == 1) box.getChildAt(0) as? TextView else null
+            if (existing != null) {
+                existing.text = Markdown.render(md, st, baseSize)
+            } else {
+                box.removeAllViews()
+                box.addView(makeRichTextView(md, st, baseSize), lp(width = -1))
+            }
+            return
+        }
+        val modeMap = (box.tag as? MutableMap<Int, Boolean>) ?: HashMap<Int, Boolean>().also { box.tag = it }
+        box.removeAllViews()
+        var tableIdx = 0
+        for ((idx, blk) in blocks.withIndex()) {
+            val topGap = if (idx == 0) 0 else 8
+            when (blk) {
+                is Markdown.Block.RichText -> {
+                    box.addView(makeRichTextView(blk.markdown, st, baseSize), lp(top = topGap, width = -1))
+                }
+                is Markdown.Block.Table -> {
+                    box.addView(buildTableCard(blk, st, tableIdx++, modeMap, inFullscreen = false), lp(top = topGap, bottom = 2, width = -1))
+                }
+                is Markdown.Block.Code -> {
+                    box.addView(buildCodeCard(blk), lp(top = topGap, bottom = 2, width = -1))
+                }
+            }
+        }
+    }
+
+    private fun copyPlainText(label: String, content: String, toastMsg: String) {
+        try {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText(label, content))
+            android.widget.Toast.makeText(this, toastMsg, android.widget.Toast.LENGTH_SHORT).show()
+        } catch (_: Exception) { }
+    }
+
+    /** 手机端围栏代码块卡片：顶部语言标识 + 一键复制，内部横向滚动不乱折行。 */
+    private fun buildCodeCard(code: Markdown.Block.Code): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(color(R.color.surface2), 12, dp(1), color(R.color.border))
+        }
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(6), dp(8), dp(6))
+            background = roundedCorners(tintAlpha(color(R.color.surface3), if (palette.light) 130 else 150), 12, 12, 0, 0)
+        }
+        val langLabel = code.lang.ifEmpty { "代码" }
+        head.addView(closeable(text(langLabel, 11.5f, color(R.color.muted), medium = true, mono = true)), LinearLayout.LayoutParams(0, -2, 1f))
+        val copyBtn = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = rippleBg(Color.TRANSPARENT, 8)
+            isClickable = true; isFocusable = true
+            addView(icon(R.drawable.ic_copy, 13, color(R.color.muted)), lp(end = 4, width = 13, height = 13))
+            addView(closeable(text("复制", 11.5f, color(R.color.muted), medium = true)))
+            setOnClickListener { copyPlainText("code", code.code, "已复制代码") }
+        }
+        head.addView(copyBtn, lp(width = -2))
+        card.addView(head, lp(width = -1))
+        card.addView(divider(), lp(width = -1, height = 1))
+        val hsv = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+        }
+        val codeTv = text(code.code, 12.5f, color(R.color.text), mono = true, selectable = true).apply {
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setLineSpacing(dpf(2.5f), 1f)
+            setHorizontallyScrolling(true)
+        }
+        hsv.addView(codeTv, ViewGroup.LayoutParams(-2, -2))
+        card.addView(hsv, lp(width = -1))
+        return card
+    }
+
+    /**
+     * 手机端表格专属卡片：支持「横版（网格横滑）」与「竖版（单手阅读记录卡片）」一键切换，
+     * 并支持全屏查看（含横屏旋转）与一键复制 Markdown。
+     */
+    private fun buildTableCard(
+        table: Markdown.Block.Table,
+        st: Markdown.Style,
+        tableIdx: Int,
+        modeMap: MutableMap<Int, Boolean>,
+        inFullscreen: Boolean,
+    ): LinearLayout {
+        val colCount = table.headers.size
+        val rowCount = table.rows.size
+        // 手机竖屏下 4 列及以上默认竖版卡片更易读，3 列及以下默认横版表格；用户手动切换后记住选择
+        var vertical = modeMap[tableIdx] ?: (colCount >= 4 && !inFullscreen)
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(color(R.color.panel), 14, dp(1), color(R.color.border))
+            elevation = if (inFullscreen) 0f else dpf(1f)
+        }
+
+        // 顶部工具栏：维度信息 + [横版|竖版] 分段切换 + 全屏 + 复制
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(7), dp(8), dp(7))
+            background = roundedCorners(color(R.color.surface2), 14, 14, 0, 0)
+        }
+        val metaText = "表格 · ${colCount}列×${rowCount}行"
+        bar.addView(closeable(text(metaText, 11.5f, color(R.color.muted), medium = true)), LinearLayout.LayoutParams(0, -2, 1f))
+
+        // 分段切换器 [横版 | 竖版]
+        val segWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            background = rounded(color(R.color.bg), 999, dp(1), color(R.color.border))
+        }
+        val btnH = closeable(text("横版", 11.5f, color(R.color.text), medium = true)).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            isClickable = true; isFocusable = true
+        }
+        val btnV = closeable(text("竖版", 11.5f, color(R.color.text), medium = true)).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            isClickable = true; isFocusable = true
+        }
+        segWrap.addView(btnH, lp(width = -2))
+        segWrap.addView(btnV, lp(width = -2))
+        bar.addView(segWrap, lp(end = 6, width = -2))
+
+        if (!inFullscreen) {
+            val fullBtn = closeable(text("全屏", 11.5f, color(R.color.accent_bright), medium = true)).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(5), dp(8), dp(5))
+                background = rippleBg(tintAlpha(color(R.color.accent), if (palette.light) 26 else 36), 999)
+                isClickable = true; isFocusable = true
+                setOnClickListener { showTableFullscreen(table, vertical) }
+            }
+            bar.addView(fullBtn, lp(end = 4, width = -2))
+        }
+
+        val copyBtn = FrameLayout(this).apply {
+            background = rippleBg(Color.TRANSPARENT, 999)
+            isClickable = true; isFocusable = true
+            addView(icon(R.drawable.ic_copy, 14, color(R.color.muted)), FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER))
+            setOnClickListener { copyPlainText("table", table.rawMarkdown, "已复制表格") }
+        }
+        bar.addView(copyBtn, lp(width = 28, height = 28))
+
+        card.addView(bar, lp(width = -1))
+        card.addView(divider(), lp(width = -1, height = 1))
+
+        val bodyHost = FrameLayout(this)
+        card.addView(bodyHost, lp(width = -1))
+
+        fun applyMode(isVert: Boolean) {
+            vertical = isVert
+            modeMap[tableIdx] = isVert
+            if (isVert) {
+                btnV.background = rounded(color(R.color.accent), 999)
+                btnV.setTextColor(onAccent())
+                btnH.background = null
+                btnH.setTextColor(color(R.color.muted))
+            } else {
+                btnH.background = rounded(color(R.color.accent), 999)
+                btnH.setTextColor(onAccent())
+                btnV.background = null
+                btnV.setTextColor(color(R.color.muted))
+            }
+            bodyHost.removeAllViews()
+            val content = if (isVert) buildVerticalTableView(table, st) else buildHorizontalTableView(table, st, inFullscreen)
+            bodyHost.addView(content, FrameLayout.LayoutParams(-1, -2))
+        }
+
+        btnH.setOnClickListener { if (vertical) applyMode(false) }
+        btnV.setOnClickListener { if (!vertical) applyMode(true) }
+        applyMode(vertical)
+        return card
+    }
+
+    /** 横版网格表格：支持横向丝滑滑动、列对齐、表头强调、斑马纹、行内 Markdown。 */
+    private fun buildHorizontalTableView(table: Markdown.Block.Table, st: Markdown.Style, inFullscreen: Boolean): View {
+        val wrap = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val hsv = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isFillViewport = true
+        }
+        val tl = TableLayout(this).apply {
+            isShrinkAllColumns = false
+            isStretchAllColumns = false
+        }
+        val cellMaxW = dp(if (inFullscreen) 300 else 215)
+        val cellMinW = dp(64)
+        val borderC = color(R.color.border)
+        val headBg = tintAlpha(color(R.color.accent), if (palette.light) 22 else 30)
+        val stripeBg = tintAlpha(color(R.color.surface2), if (palette.light) 150 else 120)
+
+        fun cellGravity(align: Markdown.TableAlign): Int = when (align) {
+            Markdown.TableAlign.CENTER -> Gravity.CENTER_HORIZONTAL or Gravity.CENTER_VERTICAL
+            Markdown.TableAlign.RIGHT -> Gravity.END or Gravity.CENTER_VERTICAL
+            Markdown.TableAlign.LEFT -> Gravity.START or Gravity.CENTER_VERTICAL
+        }
+
+        fun makeCell(raw: String, align: Markdown.TableAlign, isHeader: Boolean): TextView {
+            return text("", if (isHeader) 13f else 13.5f, color(R.color.text), medium = isHeader, selectable = true).apply {
+                text = Markdown.renderInline(raw, st, bold = isHeader)
+                gravity = cellGravity(align)
+                minWidth = cellMinW
+                maxWidth = cellMaxW
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                setLineSpacing(dpf(2.5f), 1f)
+                movementMethod = LinkMovementMethod.getInstance()
+                highlightColor = Color.TRANSPARENT
+            }
+        }
+
+        // 表头行
+        val headRow = TableRow(this).apply { setBackgroundColor(headBg) }
+        for ((ci, h) in table.headers.withIndex()) {
+            val align = table.alignments.getOrElse(ci) { Markdown.TableAlign.LEFT }
+            headRow.addView(makeCell(h, align, isHeader = true))
+        }
+        tl.addView(headRow, TableLayout.LayoutParams(-2, -2))
+        tl.addView(View(this).apply { setBackgroundColor(color(R.color.border_accent)) }, TableLayout.LayoutParams(-1, dp(1)))
+
+        // 数据行
+        for ((ri, r) in table.rows.withIndex()) {
+            val tr = TableRow(this).apply {
+                if (ri % 2 == 1) setBackgroundColor(stripeBg)
+            }
+            for ((ci, cell) in r.withIndex()) {
+                val align = table.alignments.getOrElse(ci) { Markdown.TableAlign.LEFT }
+                tr.addView(makeCell(cell, align, isHeader = false))
+            }
+            tl.addView(tr, TableLayout.LayoutParams(-2, -2))
+            if (ri < table.rows.lastIndex) {
+                tl.addView(View(this).apply { setBackgroundColor(borderC) }, TableLayout.LayoutParams(-1, 1))
+            }
+        }
+        hsv.addView(tl, ViewGroup.LayoutParams(-2, -2))
+        wrap.addView(hsv, lp(width = -1))
+        if (!inFullscreen && table.headers.size >= 3) {
+            val hint = closeable(text("← 左右滑动查看完整表格，或点右上「竖版」切换卡片视图 →", 11f, color(R.color.extra_muted))).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(8), dp(5), dp(8), dp(6))
+                background = roundedCorners(tintAlpha(color(R.color.surface2), 110), 0, 0, 14, 14)
+            }
+            wrap.addView(divider(), lp(width = -1, height = 1))
+            wrap.addView(hint, lp(width = -1))
+        }
+        return wrap
+    }
+
+    /** 竖版记录卡片视图：每行数据一张清晰卡片，手机单手竖屏阅读无需横滑。 */
+    private fun buildVerticalTableView(table: Markdown.Block.Table, st: Markdown.Style): View {
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }
+        if (table.rows.isEmpty()) {
+            list.addView(text("（无数据行）", 13f, color(R.color.muted)), lp(width = -1))
+            return list
+        }
+        val colCount = table.headers.size
+        val useLeadTitle = colCount >= 2 && table.rows.any { it.firstOrNull()?.isNotBlank() == true }
+        val badgeBg = tintAlpha(color(R.color.accent), if (palette.light) 26 else 38)
+
+        for ((ri, row) in table.rows.withIndex()) {
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = rounded(color(R.color.bg), 10, dp(1), color(R.color.border))
+                setPadding(dp(12), dp(10), dp(12), dp(10))
+            }
+            // 卡片头部：行号徽章 + 第 1 列主标题（当列数 >= 2 时）
+            val head = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val numBadge = closeable(text("#${ri + 1}", 11f, color(R.color.accent_bright), medium = true)).apply {
+                setPadding(dp(7), dp(2), dp(7), dp(2))
+                background = rounded(badgeBg, 999)
+            }
+            head.addView(numBadge, lp(end = 8, width = -2))
+            val startCol = if (useLeadTitle) {
+                val firstVal = row.getOrElse(0) { "" }
+                val titleTv = text("", 14f, color(R.color.text), medium = true, selectable = true).apply {
+                    text = Markdown.renderInline(firstVal.ifBlank { "—" }, st, bold = true)
+                    movementMethod = LinkMovementMethod.getInstance()
+                    highlightColor = Color.TRANSPARENT
+                    setLineSpacing(dpf(2f), 1f)
+                }
+                head.addView(titleTv, LinearLayout.LayoutParams(0, -2, 1f))
+                val h0 = table.headers.getOrElse(0) { "" }.trim()
+                if (h0.isNotEmpty()) {
+                    head.addView(closeable(text(h0, 11f, color(R.color.extra_muted))), lp(start = 6, width = -2))
+                }
+                1
+            } else 0
+            item.addView(head, lp(width = -1))
+            if (startCol < colCount) {
+                item.addView(divider(), lp(top = 8, bottom = 6, width = -1, height = 1))
+            }
+            // 字段键值列表
+            for (ci in startCol until colCount) {
+                val k = table.headers.getOrElse(ci) { "列 ${ci + 1}" }.ifBlank { "列 ${ci + 1}" }
+                val v = row.getOrElse(ci) { "" }
+                val kv = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.TOP
+                    setPadding(0, dp(4), 0, dp(4))
+                }
+                val keyTv = text("", 12f, color(R.color.muted), medium = true).apply {
+                    text = Markdown.renderInline(k, st, bold = false)
+                    maxWidth = dp(112)
+                    setLineSpacing(dpf(2f), 1f)
+                }
+                val valTv = text("", 13.5f, color(R.color.text), selectable = true).apply {
+                    text = if (v.isBlank()) "—" else Markdown.renderInline(v, st, bold = false)
+                    movementMethod = LinkMovementMethod.getInstance()
+                    highlightColor = Color.TRANSPARENT
+                    setLineSpacing(dpf(2.5f), 1f)
+                }
+                kv.addView(keyTv, lp(end = 10, width = 96))
+                kv.addView(valTv, LinearLayout.LayoutParams(0, -2, 1f))
+                item.addView(kv, lp(width = -1))
+                if (ci < colCount - 1) {
+                    item.addView(View(this).apply { setBackgroundColor(tintAlpha(color(R.color.border), 130)) }, lp(width = -1, height = 1))
+                }
+            }
+            list.addView(item, lp(bottom = if (ri < table.rows.lastIndex) 8 else 0, width = -1))
+        }
+        return list
+    }
+
+    /** 全屏表格查看器：支持横版/竖版切换、一键旋转横屏、自由双轴滚动与复制。 */
+    private fun showTableFullscreen(table: Markdown.Block.Table, initialVertical: Boolean) {
+        hideOverlay()
+        val st = mdStyle()
+        var vertical = initialVertical
+        var landscape = false
+
+        val scrim = FrameLayout(this).apply {
+            setBackgroundColor(color(R.color.bg))
+            isClickable = true
+        }
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        // 顶栏
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(10), dp(10), dp(10))
+            background = roundedCorners(color(R.color.panel), 0, 0, 0, 0)
+        }
+        bar.addView(closeable(text("表格 · ${table.headers.size}列×${table.rows.size}行", 14f, color(R.color.text), medium = true)), LinearLayout.LayoutParams(0, -2, 1f))
+
+        val segWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(2))
+            background = rounded(color(R.color.bg), 999, dp(1), color(R.color.border))
+        }
+        val btnH = closeable(text("横版", 12f, color(R.color.text), medium = true)).apply {
+            gravity = Gravity.CENTER; setPadding(dp(10), dp(5), dp(10), dp(5)); isClickable = true; isFocusable = true
+        }
+        val btnV = closeable(text("竖版", 12f, color(R.color.text), medium = true)).apply {
+            gravity = Gravity.CENTER; setPadding(dp(10), dp(5), dp(10), dp(5)); isClickable = true; isFocusable = true
+        }
+        segWrap.addView(btnH, lp(width = -2))
+        segWrap.addView(btnV, lp(width = -2))
+        bar.addView(segWrap, lp(end = 6, width = -2))
+
+        val rotBtn = closeable(text("横屏", 12f, color(R.color.accent_bright), medium = true)).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = rippleBg(tintAlpha(color(R.color.accent), if (palette.light) 26 else 38), 999)
+            isClickable = true; isFocusable = true
+        }
+        rotBtn.setOnClickListener {
+            if (!landscape) {
+                if (savedOrientation == null) savedOrientation = requestedOrientation
+                try { requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE } catch (_: Exception) { }
+                landscape = true
+                rotBtn.text = "竖屏"
+            } else {
+                val prev = savedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                savedOrientation = null
+                try { requestedOrientation = prev } catch (_: Exception) { }
+                landscape = false
+                rotBtn.text = "横屏"
+            }
+        }
+        bar.addView(rotBtn, lp(end = 6, width = -2))
+
+        val copyBtn = FrameLayout(this).apply {
+            background = rippleBg(color(R.color.surface2), 999)
+            isClickable = true; isFocusable = true
+            addView(icon(R.drawable.ic_copy, 15, color(R.color.text)), FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER))
+            setOnClickListener { copyPlainText("table", table.rawMarkdown, "已复制表格") }
+        }
+        bar.addView(copyBtn, lp(end = 6, width = 32, height = 32))
+
+        val closeBtn = closeable(text("关闭", 12.5f, color(R.color.text), medium = true)).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(11), dp(6), dp(11), dp(6))
+            background = rippleBg(color(R.color.surface2), 999, dp(1), color(R.color.border))
+            isClickable = true; isFocusable = true
+            setOnClickListener { hideOverlay() }
+        }
+        bar.addView(closeBtn, lp(width = -2))
+
+        root.addView(bar, lp(width = -1))
+        root.addView(divider(), lp(width = -1, height = 1))
+
+        val sv = tidyScroll(ScrollView(this).apply { isFillViewport = false })
+        val contentHost = FrameLayout(this).apply { setPadding(dp(10), dp(10), dp(10), dp(20)) }
+        sv.addView(contentHost, ViewGroup.LayoutParams(-1, -2))
+        root.addView(sv, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        fun applyMode(isVert: Boolean) {
+            vertical = isVert
+            if (isVert) {
+                btnV.background = rounded(color(R.color.accent), 999)
+                btnV.setTextColor(onAccent())
+                btnH.background = null
+                btnH.setTextColor(color(R.color.muted))
+            } else {
+                btnH.background = rounded(color(R.color.accent), 999)
+                btnH.setTextColor(onAccent())
+                btnV.background = null
+                btnV.setTextColor(color(R.color.muted))
+            }
+            contentHost.removeAllViews()
+            val cardWrap = FrameLayout(this).apply {
+                background = rounded(color(R.color.panel), 14, dp(1), color(R.color.border))
+            }
+            val inner = if (isVert) buildVerticalTableView(table, st) else buildHorizontalTableView(table, st, inFullscreen = true)
+            cardWrap.addView(inner, FrameLayout.LayoutParams(-1, -2))
+            contentHost.addView(cardWrap, FrameLayout.LayoutParams(-1, -2))
+        }
+        btnH.setOnClickListener { if (vertical) applyMode(false) }
+        btnV.setOnClickListener { if (!vertical) applyMode(true) }
+        applyMode(vertical)
+
+        scrim.addView(root, FrameLayout.LayoutParams(-1, -1))
+        rootHost.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        overlay = scrim
+        fadeIn(root, 12f)
     }
 
     /** Markdown 链接点击：http(s)/mailto 用浏览器打开，其它（本地文件路径）复制到剪贴板。 */
@@ -3567,7 +4336,7 @@ class MainActivity : Activity() {
         tr.toolName = name
         if (id.isNotEmpty()) toolViews[id] = tr
         lastToolId = id
-        head.setOnClickListener { tr.applyExpanded(!tr.expanded); scrollBottom() }
+        head.setOnClickListener { tr.applyExpanded(!tr.expanded) }
         // 连续的工具调用收进同一个折叠组（组头一行）；中间出现正文/思考/用户消息时会开新组
         val g = toolGroup ?: openToolGroup()
         g.add(tr)
@@ -3599,14 +4368,34 @@ class MainActivity : Activity() {
             for (i in 0 until atts.length()) {
                 val a = atts.getJSONObject(i)
                 val isImg = a.optString("kind") == "image"
-                val c = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(8), dp(4), dp(8), dp(4))
-                    background = rounded(color(R.color.surface2), 8, dp(1), color(R.color.border))
+                val attId = a.optString("id", "")
+                val nm = a.optString("name")
+                if (isImg && attId.isNotEmpty()) {
+                    // 图片附件：缩略图（按 id 向后端取一次）+ 文件名，点开看大图
+                    val card = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL }
+                    val iv = ImageView(this).apply {
+                        scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                        background = rounded(color(R.color.surface3), 10)
+                        layoutParams = LinearLayout.LayoutParams(dp(92), dp(92))
+                    }
+                    iv.isClickable = true; iv.isFocusable = true
+                    iv.setOnClickListener { openAttachmentImage(attId, nm) }
+                    card.addView(iv)
+                    attachImageSlot(attId, iv, card)
+                    card.addView(closeable(text(if (nm.length > 10) nm.take(8) + "…" else nm, 11.5f, color(R.color.muted))).apply {
+                        gravity = Gravity.CENTER; maxWidth = dp(92)
+                    }, lp(top = 3))
+                    row.addView(card, lp(end = 8, bottom = 6))
+                } else {
+                    val c = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(8), dp(4), dp(8), dp(4))
+                        background = rounded(color(R.color.surface2), 8, dp(1), color(R.color.border))
+                    }
+                    c.addView(icon(if (isImg) R.drawable.ic_image else R.drawable.ic_file, 13, color(R.color.muted)), lp(end = 6, width = 13, height = 13))
+                    c.addView(closeable(text(if (nm.length > 18) nm.take(16) + "…" else nm, 12f, color(R.color.muted))))
+                    row.addView(c, lp(end = 6, bottom = 4))
                 }
-                c.addView(icon(if (isImg) R.drawable.ic_image else R.drawable.ic_file, 13, color(R.color.muted)), lp(end = 6, width = 13, height = 13))
-                val nm = a.optString("name"); c.addView(closeable(text(if (nm.length > 18) nm.take(16) + "…" else nm, 12f, color(R.color.muted))))
-                row.addView(c, lp(end = 6, bottom = 4))
             }
             wrap.addView(row, lp(width = -2))
         }
@@ -3752,14 +4541,13 @@ class MainActivity : Activity() {
     private fun addBubble(s: String, user: Boolean) {
         if (user) addUserMessage(s, null)
         else {
-            val tv = text("", 15f, color(R.color.text), selectable = true).apply {
-                setLineSpacing(dpf(3f), 1f)
-                movementMethod = LinkMovementMethod.getInstance()
-                highlightColor = Color.TRANSPARENT
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                tag = HashMap<Int, Boolean>()
             }
-            tv.text = Markdown.render(s, mdStyle(), 15f)
-            msgContainer().addView(tv, lp(top = 6, width = -1))
-            fadeIn(tv, 8f)
+            renderMarkdownInto(box, s, 15f)
+            msgContainer().addView(box, lp(top = 6, width = -1))
+            fadeIn(box, 8f)
             scrollBottom()
         }
     }
@@ -4344,8 +5132,8 @@ class MainActivity : Activity() {
             setOnClickListener {
                 if (drawerScrim != null) closeDrawer(instant = true)
                 val needLoading = sid != activeSid || screen != "chat"
-                if (needLoading) showChatLoading(rowName)
-                if (!send(JSONObject().put("type", "attach_session").put("session_id", sid)) && needLoading) {
+                if (needLoading) prepareOpenSession(sid, rowName)
+                if (!send(attachRequest(sid)) && needLoading) {
                     cancelChatLoading()
                     android.widget.Toast.makeText(this@MainActivity, "连接已断开，请稍后重试", android.widget.Toast.LENGTH_SHORT).show()
                 }
@@ -4553,8 +5341,8 @@ class MainActivity : Activity() {
     private fun closeSettings() {
         showScreen(settingsReturnScreen)
         if (settingsReturnScreen == "list") send(JSONObject().put("type", "list_sessions"))
-        // 从设置里切主题会整套重建视图：聊天页是新建的空视图，必须重新 attach 才能拿回历史与状态
-        if (settingsReturnScreen == "chat" && activeSid.isNotEmpty() && authed) send(JSONObject().put("type", "attach_session").put("session_id", activeSid))
+        // 从设置里切主题会整套重建视图：聊天页是新建的空视图，先用本地缓存铺回来，再带 resume_fp 续接
+        if (settingsReturnScreen == "chat" && activeSid.isNotEmpty() && authed) openSessionFromCache(activeSid, sessionName)
     }
 
     private fun settingsCard(title: String, build: (LinearLayout) -> Unit): LinearLayout {
@@ -4795,6 +5583,25 @@ class MainActivity : Activity() {
             cur.addView(closeable(text(hostLine + if (authed && serverPlatform.isNotEmpty()) "  ·  " + platformLabel(serverPlatform) else "", 12f, color(R.color.muted), selectable = true)), lp(top = 3))
             cur.addView(closeable(text("服务端可以是 Windows 或 Debian/Linux：桌面端装一次插件（node plugin/install.mjs）后随桌面端自动运行；也可手动 node server.js --port 8787 --token <令牌>，手机填 ws://<主机IP>:8787/ws", 12f, color(R.color.extra_muted))), lp(top = 6))
             card.addView(cur, lp(width = -1))
+            card.addView(divider(), lp(top = 2, bottom = 2, width = -1, height = 1))
+            card.addView(toggleRow("启动时自动连接上次主机", "关闭后每次打开软件可先选择已保存的主机", autoConnect) { v ->
+                autoConnect = v
+                sp.edit().putBoolean(Prefs.AUTO_CONNECT, v).apply()
+                renderSettings()
+            }, lp(width = -1))
+            if (authed) {
+                card.addView(divider(), lp(top = 2, bottom = 2, width = -1, height = 1))
+                val backRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(12), dp(12), dp(12), dp(12))
+                    background = rippleBg(Color.TRANSPARENT, 8)
+                    isClickable = true; isFocusable = true
+                    setOnClickListener { disconnectToLogin() }
+                }
+                backRow.addView(icon(R.drawable.ic_power, 16, color(R.color.err)), lp(end = 10, width = 16, height = 16))
+                backRow.addView(closeable(text("断开连接并返回主机选择页", 14f, color(R.color.err), medium = true)), LinearLayout.LayoutParams(0, -2, 1f))
+                card.addView(backRow, lp(width = -1))
+            }
 
             val hosts = Prefs.loadHosts(this)
             if (hosts.length() > 0) {
@@ -4858,8 +5665,21 @@ class MainActivity : Activity() {
     private fun connectToHost(url: String, token: String) {
         urlEdit.setText(url)
         tokenEdit.setText(token)
-        showScreen("login")
+        if (screen != "login") showScreen("login")
         startConnect()
+    }
+
+    private fun disconnectToLogin() {
+        wantConnected = false
+        reconnectRunnable?.let { main.removeCallbacks(it) }
+        reconnectRunnable = null
+        ws?.close(1000, "switch_host")
+        ws = null
+        authed = false
+        connectBtn.isEnabled = true
+        connectBtn.text = "连接到主机"
+        loginErr.text = ""
+        showScreen("login")
     }
 
     private fun ago(ms: Long): String {
@@ -4984,7 +5804,13 @@ class MainActivity : Activity() {
                 } else if (historyHasMore && historyBeforeSeq > 0L) {
                     historyLoading = true
                     updateLoadMoreBanner()
-                    send(JSONObject().put("type", "load_history").put("before_seq", historyBeforeSeq).put("limit", INITIAL_RENDER_EVENTS))
+                    val req = JSONObject().put("type", "load_history").put("before_seq", historyBeforeSeq).put("limit", INITIAL_RENDER_EVENTS)
+                    // 用缓存最早一条的内容指纹定位页边界：本地 seq 可能是旧一次转录的编号（服务端重启/重建后重排）
+                    if (cacheLoadedSid == activeSid && cacheEvents.isNotEmpty()) {
+                        val f = cacheEvents.first().optString("fp", "")
+                        if (f.isNotEmpty() && f != "null") req.put("before_fp", f)
+                    }
+                    send(req)
                 }
             }
         }
@@ -5043,7 +5869,242 @@ class MainActivity : Activity() {
         })
     }
 
+    // ---------------- 本地历史缓存：每个会话的已同步事件 + 内容指纹，持久化到 filesDir/chatcache/<sid>.json ----------------
+    private fun cacheDir(): java.io.File = java.io.File(filesDir, "chatcache").apply { if (!exists()) mkdirs() }
+    private fun cacheFile(sid: String): java.io.File? {
+        if (sid.isEmpty() || sid.contains('/') || sid.contains('\\') || sid.contains("..")) return null
+        return java.io.File(cacheDir(), sid + ".json")
+    }
+    /** 把当前会话已同步的历史事件与指纹写盘（节流：1 秒内多次写入只落一次）。 */
+    private fun scheduleCacheSave() {
+        cacheDirty = true
+        if (cacheSaveRunnable != null) return
+        val r = Runnable {
+            cacheSaveRunnable = null
+            saveCacheNow()
+        }
+        cacheSaveRunnable = r
+        main.postDelayed(r, 1200)
+    }
+    private fun saveCacheNow() {
+        if (!cacheDirty) return
+        cacheDirty = false
+        val sid = cacheLoadedSid
+        val f = cacheFile(sid) ?: return
+        if (cacheEvents.isEmpty()) return
+        try {
+            val arr = JSONArray()
+            for (e in cacheEvents) arr.put(e)
+            val out = JSONObject().put("v", 2).put("sid", sid).put("fp", cacheFp).put("seq", cacheSeq)
+                .put("has_more", cacheHasMore).put("before_seq", cacheBeforeSeq).put("remaining", cacheRemaining)
+                .put("events", arr)
+            val tmp = java.io.File(f.parentFile, f.name + ".tmp")
+            tmp.writeText(out.toString())
+            if (f.exists()) f.delete()
+            tmp.renameTo(f)
+            // 轻量元数据（fp/seq），供打开会话时马上拼 attach 请求，不必读整份缓存
+            val meta = java.io.File(f.parentFile, sid + ".meta")
+            meta.writeText(JSONObject().put("fp", cacheFp).put("seq", cacheSeq).toString())
+        } catch (_: Throwable) { /* 写盘失败：下次服务端全量历史时再写 */ }
+    }
+    /** 读某会话缓存的小元数据（只需 fp 便于续传）；没有返回 null。 */
+    private fun loadCacheMeta(sid: String): JSONObject? {
+        val f = cacheFile(sid) ?: return null
+        val meta = java.io.File(f.parentFile, sid + ".meta")
+        if (!meta.exists()) return null
+        return try { JSONObject(meta.readText()) } catch (_: Throwable) { null }
+    }
+    /** 打开某会话的 attach_session 请求：界面上已经用本地缓存铺好了该会话时才带 resume_fp，
+     *  让服务端只补增量 / 确认没变；否则要求整页下发，避免空白聊天页。 */
+    private fun attachRequest(sid: String): JSONObject {
+        val req = JSONObject().put("type", "attach_session").put("session_id", sid)
+        if (cacheLoadedSid == sid && cacheFp.isNotEmpty() && ::msgBox.isInitialized && msgBox.childCount > 0) {
+            req.put("resume_sid", sid).put("resume_fp", cacheFp)
+        }
+        return req
+    }
+    /** 给「非列表点击」的 attach（通知跳转/旋转重建/关设置/断线重连）用：先按缓存铺屏，再带 resume_fp 发请求。 */
+    private fun openSessionFromCache(sid: String, title: String = ""): Boolean {
+        if (sid.isEmpty()) return false
+        prepareOpenSession(sid, title.ifEmpty { "会话 " + sid.take(8) })
+        return send(attachRequest(sid))
+    }
+    /** 打开会话前准备聊天页：先用本地缓存直接铺出来（若有），没有才挂加载遮罩。 */
+    private fun prepareOpenSession(sid: String, title: String) {
+        showScreen("chat")
+        if (::titleText.isInitialized) titleText.text = title.ifEmpty { "加载中…" }
+        if (::meta.isInitialized) meta.text = "正在加载对话…"
+        clearMessages()
+        hidePlan()
+        resetBgTasks()
+        val shown = renderCacheFor(sid)
+        val lv = chatLoadingView ?: return
+        lv.animate().cancel()
+        if (shown) { lv.visibility = View.GONE; lv.alpha = 1f; return }
+        lv.alpha = 0f
+        lv.visibility = View.VISIBLE
+        lv.animate().alpha(1f).setDuration(160).setInterpolator(m3Standard).start()
+    }
+    /** 读本地缓存（同步返回）；没有/损坏返回 null。 */
+    private fun loadCache(sid: String): JSONObject? {
+        val f = cacheFile(sid) ?: return null
+        if (!f.exists() || f.length() <= 0) return null
+        return try { JSONObject(f.readText()) } catch (_: Throwable) { null }
+    }
+    /** 切换到某会话时，用本地缓存先铺出界面（若存在），返回是否已用缓存渲染。 */
+    private fun renderCacheFor(sid: String): Boolean {
+        val c = loadCache(sid) ?: return false
+        // v1 旧缓存没记 delta 的 start_seq，流式分片无法正确合并 → 丢弃，按整页 history 重建并在写盘时升级为 v2
+        if (c.optInt("v", 1) < 2) return false
+        val arr = c.optJSONArray("events") ?: return false
+        if (arr.length() == 0) return false
+        val all = ArrayList<JSONObject>(arr.length())
+        for (i in 0 until arr.length()) {
+            val it = arr.optJSONObject(i) ?: continue
+            val t = it.optString("type")
+            if (t == "permission_request" || t == "permission_resolved" || t == "status" || t == "hello" || t == "history") continue
+            all.add(it)
+        }
+        if (all.isEmpty()) return false
+        cacheLoadedSid = sid
+        cacheFp = c.optString("fp", "")
+        cacheSeq = c.optLong("seq", 0L)
+        cacheHasMore = c.optBoolean("has_more", false)
+        cacheBeforeSeq = c.optLong("before_seq", 0L)
+        cacheRemaining = c.optInt("remaining", 0)
+        cacheEvents.clear()
+        for (e in all) if (keepHistoryEvent(e)) cacheEvents.add(e)
+        lastEventSeq = all.maxOfOrNull { it.optLong("seq", 0L) } ?: cacheSeq
+        localOlderHistory.clear()
+        historyLoading = false
+        historyHasMore = cacheHasMore; historyBeforeSeq = cacheBeforeSeq; historyRemaining = cacheRemaining
+        var start = maxOf(0, all.size - INITIAL_RENDER_EVENTS)
+        var back = 0
+        while (start > 0 && back < 30 && all[start].optString("type") == "tool_result") { start--; back++ }
+        if (start > 0) for (i in 0 until start) localOlderHistory.add(all[i])
+        bulkReplay = true
+        try {
+            for (i in start until all.size) renderHistoryItem(all[i])
+            clearStreaming()
+            endToolGroup()
+        } finally { bulkReplay = false }
+        updateLoadMoreBanner()
+        if (all.size > start) scrollBottom(force = true)
+        return true
+    }
+    /** 缓存保存的事件类别：与历史回放一致；瞬时说明（notice）不进缓存——它们不进内容指纹，缺失也不影响续传。 */
+    private fun keepHistoryEvent(ev: JSONObject): Boolean {
+        return when (ev.optString("type")) {
+            "user", "delta", "tool_use", "tool_result", "turn_end", "session" -> true
+            else -> false
+        }
+    }
+    /** 内容指纹命中后把本地缓存的 seq 轴重挂到服务端当前转录的编号：缓存最后一条事件现在的 seq = anchorSeq。
+     *  服务端重启/重建转录后 seq 会重新编号；不重挂的话 history_delta 的新 seq 会与旧缓存 seq 混在一起插错位置。 */
+    private fun rebaseCacheSeqs(anchorSeq: Long) {
+        if (anchorSeq <= 0L || cacheEvents.isEmpty()) return
+        val offset = anchorSeq - cacheSeq
+        if (offset == 0L) return
+        // cacheEvents 与 localOlderHistory 可能持有同一批 JSONObject 引用：按对象身份去重，避免同一条被加两次
+        val seen = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<JSONObject, Boolean>())
+        for (e in cacheEvents) {
+            if (!seen.add(e)) continue
+            val s = e.optLong("seq", 0L)
+            if (s > 0) e.put("seq", s + offset)
+            if (e.has("start_seq") && !e.isNull("start_seq")) e.put("start_seq", e.optLong("start_seq", 0L) + offset)
+        }
+        for (e in localOlderHistory) {
+            if (!seen.add(e)) continue
+            val s = e.optLong("seq", 0L)
+            if (s > 0) e.put("seq", s + offset)
+            if (e.has("start_seq") && !e.isNull("start_seq")) e.put("start_seq", e.optLong("start_seq", 0L) + offset)
+        }
+        cacheSeq = anchorSeq
+        if (cacheHasMore) cacheBeforeSeq = cacheEvents.first().optLong("seq", 0L)
+        if (anchorSeq > lastEventSeq) lastEventSeq = anchorSeq
+        cacheDirty = true
+        scheduleCacheSave()
+    }
+    private fun trimCacheHead() {
+        if (cacheEvents.size <= CACHE_MAX_EVENTS) return
+        val drop = cacheEvents.size - CACHE_MAX_EVENTS
+        repeat(drop) { cacheEvents.removeAt(0) }
+        cacheHasMore = true
+        cacheBeforeSeq = cacheEvents.first().optLong("seq", 0L)
+        cacheRemaining += drop
+    }
+    /** 合并一批事件到 cacheEvents：chunk=true 的流式分片按 start_seq 追加到同一段正文，
+     *  不带 chunk 的 delta 是累积全文（回放/转录合并后的事件），同 start_seq 直接替换。其余按 seq 有序覆盖/追加。 */
+    private fun cacheAppendEvents(events: List<JSONObject>) {
+        for (e in events) {
+            if (!keepHistoryEvent(e)) continue
+            val seq = e.optLong("seq", 0L)
+            if (seq <= 0) continue
+            val last = cacheEvents.lastOrNull()
+            if (e.optString("type") == "delta" && last != null && last.optString("type") == "delta") {
+                val lastStart = last.optLong("start_seq", last.optLong("seq", 0L))
+                val curStart = e.optLong("start_seq", seq)
+                if (last.optString("kind") == e.optString("kind") && lastStart == curStart) {
+                    if (e.optBoolean("chunk", false)) last.put("text", last.optString("text") + e.optString("text"))
+                    else last.put("text", e.optString("text"))
+                    last.put("seq", seq)
+                    last.put("start_seq", lastStart)
+                    if (e.has("fp") && !e.isNull("fp")) last.put("fp", e.optString("fp"))
+                    if (seq > cacheSeq) cacheSeq = seq
+                    continue
+                }
+            }
+            if (cacheEvents.isNotEmpty() && seq <= cacheSeq) {
+                val idx = cacheEvents.indexOfFirst { it.optLong("seq", 0L) >= seq }
+                if (idx >= 0) cacheEvents[idx] = e else cacheEvents.add(e)
+            } else {
+                cacheEvents.add(e)
+                if (seq > cacheSeq) cacheSeq = seq
+            }
+        }
+        trimCacheHead()
+        cacheDirty = true
+        scheduleCacheSave()
+    }
+    /** history_more 出来的更早一页：按 seq 升序插到缓存开头。 */
+    private fun cachePrependEvents(events: List<JSONObject>) {
+        val add = ArrayList<JSONObject>()
+        for (e in events) if (keepHistoryEvent(e)) add.add(e)
+        if (add.isEmpty()) return
+        val firstSeq = cacheEvents.firstOrNull()?.optLong("seq", 0L) ?: Long.MAX_VALUE
+        val before = add.filter { it.optLong("seq", 0L) < firstSeq }
+        if (before.isEmpty()) return
+        java.util.Collections.sort(before) { a, b -> a.optLong("seq", 0L).compareTo(b.optLong("seq", 0L)) }
+        cacheEvents.addAll(0, before)
+        trimCacheHead()
+        cacheDirty = true
+    }
+    /** 实时事件也同步进本地缓存：下次打开同一会话可直接铺出最新画面，并保持尾部指纹最新。
+     *  历史回放/缓存重绘期间（bulkReplay）不走这里，避免把旧事件的 fp 覆盖成尾部指纹。 */
+    private fun cacheLiveEvent(ev: JSONObject) {
+        if (bulkReplay) return
+        if (activeSid.isEmpty() || activeSid != cacheLoadedSid) return
+        if (ev.has("fp") && !ev.isNull("fp")) ev.optString("fp", "").let { if (it.isNotEmpty()) cacheFp = it }
+        if (!keepHistoryEvent(ev)) return
+        cacheAppendEvents(listOf(ev))
+    }
+    /** 切会话/全量重载前把脏缓存立即落盘并清空内存状态（clearMessages 调用）。 */
+    private fun flushAndResetCache() {
+        cacheSaveRunnable?.let { main.removeCallbacks(it) }
+        cacheSaveRunnable = null
+        if (cacheDirty && cacheLoadedSid.isNotEmpty()) saveCacheNow()
+        cacheDirty = false
+        cacheLoadedSid = ""
+        cacheFp = ""
+        cacheEvents.clear()
+        cacheSeq = 0L
+        cacheHasMore = false
+        cacheBeforeSeq = 0L
+        cacheRemaining = 0
+    }
+
     private fun clearMessages() {
+        flushAndResetCache()
         msgBox.removeAllViews()
         toolViews.clear()
         lastToolId = ""
@@ -5057,6 +6118,8 @@ class MainActivity : Activity() {
         historyLoadMoreRow = null
         localOlderHistory.clear()
         historyLocalTruncated = false
+        hasUnreadBelow = false
+        scrollDownBtn?.visibility = View.GONE
         clearStreaming()
         // 新会话/切换前先收起活动状态行；随后的 attached 会带上服务端当前的活动状态
         activityOn = false
@@ -5116,16 +6179,56 @@ class MainActivity : Activity() {
         refreshInputHint()
     }
 
-    private fun scrollBottom() {
+    private fun isAtMsgBottom(): Boolean {
+        val child = msgScroll.getChildAt(0) ?: return true
+        if (msgScroll.height <= 0) return true // 还没完成布局（页面不可见）：按在底部处理
+        val target = maxOf(0, child.height - msgScroll.height)
+        return (target - msgScroll.scrollY) <= dp(48)
+    }
+
+    private fun updateScrollDownBtn() {
+        val btn = scrollDownBtn ?: return
+        val lbl = scrollDownLabel
+        val ic = scrollDownIcon
+        val atBottom = isAtMsgBottom()
+        if (atBottom) {
+            hasUnreadBelow = false
+            if (btn.visibility != View.GONE) btn.visibility = View.GONE
+            return
+        }
+        if (hasUnreadBelow) {
+            btn.background = rippleBg(color(R.color.accent), 999)
+            ic?.setColorFilter(onAccent())
+            lbl?.setTextColor(onAccent())
+            lbl?.visibility = View.VISIBLE
+        } else {
+            btn.background = rippleBg(color(R.color.panel), 999, dp(1), color(R.color.border_accent))
+            ic?.setColorFilter(color(R.color.text))
+            lbl?.visibility = View.GONE
+        }
+        if (btn.visibility != View.VISIBLE) btn.visibility = View.VISIBLE
+    }
+
+    private fun scrollBottom(force: Boolean = false) {
         if (bulkReplay) return
-        // 不要用 fullScroll(FOCUS_DOWN)：它会 focusSearch + requestFocus，主对话来新消息时会把焦点从旁聊输入框抢走；
-        // 这里直接滚到底，不碰焦点。距离较近时平滑滚动，距离很远时直接跳转避免拖慢。
+        // 新消息布局前先判断：用户若本来就在底部，就继续自动跟随滚到底；不在底部则不抢滚动，只亮起「新消息 ↓」按钮
+        val wasAtBottom = force || isAtMsgBottom()
+        hasUnreadBelow = false
         msgScroll.post {
             val child = msgScroll.getChildAt(0) ?: return@post
+            if (!wasAtBottom) {
+                if (!isAtMsgBottom()) {
+                    hasUnreadBelow = true
+                    updateScrollDownBtn()
+                }
+                return@post
+            }
             val target = maxOf(0, child.height - msgScroll.height)
             val dist = kotlin.math.abs(target - msgScroll.scrollY)
-            if (dist == 0) return@post
-            if (dist < dp(600)) msgScroll.smoothScrollTo(0, target) else msgScroll.scrollTo(0, target)
+            if (dist > 0) {
+                if (dist < dp(600)) msgScroll.smoothScrollTo(0, target) else msgScroll.scrollTo(0, target)
+            }
+            scrollDownBtn?.visibility = View.GONE
         }
     }
 

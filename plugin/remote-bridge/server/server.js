@@ -307,6 +307,51 @@ let transcriptBytes = 0;
 const SERVER_BOOT_ID = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6);
 let transcriptGen = 0;
 function transcriptEpoch() { return SERVER_BOOT_ID + ':' + transcriptGen; }
+/**
+ * 历史内容指纹链：只对「历史回放也会重现」的语义事件（用户消息 / 正文与思考 / 工具调用 / 工具结果 / 回合结束）
+ * 算链式指纹（每条事件 _f = sha1(上一条._f + 归一化签名)），seq / 瞬时通知 / 说明文字等易变字段不进指纹。
+ * 电话端把上次同步到的指纹存本地，再次打开会话时带 resume_fp 回来：
+ *  - 与当前尾部指纹相同 → 内容没变，服务端只回 attached，不下发任何历史；
+ *  - 在历史链里能定位到某个中间位置 → 只补发那之后新增的事件（history_delta）；
+ *  - 定位不到（会话被回退/重写/截断）→ 退回整页 history。
+ * 指纹在 record() 里增量维护（只有尾部 delta 会因追加文本而重算最后一条的 _f，O(1)）。
+ */
+const CHAIN_EMPTY = crypto.createHash('sha1').update('').digest('hex');
+function chainStep(prev, sig) {
+  if (!sig) return prev || CHAIN_EMPTY;
+  return crypto.createHash('sha1').update(prev || '').update(sig).digest('hex');
+}
+function evFingerprintSig(ev) {
+  if (!ev || typeof ev !== 'object') return '';
+  switch (ev.type) {
+    case 'user': {
+      const id = ev.msg_id ? 'm:' + ev.msg_id : 't:' + String(ev.text || '');
+      const att = Array.isArray(ev.attachments) && ev.attachments.length ? '|' + ev.attachments.map((a) => (a && a.id) || '').join(',') : '';
+      return 'u|' + id + att;
+    }
+    case 'delta': return 'd|' + (ev.kind || '') + '|' + crypto.createHash('sha1').update(String(ev.text || '')).digest('hex');
+    case 'tool_use': return 'tu|' + String(ev.id || '');
+    case 'tool_result': return 'tr|' + String(ev.tool_use_id || '') + '|' + (ev.is_error ? '1' : '0');
+    case 'turn_end': return 'te';
+    default: return '';
+  }
+}
+function defineHidden(obj, key, val) {
+  Object.defineProperty(obj, key, { value: val, writable: true, enumerable: false });
+}
+/** 当前 transcript 尾部的历史内容指纹。 */
+function transcriptFpCurrent() {
+  if (!transcript.length) return CHAIN_EMPTY;
+  return transcript[transcript.length - 1]._f || CHAIN_EMPTY;
+}
+/** 在 transcript 里定位某指纹对应的最后一条事件下标；没有返回 -1。 */
+function transcriptFpIndex(fp) {
+  for (let i = transcript.length - 1; i >= 0; i--) {
+    const e = transcript[i];
+    if (e && e._f === fp) return i;
+  }
+  return -1;
+}
 function clearTranscript() { transcript = []; seq = 0; transcriptBytes = 0; transcriptGen++; resetTurnPlan(); bgReset(); }
 function evSize(ev, n) { if (Object.prototype.hasOwnProperty.call(ev, '_sz')) ev._sz = n; else Object.defineProperty(ev, '_sz', { value: n, writable: true, enumerable: false }); }
 function evStartSeq(ev, n) { if (Object.prototype.hasOwnProperty.call(ev, '_startSeq')) ev._startSeq = n; else Object.defineProperty(ev, '_startSeq', { value: n, writable: true, enumerable: false }); }
@@ -325,6 +370,14 @@ function record(ev) {
       const add = (ev.text || '').length;
       last.text += ev.text; last.seq = ev.seq;
       evSize(last, (last._sz || 0) + add);
+      // 合并后的正文变了：用上一条的 _f + 新的正文签名重算本条指纹
+      const prevF = transcript.length > 1 ? (transcript[transcript.length - 2]._f || CHAIN_EMPTY) : CHAIN_EMPTY;
+      defineHidden(last, '_f', chainStep(prevF, evFingerprintSig(last)));
+      last.fp = last._f; // 对外可见的指纹（手机端缓存靠它续传）
+      last.start_seq = last._startSeq; // 同一段正文的起始 seq：客户端据此把流式分片合并成回放格式的累积全文
+      ev.fp = last._f;   // 本次下发的分片也带上合并后的尾部指纹
+      ev.start_seq = last._startSeq;
+      ev.chunk = true;   // 实时流式分片（text 只是增量）；转录里的合并事件不带此标记，text 是累积全文
       transcriptBytes += add;
       trimTranscript();
       return ev;
@@ -332,6 +385,10 @@ function record(ev) {
   }
   let sz; try { sz = JSON.stringify(ev).length; } catch { sz = 200; }
   evSize(ev, sz);
+  const prevF = transcript.length ? (transcript[transcript.length - 1]._f || CHAIN_EMPTY) : CHAIN_EMPTY;
+  defineHidden(ev, '_f', chainStep(prevF, evFingerprintSig(ev)));
+  ev.fp = ev._f;
+  if (ev.type === 'delta' && !ev.start_seq) ev.start_seq = ev.seq;
   transcript.push(ev);
   transcriptBytes += sz;
   trimTranscript();
@@ -1785,9 +1842,14 @@ function convertDesktopLine(j) {
       if (Array.isArray(c)) {
         let humanText = '';
         let hasAtt = false;
+        const atts = [];
         for (const b of c) {
           if (!b || typeof b !== 'object') continue;
-          if (b.type === 'image' || b.type === 'document') hasAtt = true;
+          if (b.type === 'image' || b.type === 'document') {
+            hasAtt = true;
+            const m = attachmentMetaFromBlock(b);
+            if (m && m.id) atts.push(m);
+          }
           if (b.type === 'tool_result') {
             // 手机端请求切换权限模式：桌面端会话里的 Claude 调用 set_session_permission_mode 工具，结果行告诉我们是否成功
             if (mirror && mirror.modeSwitches && mirror.modeSwitches.has(b.tool_use_id)) {
@@ -1812,8 +1874,8 @@ function convertDesktopLine(j) {
             humanText += echo || cleanUserText(b.text || '');
           }
         }
-        if (humanText.trim()) { resetDesktopTurnUsage(); out.push({ type: 'user', text: humanText.trim(), peer: isPeer || undefined, msg_id: j.uuid || '', parent_id: j.parentUuid || '', att: hasAtt || undefined }); }
-        else if (userOrigin && hasAtt) resetDesktopTurnUsage();
+        if (humanText.trim()) { resetDesktopTurnUsage(); out.push({ type: 'user', text: humanText.trim(), peer: isPeer || undefined, msg_id: j.uuid || '', parent_id: j.parentUuid || '', att: hasAtt || undefined, ...(atts.length ? { attachments: atts } : {}) }); }
+        else if (userOrigin && hasAtt) { resetDesktopTurnUsage(); out.push({ type: 'user', text: '', peer: isPeer || undefined, msg_id: j.uuid || '', parent_id: j.parentUuid || '', att: true, ...(atts.length ? { attachments: atts } : {}) }); }
       }
       break;
     }
@@ -1879,17 +1941,22 @@ function convertDesktopLine(j) {
         }
         if (kind === 'peer' || kind === 'remote' || kind === 'cross-session' || kind === 'human') {
           let text = ''; let att = false;
+          const atts = [];
           const clean = kind !== 'human' ? stripPeerNotice : stripSystemReminders;
           if (typeof a.prompt === 'string') text = clean(a.prompt);
           else if (Array.isArray(a.prompt)) {
             for (const b of a.prompt) {
               if (!b || typeof b !== 'object') continue;
-              if (b.type === 'image' || b.type === 'document') att = true;
+              if (b.type === 'image' || b.type === 'document') {
+                att = true;
+                const m = attachmentMetaFromBlock(b);
+                if (m && m.id) atts.push(m);
+              }
               else if (b.type === 'text' && typeof b.text === 'string') text += clean(b.text);
             }
           }
           text = text.trim();
-          if (text || att) { resetDesktopTurnUsage(); out.push({ type: 'user', text, peer: kind !== 'human', msg_id: j.uuid || '', parent_id: j.parentUuid || '', source_id: a.source_uuid || '', att: att || undefined }); }
+          if (text || att) { resetDesktopTurnUsage(); out.push({ type: 'user', text, peer: kind !== 'human', msg_id: j.uuid || '', parent_id: j.parentUuid || '', source_id: a.source_uuid || '', att: att || undefined, ...(atts.length ? { attachments: atts } : {}) }); }
         }
       }
       break;
@@ -3666,24 +3733,45 @@ function sendAttachedTo(ws, resumeReq) {
   const wantEpoch = resumeReq && typeof resumeReq.resume_epoch === 'string' ? resumeReq.resume_epoch : '';
   const hasSeq = resumeReq && resumeReq.last_seq != null && resumeReq.last_seq !== '';
   const lastSeq = hasSeq ? Number(resumeReq.last_seq) : NaN;
-  const canTryResume = !!(wantSid && wantSid === sessionInfo.session_id && wantEpoch && wantEpoch === epoch && Number.isFinite(lastSeq) && lastSeq >= 0);
-  const delta = canTryResume ? historyDelta(lastSeq) : null;
-  if (delta) {
-    sendTo(ws, { ...attachedPayload(), epoch, last_seq: delta.last_seq, resume: true, has_delta: delta.items.length > 0 });
-    if (delta.items.length > 0) {
-      sendTo(ws, { type: 'history_delta', session_id: sessionInfo.session_id, epoch, items: delta.items, last_seq: delta.last_seq });
+  const fpNow = transcriptFpCurrent();
+  // 内容指纹续传（跨服务端重启 / 跨会话切换仍有效）：手机带上次同步到的历史内容指纹回来。
+  const wantFp = resumeReq && typeof resumeReq.resume_fp === 'string' ? resumeReq.resume_fp : '';
+  const canFp = !!(wantSid && wantSid === sessionInfo.session_id && wantFp);
+  let resume = null;
+  if (canFp) {
+    if (wantFp === fpNow) resume = { items: [], last_seq: seq, anchor_seq: seq };                       // 内容没变：不用下发历史
+    else {
+      const at = transcriptFpIndex(wantFp);
+      if (at >= 0) {
+        const items = transcript.slice(at + 1);
+        let bytes = 0, ok = true;
+        for (const e of items) { bytes += (e && e._sz) || 256; if (items.length > INITIAL_HISTORY_EVENTS || bytes > INITIAL_HISTORY_BYTES) { ok = false; break; } }
+        // anchor_seq：命中的那条事件在当前转录里的 seq；手机缓存里的 seq 可能是旧一次转录的编号，增量按它衔接
+        if (ok) resume = { items, last_seq: seq, anchor_seq: (transcript[at] && transcript[at].seq) || 0 };
+      }
+    }
+  }
+  if (!resume) {
+    const canTryResume = !!(wantSid && wantSid === sessionInfo.session_id && wantEpoch && wantEpoch === epoch && Number.isFinite(lastSeq) && lastSeq >= 0);
+    if (canTryResume) resume = historyDelta(lastSeq);
+  }
+  if (resume) {
+    sendTo(ws, { ...attachedPayload(), epoch, last_seq: resume.last_seq, resume: true, has_delta: resume.items.length > 0, fp: fpNow, ...(resume.anchor_seq != null ? { anchor_seq: resume.anchor_seq } : {}) });
+    if (resume.items.length > 0) {
+      sendTo(ws, { type: 'history_delta', session_id: sessionInfo.session_id, epoch, items: resume.items, last_seq: resume.last_seq, fp: fpNow });
     }
     sendTo(ws, activityEvent());
     return;
   }
-  sendTo(ws, { ...attachedPayload(), epoch, last_seq: seq, resume: false });
-  sendTo(ws, { type: 'history', epoch, last_seq: seq, ...historyPage() });
+  sendTo(ws, { ...attachedPayload(), epoch, last_seq: seq, resume: false, fp: fpNow });
+  sendTo(ws, { type: 'history', epoch, last_seq: seq, fp: fpNow, ...historyPage() });
   sendTo(ws, activityEvent());
 }
 function broadcastAttached() {
   const epoch = transcriptEpoch();
-  broadcast({ ...attachedPayload(), epoch, last_seq: seq, resume: false }, { store: false });
-  broadcast({ type: 'history', epoch, last_seq: seq, ...historyPage() }, { store: false });
+  const fpNow = transcriptFpCurrent();
+  broadcast({ ...attachedPayload(), epoch, last_seq: seq, resume: false, fp: fpNow }, { store: false });
+  broadcast({ type: 'history', epoch, last_seq: seq, fp: fpNow, ...historyPage() }, { store: false });
   broadcastActivity();
 }
 
@@ -4324,7 +4412,7 @@ function attachSession(sid, fork, opts = {}, ws = null, resumeReq = null) {
     else if (bi.anchor && srcFile) loadHistoryAtCut(srcFile, bi.anchor);
     childLaunch = { sid, cwd, env: sessionInfo.env, root, name: bi.name || '', model: bi.model || NEW_SESSION_MODEL, effort: sessionInfo.effort, ultracode: !!sessionInfo.ultracode, at: Date.now() };
     pendingAttach = { op: 'attach', prevSid: bi.resumeSid || sid, prevMode: 'child', hideSid: '', sendText: '', sendUuid: '', cutFile: ownFile || srcFile, anchor: bi.anchor || '', startedAt: Date.now(), newSid: sid };
-    broadcastAttached();
+    if (ws) sendAttachedTo(ws, resumeReq); else broadcastAttached();
     if (ownFile) restampBranchTranscript(sid, bi, ownFile); // 旧版本拉起的转录还是隐藏入口标记：续接前先改标，桌面端 30 秒内刷新时就能列出来
     if (ownFile) {
       spawnChild({ resume: sid, cwd, model: bi.model || NEW_SESSION_MODEL, permissionMode: sessionInfo.permission_mode, effort: sessionInfo.effort, root, ultra: !!sessionInfo.ultracode, baseFile: ownFile, baseSid: sid });
@@ -4352,7 +4440,7 @@ function attachSession(sid, fork, opts = {}, ws = null, resumeReq = null) {
     detachCurrent(); resetConversation();
     if (!startMirror(live)) { failAttach('找不到该会话的转录文件'); broadcast(sessionsPayload(), { store: false }); return; }
     log('客户端打开会话（只读镜像）:', live.name || sid);
-    broadcastAttached();
+    if (ws) sendAttachedTo(ws, resumeReq); else broadcastAttached();
     return;
   }
 
@@ -4396,7 +4484,7 @@ function attachSession(sid, fork, opts = {}, ws = null, resumeReq = null) {
   if (fork) { sessionInfo.name = forkName; }
   childLaunch = { sid: childSid, cwd, env: wslEnv, root, name: sessionInfo.name, model: resumeModel, effort: resumeEffort, ultracode: resumeUltra, at: Date.now() };
   rememberBranch(childSid, { kind: fork ? 'fork' : 'resume', cwd, env: wslEnv, root: root.kind === 'wsl' ? { id: root.id, kind: 'wsl', distro: root.distro, user: root.user } : { id: 'win', kind: 'win' }, name: fork ? forkName : sessionInfo.name, model: resumeModel, effort: resumeEffort, ultracode: resumeUltra, permissionMode: sessionInfo.permission_mode, resumeSid: parentNow, fork: !!fork, file: histFile || '', anchor: '', from: fork ? parentNow : undefined });
-  broadcastAttached();
+  if (ws) sendAttachedTo(ws, resumeReq); else broadcastAttached();
   if (fork && (opts.model || opts.effort || typeof opts.ultracode === 'boolean')) {
     const changes = [];
     if (opts.model) changes.push('模型 ' + (displayModelName(resumeModel) || resumeModel));
@@ -4662,6 +4750,69 @@ function requestContextUsage() {
   broadcast(estimateContextUsage());
 }
 
+/**
+ * 附件本体存储：按内容 sha1 命名落盘到 ~/.claude-remote/attachments/<sha1>，
+ * 事件里只带 {id, name, kind, mime} 元信息（base64 不进历史/广播，避免撑爆分页上限）；
+ * 客户端需要看图时发 get_attachment {id} 按需取回。同一张图多次上传/回放共享同一个文件。
+ */
+function attachmentStoreDir() {
+  const dir = path.join(CLAUDE_REMOTE_DIR, 'attachments');
+  try { fs.mkdirSync(dir, { recursive: true }); } catch {}
+  return dir;
+}
+/** 存一份附件（base64），返回内容 id；解码失败 / 空数据返回 ''。 */
+function storeAttachmentData(data) {
+  const raw = String(data || '');
+  if (!raw) return '';
+  let buf; try { buf = Buffer.from(raw, 'base64'); } catch { return ''; }
+  if (!buf.length) return '';
+  const id = crypto.createHash('sha1').update(buf).digest('hex');
+  const file = path.join(attachmentStoreDir(), id);
+  try { if (!fs.existsSync(file)) fs.writeFileSync(file, buf); } catch {}
+  return id;
+}
+/** 按文件头猜图片 mime（附件库只按内容存，不记 mime；客户端拼 data URL 需要它）。 */
+function decodeImageMime(base64) {
+  const head = String(base64 || '').slice(0, 24);
+  if (head.startsWith('/9j/')) return 'image/jpeg';
+  if (head.startsWith('iVBOR')) return 'image/png';
+  if (head.startsWith('R0lGOD')) return 'image/gif';
+  if (head.startsWith('UklGR')) return 'image/webp';
+  return 'application/octet-stream';
+}
+/** 按 id 取回附件 base64；没有这个文件返回 ''。 */
+function loadAttachmentData(id) {
+  if (!/^[0-9a-f]{40}$/i.test(String(id || ''))) return '';
+  try { return fs.readFileSync(path.join(attachmentStoreDir(), String(id).toLowerCase())).toString('base64'); } catch { return ''; }
+}
+/** 附件元信息（给客户端的 user 事件用）：{id, name, kind, mime}。 */
+function attachmentMetaOf(a, idx) {
+  const mime = String(a.mime || '');
+  const isImage = a.kind === 'image' || /^image\//.test(mime);
+  const id = typeof a.id === 'string' && /^[0-9a-f]{40}$/i.test(a.id) ? a.id.toLowerCase() : storeAttachmentData(a.data);
+  return { id, name: String(a.name || '附件').slice(0, 120), kind: isImage ? 'image' : 'file', mime };
+}
+/** 历史回放：从转录里的 image 块 / 附件结构还原附件元信息（把图片本体存进附件库拿 id）。 */
+function attachmentMetaFromBlock(b) {
+  if (!b || typeof b !== 'object') return null;
+  if (b.type === 'image' || b.type === 'document') {
+    const src = b.source || {};
+    const data = typeof src.data === 'string' ? src.data : '';
+    const mime = typeof src.media_type === 'string' && src.media_type ? src.media_type : (b.type === 'image' ? 'image/png' : '');
+    const id = data ? storeAttachmentData(data) : '';
+    return { id, name: typeof b.name === 'string' && b.name ? b.name.slice(0, 120) : (b.type === 'image' ? '图片' : '附件'), kind: b.type === 'image' ? 'image' : 'file', mime };
+  }
+  if (typeof b.attachment === 'object' && b.attachment) {
+    const a = b.attachment; const mime = String(a.mime || '');
+    return { id: typeof a.id === 'string' ? a.id : (typeof a.data === 'string' ? storeAttachmentData(a.data) : ''), name: String(a.name || '附件').slice(0, 120), kind: (a.kind === 'image' || /^image\//.test(mime)) ? 'image' : 'file', mime };
+  }
+  if (typeof b.name === 'string' && (typeof b.data === 'string' || typeof b.id === 'string')) {
+    const mime = String(b.mime || '');
+    return { id: typeof b.id === 'string' ? b.id : storeAttachmentData(b.data), name: b.name.slice(0, 120), kind: (b.kind === 'image' || /^image\//.test(mime)) ? 'image' : 'file', mime };
+  }
+  return null;
+}
+
 /** 附件落盘：返回保存后的路径（WSL 会话写到 WSL 的 /tmp，Windows 会话写到 ~/.claude-remote/uploads）。 */
 function saveAttachment(root, sid, att, idx) {
   const raw = String(att.name || ('附件' + (idx + 1)));
@@ -4789,9 +4940,25 @@ function handleClientMessage(ws, msg) {
       break;
     }
     case 'load_history': {
-      const beforeSeq = Number(msg.before_seq) || 0;
+      const beforeFp = typeof msg.before_fp === 'string' ? msg.before_fp : '';
+      let beforeSeq = Number(msg.before_seq) || 0;
+      let byFp = false;
+      // 内容指纹定位页边界：手机本地缓存的 seq 可能来自旧一次转录编号（服务端重建后 seq 会重排），
+      // 用缓存最早一条事件的 fp 定位当前转录里同一条内容的位置更可靠，定位不到再退回 before_seq。
+      if (beforeFp) {
+        // 取这条内容在转录里最早出现的位置：翻页要的是它之前的更早事件，取最后一次会把这条自己又发回来
+        const at = transcript.findIndex((e) => e && e._f === beforeFp);
+        if (at >= 0) { beforeSeq = (transcript[at] && transcript[at].seq) || 0; byFp = true; }
+      }
       const limit = Math.max(20, Math.min(500, Number(msg.limit) || INITIAL_HISTORY_EVENTS));
-      sendTo(ws, { type: 'history_more', session_id: sessionInfo.session_id, ...historyPage({ beforeSeq, limit }) });
+      sendTo(ws, { type: 'history_more', session_id: sessionInfo.session_id, ...historyPage({ beforeSeq, limit }), ...(byFp ? { by_fp: true } : {}) });
+      break;
+    }
+    case 'get_attachment': {
+      const id = String(msg.id || msg.attachment_id || '');
+      const data = loadAttachmentData(id);
+      const mime = decodeImageMime(data);
+      sendTo(ws, { type: 'attachment_data', id, data, ok: !!data, mime, ...(msg.request_id ? { request_id: String(msg.request_id) } : {}) });
       break;
     }
     case 'new_session':
@@ -4815,7 +4982,7 @@ function handleClientMessage(ws, msg) {
         sendTo(ws, { type: 'notice', text: '真同步模式下斜杠命令不会在原会话执行（管道注入会被当成普通文本）；请在桌面端输入，或点「续接副本」后在手机使用 / 命令' });
         return;
       }
-      const attMeta = attachments.map((a) => ({ name: String(a.name || '附件').slice(0, 120), kind: a.kind === 'image' || /^image\//.test(String(a.mime || '')) ? 'image' : 'file' }));
+      const attMeta = attachments.map((a, i) => attachmentMetaOf(a, i));
       if (attachMode === 'live') {
         if (!mirror || !mirror.token) { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); return; }
         try { desktopCache.at = 0; } catch {}

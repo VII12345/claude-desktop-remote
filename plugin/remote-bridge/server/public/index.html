@@ -416,6 +416,8 @@ try {
     box-shadow: var(--shadow-md); transition: opacity .18s, transform .18s, background .12s;
   }
   #scrollDownBtn:hover { background: var(--surface2); }
+  #scrollDownBtn.has-new { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+  #scrollDownBtn.has-new:hover { opacity: .92; }
   #scrollDownBtn svg { width: 14px; height: 14px; }
 
   /* 用户消息 */
@@ -426,6 +428,11 @@ try {
     background: var(--surface1); border: 1px solid var(--border); border-radius: 9px; padding: 4px 9px;
   }
   .urow .att svg { width: 13px; height: 13px; color: var(--accent-bright); }
+  .urow .attimg { display: flex; flex-direction: column; align-items: center; gap: 3px; }
+  .urow .attimg img { width: 92px; height: 92px; object-fit: cover; border-radius: 10px; cursor: pointer; background: var(--surface2); border: 1px solid var(--border); }
+  .urow .attimg img.attimg-wait { opacity: .55; }
+  .urow .attimg img.attimg-fail { opacity: .3; }
+  .urow .attimg-name { font-size: 11px; color: var(--muted); max-width: 92px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .urow .bubble {
     background: var(--bubble-bg); border: 1px solid var(--bubble-border); color: var(--fg);
     border-radius: 18px; border-top-right-radius: 5px; padding: 10px 15px; max-width: 84%;
@@ -504,12 +511,29 @@ try {
   .arow a, .sc-msg .a a { color: var(--accent-bright); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--accent-soft); transition: text-decoration-color .15s; }
   .arow a:hover, .sc-msg .a a:hover { text-decoration-color: var(--accent-bright); }
   .arow .mdlink, .sc-msg .a .mdlink { color: var(--accent-bright); border-bottom: 1px dashed var(--accent); cursor: help; }
-  .table-wrap { margin: 10px 0; overflow-x: auto; border: 1px solid var(--border); border-radius: 11px; background: var(--surface1); }
+  .table-wrap { margin: 10px 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface1); overflow: hidden; }
+  .table-bar { display: flex; align-items: center; gap: 6px; padding: 6px 10px; background: var(--surface2); border-bottom: 1px solid var(--border); font-size: 11.5px; color: var(--muted); }
+  .table-bar .tmeta { flex: 1; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .table-seg { display: inline-flex; align-items: center; padding: 2px; border-radius: 999px; background: var(--surface0); border: 1px solid var(--border); }
+  .table-seg button { border: none; background: transparent; color: var(--muted); font-size: 11px; font-weight: 500; padding: 3px 9px; border-radius: 999px; cursor: pointer; transition: background .15s, color .15s; }
+  .table-seg button.on { background: var(--accent); color: var(--accent-ink); }
+  .table-copy { border: none; background: transparent; color: var(--muted); font-size: 11px; padding: 4px 8px; border-radius: 999px; cursor: pointer; }
+  .table-copy:hover { background: var(--hover); color: var(--fg); }
+  .table-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
   .arow table, .sc-msg .a table { border-collapse: collapse; width: 100%; font-size: 13px; }
-  .arow th, .arow td, .sc-msg .a th, .sc-msg .a td { border-bottom: 1px solid var(--border); padding: 8px 12px; text-align: left; }
+  .arow th, .arow td, .sc-msg .a th, .sc-msg .a td { border-bottom: 1px solid var(--border); padding: 8px 12px; text-align: left; vertical-align: top; }
   .arow tr:last-child td, .sc-msg .a tr:last-child td { border-bottom: none; }
   .arow th, .sc-msg .a th { background: var(--surface2); font-weight: 600; color: var(--fg); white-space: nowrap; }
+  .arow tbody tr:nth-child(even), .sc-msg .a tbody tr:nth-child(even) { background: rgba(128,128,128,.04); }
   .arow tbody tr:hover, .sc-msg .a tbody tr:hover { background: var(--hover); }
+  .table-wrap.is-vertical .table-scroll { overflow-x: visible; padding: 10px; }
+  .table-wrap.is-vertical thead { display: none; }
+  .table-wrap.is-vertical table, .table-wrap.is-vertical tbody { display: block; width: 100%; }
+  .table-wrap.is-vertical tbody tr { display: block; background: var(--surface0); border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px; margin-bottom: 8px; }
+  .table-wrap.is-vertical tbody tr:last-child { margin-bottom: 0; }
+  .table-wrap.is-vertical tbody td { display: flex; align-items: flex-start; gap: 10px; padding: 5px 0; border-bottom: 1px solid var(--border); text-align: left !important; word-break: break-word; }
+  .table-wrap.is-vertical tbody td:last-child { border-bottom: none; }
+  .table-wrap.is-vertical tbody td::before { content: attr(data-label); flex: 0 0 88px; max-width: 112px; color: var(--muted); font-size: 12px; font-weight: 500; line-height: 1.5; }
   .chk { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px; border-radius: 4px; border: 1.5px solid var(--extra); margin-right: 6px; vertical-align: -2px; font-size: 10px; line-height: 1; }
   .chk.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
 
@@ -1253,6 +1277,10 @@ let attachments = [];
 let sideHistory = [], sideBusy = false, sideSeq = 0, sideFresh = false;
 let listFilter = '', drawerFilter = '';
 const perms = new Map();
+/* 历史气泡里的图片附件：事件只带 {id, name, kind, mime}，位图按 id 向后端取一次后缓存（data: URL）。 */
+const attCache = new Map();      // id -> dataURL
+const attWaiters = new Map();    // id -> [el, ...]
+const attPending = new Set();    // 已发出 get_attachment 的 id
 const collapsed = { list: new Set(), drawer: new Set() };
 const drawerExpanded = new Set();
 let showArchived = false;
@@ -1330,14 +1358,36 @@ function mdToHtml(src) {
     }
     if (t.includes('|') && i + 1 < lines.length && /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$/.test(lines[i + 1])) {
       flushPara(); flushList();
-      const head = mdCells(lines[i]); i += 2;
-      let html = '<div class="table-wrap"><table><thead><tr>' + head.map(c => `<th>${mdInline(c)}</th>`).join('') + '</tr></thead><tbody>';
+      const rawTbl = [lines[i], lines[i + 1]];
+      const head = mdCells(lines[i]);
+      const seps = mdCells(lines[i + 1]);
+      const rows = [];
+      i += 2;
       while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
-        const cells = mdCells(lines[i]);
-        html += '<tr>' + cells.map(c => `<td>${mdInline(c)}</td>`).join('') + '</tr>';
+        rawTbl.push(lines[i]);
+        rows.push(mdCells(lines[i]));
         i++;
       }
-      out.push(html + '</tbody></table></div>');
+      const cols = Math.max(head.length, seps.length, ...rows.map(r => r.length), 1);
+      const aligns = Array.from({ length: cols }, (_, ci) => {
+        const s = (seps[ci] || '').trim();
+        return s.startsWith(':') && s.endsWith(':') ? 'center' : (s.endsWith(':') ? 'right' : 'left');
+      });
+      const defVert = window.innerWidth <= 640 && cols >= 4;
+      const rawAttr = esc(rawTbl.join('\n')).replace(/\n/g, '&#10;');
+      let html = `<div class="table-wrap${defVert ? ' is-vertical' : ''}" data-raw="${rawAttr}">` +
+        `<div class="table-bar"><span class="tmeta">表格 · ${cols}列×${rows.length}行</span>` +
+        `<span class="table-seg"><button type="button" data-tmode="h" class="${defVert ? '' : 'on'}">横版</button><button type="button" data-tmode="v" class="${defVert ? 'on' : ''}">竖版</button></span>` +
+        `<button type="button" class="table-copy" data-tcopy="1">复制</button></div><div class="table-scroll"><table><thead><tr>` +
+        Array.from({ length: cols }, (_, ci) => `<th style="text-align:${aligns[ci]}">${mdInline(head[ci] || '')}</th>`).join('') +
+        '</tr></thead><tbody>';
+      for (const r of rows) {
+        html += '<tr>' + Array.from({ length: cols }, (_, ci) => {
+          const lbl = esc((head[ci] || ('列 ' + (ci + 1))).replace(/[*_`~]/g, ''));
+          return `<td data-label="${lbl}" style="text-align:${aligns[ci]}">${mdInline(r[ci] || '')}</td>`;
+        }).join('') + '</tr>';
+      }
+      out.push(html + '</tbody></table></div></div>');
       continue;
     }
     const um = raw.match(/^(\s*)[-*+]\s+(.*)$/);
@@ -1473,20 +1523,54 @@ function updateActivity(ev) {
 }
 
 let nearBottom = true;
+let hasNewBelow = false;
 function updateScrollBtn() {
   const m = $('#msgs'), btn = $('#scrollDownBtn'); if (!m || !btn) return;
-  nearBottom = (m.scrollHeight - m.scrollTop - m.clientHeight) < 90;
+  nearBottom = (m.scrollHeight - m.scrollTop - m.clientHeight) < 60;
+  if (nearBottom) hasNewBelow = false;
   btn.classList.toggle('hidden', nearBottom);
+  btn.classList.toggle('has-new', !nearBottom && hasNewBelow);
+  const sp = btn.querySelector('span');
+  if (sp) sp.textContent = (!nearBottom && hasNewBelow) ? '有新消息' : '回到底部';
 }
 let msgTarget = null;
 function scroll(force) {
   if (msgTarget) return;
   const m = $('#msgs'); if (!m) return;
-  if (force || nearBottom) { m.scrollTop = m.scrollHeight; nearBottom = true; $('#scrollDownBtn').classList.add('hidden'); }
-  else updateScrollBtn();
+  // 用户本来就在底部 → 继续自动跟随；不在底部 → 不抢滚动，亮「有新消息」按钮
+  if (force || nearBottom) {
+    m.scrollTop = m.scrollHeight;
+    nearBottom = true;
+    hasNewBelow = false;
+    updateScrollBtn();
+  } else {
+    hasNewBelow = true;
+    updateScrollBtn();
+  }
 }
 $('#msgs').addEventListener('scroll', updateScrollBtn, { passive: true });
 $('#scrollDownBtn').onclick = () => scroll(true);
+document.addEventListener('click', (e) => {
+  const modeBtn = e.target.closest && e.target.closest('.table-seg button[data-tmode]');
+  if (modeBtn) {
+    const wrap = modeBtn.closest('.table-wrap'); if (!wrap) return;
+    const isV = modeBtn.dataset.tmode === 'v';
+    wrap.classList.toggle('is-vertical', isV);
+    wrap.querySelectorAll('.table-seg button').forEach(b => b.classList.toggle('on', b === modeBtn));
+    return;
+  }
+  const copyBtn = e.target.closest && e.target.closest('.table-copy[data-tcopy]');
+  if (copyBtn) {
+    const wrap = copyBtn.closest('.table-wrap'); if (!wrap) return;
+    const raw = wrap.getAttribute('data-raw') || '';
+    if (navigator.clipboard && raw) {
+      navigator.clipboard.writeText(raw).then(() => {
+        const old = copyBtn.textContent; copyBtn.textContent = '已复制';
+        setTimeout(() => { copyBtn.textContent = old; }, 1200);
+      }).catch(() => {});
+    }
+  }
+});
 
 function add(el) { (msgTarget || $('#msgs')).appendChild(el); scroll(); return el; }
 function setWebLoadMore(hasMore, beforeSeq, remaining) {
@@ -2327,6 +2411,45 @@ window.addEventListener('paste', e => {
   const items = e.clipboardData && e.clipboardData.files; if (items && items.length) { addFiles(items); }
 });
 
+/* ==================== 气泡图片附件：取图 / 大图查看 ==================== */
+function onAttachmentData(ev) {
+  const id = ev.id || '';
+  if (!id) return;
+  attPending.delete(id);
+  const waiters = attWaiters.get(id) || [];
+  attWaiters.delete(id);
+  if (!ev.ok || !ev.data) { for (const im of waiters) im.classList.add('attimg-fail'); return; }
+  const mime = (ev.mime || 'image/jpeg');
+  const url = `data:${mime};base64,${ev.data}`;
+  if (attCache.size >= 60) { const k = attCache.keys().next().value; if (k) attCache.delete(k); }
+  attCache.set(id, url);
+  for (const im of waiters) {
+    const nm = im.getAttribute('alt') || '图片';
+    im.classList.remove('attimg-wait');
+    im.src = url; im.onclick = () => openImageViewer(url, nm);
+  }
+  if (pendingViewerId === id) { const nm = pendingViewerName || '图片'; pendingViewerId = ''; pendingViewerName = ''; openImageViewer(url, nm); }
+}
+let pendingViewerId = '', pendingViewerName = '';
+function openAttImage(id, name) {
+  const url = attCache.get(id);
+  if (url) { openImageViewer(url, name); return; }
+  pendingViewerId = id; pendingViewerName = name;
+  if (!attPending.has(id)) { attPending.add(id); sendObj({ type: 'get_attachment', id }); }
+}
+function openImageViewer(url, name) {
+  const w = overlay('imgWrap')(null, '');
+  w.className = 'imgview'; w.style.cssText = 'position:fixed;inset:0;z-index:70;background:rgba(0,0,0,.92);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:16px';
+  const head = el('div'); head.style.cssText = 'display:flex;align-items:center;gap:10px;color:#fff;font-size:13px;max-width:100%';
+  const nm = el('span'); nm.textContent = name || '图片'; nm.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap';
+  const x = el('button'); x.type = 'button'; x.textContent = '关闭'; x.style.cssText = 'background:rgba(255,255,255,.16);color:#fff;border:none;border-radius:8px;padding:5px 12px;cursor:pointer';
+  x.onclick = () => w.remove();
+  head.appendChild(nm); head.appendChild(x);
+  const img = el('img'); img.src = url; img.style.cssText = 'max-width:100%;max-height:78vh;object-fit:contain;border-radius:8px';
+  w.appendChild(head); w.appendChild(img);
+  w.addEventListener('mousedown', e => { if (e.target === w) w.remove(); });
+}
+
 /* ==================== 权限卡片 ==================== */
 function renderPerm(ev) {
   if (perms.has(ev.request_id)) return;
@@ -2725,7 +2848,26 @@ function render(ev, replay) {
       }
       if ((ev.attachments || []).length) {
         const atts = el('div', 'atts');
-        for (const a of ev.attachments) { const c = el('span', 'att'); c.innerHTML = ic(a.kind === 'image' ? 'image' : 'file') + `<span>${esc(a.name)}</span>`; atts.appendChild(c); }
+        for (const a of ev.attachments) {
+          if (a.kind === 'image' && a.id) {
+            const c = el('div', 'attimg');
+            const im = el('img'); im.alt = a.name || '图片'; im.title = a.name || '图片';
+            const url = attCache.get(a.id);
+            if (url) { im.src = url; im.onclick = () => openImageViewer(url, a.name || '图片'); }
+            else {
+              im.classList.add('attimg-wait');
+              im.onclick = () => openAttImage(a.id, a.name || '图片');
+              if (!attWaiters.has(a.id)) attWaiters.set(a.id, []);
+              attWaiters.get(a.id).push(im);
+              if (!attPending.has(a.id)) { attPending.add(a.id); sendObj({ type: 'get_attachment', id: a.id }); }
+            }
+            const lbl = el('span', 'attimg-name'); lbl.textContent = a.name || '图片';
+            c.appendChild(im); c.appendChild(lbl);
+            atts.appendChild(c);
+          } else {
+            const c = el('span', 'att'); c.innerHTML = ic(a.kind === 'image' ? 'image' : 'file') + `<span>${esc(a.name)}</span>`; atts.appendChild(c);
+          }
+        }
         row.appendChild(atts);
       }
       if (ev.text) row.appendChild(el('div', 'bubble', ev.text));
@@ -2827,6 +2969,7 @@ function render(ev, replay) {
     case 'bg_tasks': applyBgTasks(ev); break;
     case 'attach_failed': setChatLoading(false); break;
     case 'notice': sys(ev.text); break;
+    case 'attachment_data': onAttachmentData(ev); break;
     case 'auth_failed':
       manualClose = true; clearTimeout(reconnTimer);
       $('#reconnBar').classList.add('hidden');
