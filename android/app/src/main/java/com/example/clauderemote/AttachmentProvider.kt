@@ -19,15 +19,28 @@ class AttachmentProvider : ContentProvider() {
         const val AUTHORITY = "com.example.clauderemote.files"
         fun cameraDir(ctx: Context): File = File(ctx.cacheDir, "camera").apply { mkdirs() }
         fun uriFor(name: String): Uri = Uri.parse("content://$AUTHORITY/$name")
-        private fun safeName(uri: Uri): String = uri.lastPathSegment?.replace("/", "_")?.replace("..", "_") ?: "photo.jpg"
+        private fun safeName(uri: Uri): String {
+            val raw = uri.lastPathSegment?.replace("/", "_")?.replace("\\", "_")?.replace("..", "_")?.trim() ?: ""
+            return if (raw.isEmpty() || raw == "." || raw == "..") "photo.jpg" else raw
+        }
     }
 
     override fun onCreate(): Boolean = true
 
-    private fun fileFor(uri: Uri): File = File(cameraDir(context!!), safeName(uri))
+    private fun fileFor(uri: Uri): File {
+        val dir = cameraDir(context!!)
+        val candidate = File(dir, safeName(uri))
+        val baseCanon = dir.canonicalPath
+        val targetCanon = candidate.canonicalPath
+        val prefix = if (baseCanon.endsWith(File.separator)) baseCanon else baseCanon + File.separator
+        if (!targetCanon.startsWith(prefix)) throw SecurityException("Invalid attachment path")
+        return candidate
+    }
 
-    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
-        ParcelFileDescriptor.open(fileFor(uri), ParcelFileDescriptor.parseMode(mode))
+    override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
+        if (mode !in setOf("r", "w", "wt", "rw", "rwt")) throw SecurityException("Unsupported mode: $mode")
+        return ParcelFileDescriptor.open(fileFor(uri), ParcelFileDescriptor.parseMode(mode))
+    }
 
     override fun query(uri: Uri, projection: Array<out String>?, selection: String?, selectionArgs: Array<out String>?, sortOrder: String?): Cursor {
         val f = fileFor(uri)

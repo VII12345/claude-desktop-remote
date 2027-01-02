@@ -16,7 +16,8 @@ class FlowLayout @JvmOverloads constructor(context: Context, attrs: AttributeSet
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val widthSize = MeasureSpec.getSize(widthMeasureSpec)
         val widthMode = MeasureSpec.getMode(widthMeasureSpec)
-        val avail = if (widthMode == MeasureSpec.UNSPECIFIED) Int.MAX_VALUE else widthSize
+        val hPad = paddingLeft + paddingRight
+        val avail = if (widthMode == MeasureSpec.UNSPECIFIED) Int.MAX_VALUE else (widthSize - hPad).coerceAtLeast(0)
         var rowW = 0
         var rowH = 0
         var totalH = 0
@@ -40,10 +41,11 @@ class FlowLayout @JvmOverloads constructor(context: Context, attrs: AttributeSet
         }
         maxW = maxOf(maxW, rowW)
         totalH += rowH
+        val desiredW = maxW + hPad
         val w = when (widthMode) {
             MeasureSpec.EXACTLY -> widthSize
-            MeasureSpec.AT_MOST -> minOf(avail, if (maxW > avail) avail else maxW)
-            else -> maxW
+            MeasureSpec.AT_MOST -> minOf(widthSize, desiredW)
+            else -> desiredW
         }
         setMeasuredDimension(w, totalH + paddingTop + paddingBottom)
     }

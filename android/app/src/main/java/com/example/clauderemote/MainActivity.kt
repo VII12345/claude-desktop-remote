@@ -54,6 +54,7 @@ class MainActivity : Activity() {
 
     private val main = Handler(Looper.getMainLooper())
     private val wsExec = java.util.concurrent.Executors.newSingleThreadExecutor()
+    private val ioExec = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val http = OkHttpClient.Builder()
         .pingInterval(20, TimeUnit.SECONDS)
         .connectTimeout(8, TimeUnit.SECONDS)
@@ -173,9 +174,10 @@ class MainActivity : Activity() {
     private var pendingCamUri: android.net.Uri? = null
     private var pendingCamName: String = ""
 
-    // 历史气泡里的图片附件：事件只带 {id, name, kind, mime}，位图按 id 向后端取一次后缓存；
-    // 同一张图在多个气泡引用（回放/重进）时共用一份解码结果。
-    private val attBitmapCache = LinkedHashMap<String, android.graphics.Bitmap>()
+    // 历史气泡里的图片附件：事件只带 {id, name, kind, mime}，位图按 id 向后端取一次后缓存（真正 LRU，按总字节数 32MB 上限淘汰）。
+    private val attBitmapCache = LinkedHashMap<String, android.graphics.Bitmap>(32, 0.75f, true)
+    private var attBitmapCacheBytes = 0L
+    private val ATT_CACHE_MAX_BYTES = 32L * 1024L * 1024L
     private val attImageViews = HashMap<String, MutableList<Pair<ImageView, View>>>()
     private val attRequested = HashSet<String>()
     private var pendingAttViewerId = ""
@@ -316,6 +318,7 @@ class MainActivity : Activity() {
     private var textBubble: LinearLayout? = null
     private val textRaw = StringBuilder()   // 正文原始 Markdown（渲染成块级视图之前的文本）
     private var textLastRender = 0L
+    private var thinkLastRender = 0L
     private var thinkText: TextView? = null
     private var thinkRow: LinearLayout? = null
     private var lastToolId: String = ""
@@ -642,16 +645,27 @@ class MainActivity : Activity() {
         ensureNotificationChannel()
         requestNotificationPermissionIfNeeded()
         val prefs = getSharedPreferences("conn", Context.MODE_PRIVATE)
-        urlEdit.setText(prefs.getString("url", ""))
-        tokenEdit.setText(prefs.getString("token", ""))
+        urlEdit.setText(savedInstanceState?.getString("url") ?: prefs.getString("url", ""))
+        tokenEdit.setText(savedInstanceState?.getString("token") ?: prefs.getString("token", ""))
+        if (savedInstanceState != null) {
+            val savedSid = savedInstanceState.getString("activeSid").orEmpty()
+            if (savedSid.isNotEmpty() && pendingOpenSid.isEmpty()) pendingOpenSid = savedSid
+        }
         renderLoginHosts()
         handleNotificationIntent(intent)
-        // 启动时默认停在连接页以便选择已保存主机；仅当点击通知直达会话，或在设置中开启「启动时自动连接」时自动连接
+        // 启动时默认停在连接页以便选择已保存主机；点击通知直达、重建恢复或开启「启动时自动连接」时自动连接
         if (urlEdit.text.isNotEmpty() && tokenEdit.text.isNotEmpty() && intent?.getBooleanExtra("stay_list", false) != true) {
-            if (savedInstanceState == null && !wantConnected) {
-                if (pendingOpenSid.isNotEmpty() || (autoConnect && prefs.getBoolean("last_ok", false))) startConnect()
+            if (!wantConnected && (pendingOpenSid.isNotEmpty() || (autoConnect && prefs.getBoolean("last_ok", false)))) {
+                startConnect()
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        if (::urlEdit.isInitialized) outState.putString("url", urlEdit.text.toString())
+        if (::tokenEdit.isInitialized) outState.putString("token", tokenEdit.text.toString())
+        if (activeSid.isNotEmpty()) outState.putString("activeSid", activeSid)
     }
 
     override fun onResume() {
@@ -751,6 +765,14 @@ class MainActivity : Activity() {
         rebuildUi(keepScreen = true)
     }
 
+    private fun clearTransientViewMaps() {
+        attImageViews.clear()
+        attRequested.clear()
+        sideChatAnswerViews.clear()
+        pendingAttViewerId = ""
+        pendingAttViewerName = ""
+    }
+
     /** 切换主题/旋转屏幕后原地重建界面：保留连接与当前会话（聊天页会重新向服务端要一次 attached/history）。 */
     private fun rebuildUi(keepScreen: Boolean = false) {
         val prevScreen = screen
@@ -760,6 +782,7 @@ class MainActivity : Activity() {
         computeSizes()
         applyPalette(Prefs.settings(this).getString(Prefs.THEME, ThemePalette.GOOGLE_DARK.id) ?: ThemePalette.GOOGLE_DARK.id)
         stopActivityAnim(); stopDotAnim()
+        clearTransientViewMaps()
         setContentView(buildUi())
         applySystemBars()
         urlEdit.setText(url)
@@ -780,12 +803,25 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        activityOn = false
+        taskTickOn = false
+        main.removeCallbacks(activityTick)
+        main.removeCallbacks(taskTick)
+        cacheSaveRunnable?.let { main.removeCallbacks(it) }
+        cacheSaveRunnable = null
+        saveCacheNow()
+        try { planPulse?.cancel() } catch (_: Exception) {}
+        planPulse = null
         stopActivityAnim(); stopDotAnim()
+        clearTransientViewMaps()
         wantConnected = false
         reconnectRunnable?.let { main.removeCallbacks(it) }
         reconnectRunnable = null
         ws?.close(1000, "bye")
         wsExec.shutdownNow()
+        ioExec.shutdown()
+        try { http.dispatcher.executorService.shutdown() } catch (_: Exception) {}
+        try { http.connectionPool.evictAll() } catch (_: Exception) {}
         super.onDestroy()
     }
 
@@ -1083,7 +1119,7 @@ class MainActivity : Activity() {
 
         urlEdit = editField("ws://192.168.x.x:8787/ws")
         card.addView(urlEdit, lp(width = -1))
-        tokenEdit = editField("访问令牌（服务端启动时打印）", numeric = true)
+        tokenEdit = editField("访问令牌（见 ~/.claude-remote/config.json）", numeric = false)
         card.addView(tokenEdit, lp(top = 12, width = -1))
 
         connectBtn = text("连接到主机", 15f, onAccent(), medium = true).apply {
@@ -2251,45 +2287,107 @@ class MainActivity : Activity() {
         } catch (e: Exception) { addSystem("读取附件失败: " + e.message, true) }
     }
 
-    /** 从 content:// 读附件：图片缩放压缩成 JPEG（≤1568px）再 base64；文件原样（≤8MB）。 */
-    private fun addAttachmentFromUri(uri: android.net.Uri, fallbackName: String?, fallbackMime: String?, kindHint: String) {
-        val cr = contentResolver
-        var name = fallbackName ?: uri.lastPathSegment?.substringAfterLast('/') ?: "附件"
-        var mime = fallbackMime ?: cr.getType(uri) ?: ""
-        try {
-            cr.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE), null, null, null)?.use { c ->
-                if (c.moveToFirst()) { val n = c.getString(0); if (!n.isNullOrEmpty()) name = n }
-            }
-        } catch (e: Exception) {}
-        val isImage = kindHint == "image" || mime.startsWith("image/")
-        val bytes: ByteArray
-        if (isImage) {
-            val bmp = try { cr.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it) } } catch (e: Exception) { null }
-            if (bmp != null) {
-                val maxDim = 1568
-                val scale = minOf(1f, maxDim.toFloat() / maxOf(bmp.width, bmp.height))
-                val outBmp = if (scale < 1f) android.graphics.Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true) else bmp
-                val bos = java.io.ByteArrayOutputStream()
-                outBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 84, bos)
-                bytes = bos.toByteArray()
-                if (mime.isEmpty() || !mime.startsWith("image/")) mime = "image/jpeg"
-                if (mime == "image/png" || mime == "image/webp" || mime == "image/gif") mime = "image/jpeg"
-                if (!name.contains('.')) name += ".jpg"
-                addAttachment("image", name, "image/jpeg", bytes)
-                return
-            }
-            addSystem("无法解码图片", true); return
+    private fun decodeSampledBitmap(uri: android.net.Uri, maxDim: Int): android.graphics.Bitmap? {
+        val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, opts) }
+        val w = opts.outWidth; val h = opts.outHeight
+        if (w <= 0 || h <= 0) return null
+        var sample = 1
+        while ((w / sample) > maxDim * 2 || (h / sample) > maxDim * 2) sample *= 2
+        val decOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        return contentResolver.openInputStream(uri)?.use { android.graphics.BitmapFactory.decodeStream(it, null, decOpts) }
+    }
+
+    private fun decodeSampledBytes(bytes: ByteArray, maxDim: Int): android.graphics.Bitmap? {
+        val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        val w = opts.outWidth; val h = opts.outHeight
+        if (w <= 0 || h <= 0) return null
+        var sample = 1
+        while ((w / sample) > maxDim * 2 || (h / sample) > maxDim * 2) sample *= 2
+        val decOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        return android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decOpts)
+    }
+
+    private fun readStreamUpTo(ins: java.io.InputStream, maxBytes: Int): ByteArray? {
+        val bos = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(16384)
+        var total = 0
+        while (true) {
+            val n = ins.read(buf)
+            if (n < 0) break
+            total += n
+            if (total > maxBytes) return null
+            bos.write(buf, 0, n)
         }
-        val raw = cr.openInputStream(uri)?.use { it.readBytes() } ?: return
-        if (raw.size > 8 * 1024 * 1024) { addSystem("文件太大（>8MB），请选择更小的文件", true); return }
-        addAttachment(if (mime.startsWith("image/")) "image" else "file", name, mime.ifEmpty { "application/octet-stream" }, raw)
+        return bos.toByteArray()
+    }
+
+    /** 从 content:// 异步读附件（不阻塞主线程、不 OOM）：图片按采样率解码并压缩成 JPEG（≤1568px）；文件流式限额（≤8MB）。 */
+    private fun addAttachmentFromUri(uri: android.net.Uri, fallbackName: String?, fallbackMime: String?, kindHint: String) {
+        ioExec.execute {
+            try {
+                val cr = contentResolver
+                var name = fallbackName ?: uri.lastPathSegment?.substringAfterLast('/') ?: "附件"
+                var mime = fallbackMime ?: cr.getType(uri) ?: ""
+                var reportedSize = -1L
+                try {
+                    cr.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val n = c.getString(0); if (!n.isNullOrEmpty()) name = n
+                            if (!c.isNull(1)) reportedSize = c.getLong(1)
+                        }
+                    }
+                } catch (_: Exception) {}
+                val isImage = kindHint == "image" || mime.startsWith("image/")
+                if (isImage) {
+                    val bmp = try { decodeSampledBitmap(uri, 1568) } catch (_: Throwable) { null }
+                    if (bmp != null) {
+                        val maxDim = 1568
+                        val scale = minOf(1f, maxDim.toFloat() / maxOf(bmp.width, bmp.height))
+                        val outBmp = if (scale < 1f) android.graphics.Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true) else bmp
+                        val bos = java.io.ByteArrayOutputStream()
+                        outBmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 84, bos)
+                        if (outBmp !== bmp) bmp.recycle()
+                        outBmp.recycle()
+                        val bytes = bos.toByteArray()
+                        val finalName = if (!name.contains('.')) "$name.jpg" else name
+                        val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                        main.post { if (!isFinishing && !isDestroyed) addAttachmentEncoded("image", finalName, "image/jpeg", b64) }
+                        return@execute
+                    }
+                    main.post { if (!isFinishing && !isDestroyed) addSystem("无法解码图片", true) }
+                    return@execute
+                }
+                if (reportedSize > 8L * 1024L * 1024L) {
+                    main.post { if (!isFinishing && !isDestroyed) addSystem("文件太大（>8MB），请选择更小的文件", true) }
+                    return@execute
+                }
+                val raw = cr.openInputStream(uri)?.use { readStreamUpTo(it, 8 * 1024 * 1024) }
+                if (raw == null) {
+                    main.post { if (!isFinishing && !isDestroyed) addSystem("文件太大（>8MB）或无法读取", true) }
+                    return@execute
+                }
+                val b64 = android.util.Base64.encodeToString(raw, android.util.Base64.NO_WRAP)
+                val finalKind = if (mime.startsWith("image/")) "image" else "file"
+                val finalMime = mime.ifEmpty { "application/octet-stream" }
+                main.post { if (!isFinishing && !isDestroyed) addAttachmentEncoded(finalKind, name, finalMime, b64) }
+            } catch (t: Throwable) {
+                main.post { if (!isFinishing && !isDestroyed) addSystem("读取附件失败: ${t.message ?: t.javaClass.simpleName}", true) }
+            }
+        }
+    }
+
+    private fun addAttachmentEncoded(kind: String, name: String, mime: String, b64: String) {
+        if (attachments.size >= 8) { addSystem("一次最多 8 个附件", true); return }
+        attachments.add(JSONObject().put("kind", kind).put("name", name).put("mime", mime).put("data", b64))
+        renderAttachments()
     }
 
     private fun addAttachment(kind: String, name: String, mime: String, bytes: ByteArray) {
         if (attachments.size >= 8) { addSystem("一次最多 8 个附件", true); return }
         val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
-        attachments.add(JSONObject().put("kind", kind).put("name", name).put("mime", mime).put("data", b64))
-        renderAttachments()
+        addAttachmentEncoded(kind, name, mime, b64)
     }
 
     // ---------------------------------------------------------------- 气泡里的图片附件：缩略图 / 按需取图 / 大图查看
@@ -2306,51 +2404,62 @@ class MainActivity : Activity() {
         if (attRequested.add(id)) send(JSONObject().put("type", "get_attachment").put("id", id))
     }
 
-    /** 收到后端 attachment_data：解码位图、填进所有等待中的 ImageView，并给非缩略图宿主接上「点开看大图」。 */
+    /** 收到后端 attachment_data：后台线程采样解码，主线程填进等待中的 ImageView，避免主线程卡顿与 OOM。 */
     private fun onAttachmentData(ev: JSONObject) {
         val id = ev.optString("id", "")
         val data = ev.optString("data", "")
         if (id.isEmpty()) return
         if (!ev.optBoolean("ok", false) || data.isEmpty()) {
             attImageViews.remove(id)?.forEach { (iv, _) -> iv.setImageResource(R.drawable.ic_image) }
-            attRequested.remove(id) // 取图失败：下次点击还能重试
+            attRequested.remove(id)
             if (id == pendingAttViewerId) {
                 pendingAttViewerId = ""; pendingAttViewerName = ""
                 addSystem("取回图片失败：服务端没有这张图的数据", true)
             }
             return
         }
-        val bytes = try { android.util.Base64.decode(data, android.util.Base64.DEFAULT) } catch (_: Exception) { ByteArray(0) }
-        val bmp = if (bytes.isNotEmpty()) android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size) else null
-        if (bmp == null) {
-            attImageViews.remove(id)?.forEach { (iv, _) -> iv.setImageResource(R.drawable.ic_image) }
-            attRequested.remove(id)
-            return
-        }
-        putAttBitmap(id, bmp)
-        attImageViews.remove(id)?.forEach { (iv, host) ->
-            iv.clearColorFilter()
-            iv.setImageBitmap(bmp)
-            if (host != iv) { // 宿主不是缩略图本身（大图预取）：点宿主也能打开大图
-                val nm = host.tag as? String ?: "图片"
-                host.isClickable = true; host.isFocusable = true
-                host.setOnClickListener { showImageViewer(bmp, nm) }
+        ioExec.execute {
+            val bmp = try {
+                val bytes = android.util.Base64.decode(data, android.util.Base64.DEFAULT)
+                if (bytes.isNotEmpty()) decodeSampledBytes(bytes, 1600) else null
+            } catch (_: Throwable) { null }
+            main.post {
+                if (isFinishing || isDestroyed) return@post
+                if (bmp == null) {
+                    attImageViews.remove(id)?.forEach { (iv, _) -> iv.setImageResource(R.drawable.ic_image) }
+                    attRequested.remove(id)
+                    return@post
+                }
+                putAttBitmap(id, bmp)
+                attImageViews.remove(id)?.forEach { (iv, host) ->
+                    iv.clearColorFilter()
+                    iv.setImageBitmap(bmp)
+                    if (host != iv) {
+                        val nm = host.tag as? String ?: "图片"
+                        host.isClickable = true; host.isFocusable = true
+                        host.setOnClickListener { showImageViewer(bmp, nm) }
+                    }
+                }
+                if (id == pendingAttViewerId) {
+                    val nm = pendingAttViewerName
+                    pendingAttViewerId = ""; pendingAttViewerName = ""
+                    showImageViewer(bmp, nm)
+                }
             }
-        }
-        if (id == pendingAttViewerId) {
-            val nm = pendingAttViewerName
-            pendingAttViewerId = ""; pendingAttViewerName = ""
-            showImageViewer(bmp, nm)
         }
     }
 
     private fun putAttBitmap(id: String, bmp: android.graphics.Bitmap) {
-        if (attBitmapCache.size >= 60) {
-            // LRU 淘汰最旧的几张，避免长会话里几十张图占满内存
-            val keys = attBitmapCache.keys.toList()
-            for (k in keys.take(attBitmapCache.size - 58)) attBitmapCache.remove(k)
+        attBitmapCache.remove(id)?.let { old -> attBitmapCacheBytes = (attBitmapCacheBytes - old.allocationByteCount.toLong()).coerceAtLeast(0L) }
+        val addBytes = bmp.allocationByteCount.toLong().coerceAtLeast(1024L)
+        val it = attBitmapCache.entries.iterator()
+        while (it.hasNext() && (attBitmapCacheBytes + addBytes > ATT_CACHE_MAX_BYTES || attBitmapCache.size >= 40)) {
+            val oldest = it.next()
+            attBitmapCacheBytes = (attBitmapCacheBytes - oldest.value.allocationByteCount.toLong()).coerceAtLeast(0L)
+            it.remove()
         }
         attBitmapCache[id] = bmp
+        attBitmapCacheBytes += addBytes
     }
 
     /** 点击图片附件：缓存里有位图就直接弹大图；没有就向后端取一次（取到后再弹）。 */
@@ -2940,6 +3049,8 @@ class MainActivity : Activity() {
         val snapScreen = screen
         val snapEpoch = sessionEpoch
         val snapSeq = lastEventSeq
+        val snapCacheSid = cacheLoadedSid
+        val snapCacheFp = cacheFp
         val snapHasMsgs = ::msgBox.isInitialized && msgBox.childCount > 0
         val snapReconn = reconnectAttempts > 0
         val req = Request.Builder().url(currentUrl).build()
@@ -2948,7 +3059,7 @@ class MainActivity : Activity() {
                 val auth = JSONObject().put("type", "auth").put("token", snapToken)
                 if (snapScreen == "chat" && snapSid.isNotEmpty()) {
                     // 有本地缓存指纹时按内容指纹续传（服务端只补增量/确认没变），否则退回 epoch+seq 续传
-                    val fp = if (cacheLoadedSid == snapSid && snapHasMsgs) cacheFp else ""
+                    val fp = if (snapCacheSid == snapSid && snapHasMsgs) snapCacheFp else ""
                     if (fp.isNotEmpty()) auth.put("resume_sid", snapSid).put("resume_fp", fp)
                     else if (snapEpoch.isNotEmpty() && snapHasMsgs) auth.put("resume_sid", snapSid).put("resume_epoch", snapEpoch).put("last_seq", snapSeq)
                 }
@@ -2959,15 +3070,21 @@ class MainActivity : Activity() {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                wsExec.execute {
-                    val ev = try {
-                        parseServerPayload(text)
-                    } catch (t: Throwable) {
-                        main.post { if (webSocket === ws) addSystem("消息体积过大或解析失败：${t.javaClass.simpleName}", err = true) }
-                        null
-                    } ?: return@execute
-                    main.post { if (webSocket === ws) render(ev) }
-                }
+                try {
+                    wsExec.execute {
+                        val ev = try {
+                            parseServerPayload(text)
+                        } catch (t: Throwable) {
+                            main.post { if (webSocket === ws && !isFinishing && !isDestroyed) addSystem("消息体积过大或解析失败：${t.javaClass.simpleName}", err = true) }
+                            null
+                        } ?: return@execute
+                        main.post {
+                            if (webSocket === ws && !isFinishing && !isDestroyed) {
+                                try { render(ev) } catch (t: Throwable) { addSystem("消息渲染异常：${t.javaClass.simpleName}", err = true) }
+                            }
+                        }
+                    }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {}
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -3419,7 +3536,7 @@ class MainActivity : Activity() {
                 renderSlashPanel()
                 updateBusyUi(st)
                 val pending = ev.optJSONArray("pending")
-                if (pending != null) for (i in 0 until pending.length()) renderPermission(pending.getJSONObject(i))
+                if (pending != null) for (i in 0 until pending.length()) pending.optJSONObject(i)?.let { renderPermission(it) }
                 // 进入会话后顺手取一次 git / 上下文（增量续接时不重置现有 chip，后台静默刷新）
                 if (!isResume) {
                     gitInfo = null; contextInfo = null; filesInfo = null; fileView = null
@@ -3705,8 +3822,17 @@ class MainActivity : Activity() {
                 v
             }
             val buf = (tv.tag as? StringBuilder) ?: StringBuilder().also { tv.tag = it }
-            if (live) buf.append(t) else { buf.setLength(0); buf.append(t) }
-            if (tv.visibility == View.VISIBLE) tv.text = buf.toString()
+            if (live) {
+                buf.append(t)
+                val now = android.os.SystemClock.uptimeMillis()
+                if (tv.visibility == View.VISIBLE && now - thinkLastRender >= 60L) {
+                    tv.text = buf.toString()
+                    thinkLastRender = now
+                }
+            } else {
+                buf.setLength(0); buf.append(t)
+                if (tv.visibility == View.VISIBLE) tv.text = buf.toString()
+            }
             scrollBottom()
         } else {
             if (thinkingMode == "collapsed") {
@@ -4257,11 +4383,16 @@ class MainActivity : Activity() {
 
     private fun clearStreaming() {
         // 流式期间是节流渲染的：收尾前用完整原始文本再渲染一次，保证最终样式齐全
+        thinkText?.let { tv ->
+            val buf = tv.tag as? StringBuilder
+            if (buf != null && tv.visibility == View.VISIBLE) tv.text = buf.toString()
+        }
         textBubble?.let { tv -> if (textRaw.isNotEmpty()) renderTextBubble(tv) }
         textRaw.setLength(0)
         textBubble = null
         thinkText = null
         thinkRow = null
+        thinkLastRender = 0L
     }
 
 
@@ -4366,7 +4497,7 @@ class MainActivity : Activity() {
         if (atts != null && atts.length() > 0) {
             val row = FlowLayout(this)
             for (i in 0 until atts.length()) {
-                val a = atts.getJSONObject(i)
+                val a = atts.optJSONObject(i) ?: continue
                 val isImg = a.optString("kind") == "image"
                 val attId = a.optString("id", "")
                 val nm = a.optString("name")
@@ -4675,7 +4806,8 @@ class MainActivity : Activity() {
 
         init {
             for (i in 0 until questions.length()) {
-                qList.add(questions.getJSONObject(i)); sel.add(HashSet()); other.add("")
+                val q = questions.optJSONObject(i) ?: continue
+                qList.add(q); sel.add(HashSet()); other.add("")
             }
         }
 
@@ -4738,7 +4870,7 @@ class MainActivity : Activity() {
 
             val opts = q.optJSONArray("options") ?: JSONArray()
             for (oi in 0 until opts.length()) {
-                val o = opts.getJSONObject(oi)
+                val o = opts.optJSONObject(oi) ?: continue
                 val label = o.optString("label", "")
                 val desc = o.optString("description", "")
                 val selected = sel[active].contains(label)
@@ -4814,9 +4946,9 @@ class MainActivity : Activity() {
             val q = qList.getOrNull(active) ?: return
             val opts = q.optJSONArray("options") ?: return
             for (oi in 0 until opts.length()) {
-                val label = opts.getJSONObject(oi).optString("label", "")
-                // 该行是 body 的第 2 + oi 个子 View
-                val row = body.getChildAt(2 + oi) as? LinearLayout ?: continue
+                val label = opts.optJSONObject(oi)?.optString("label", "") ?: continue
+                // body 子 View 顺序：0 = 问题文本，1..n = 选项行，n+1 = 其他回答输入框
+                val row = body.getChildAt(1 + oi) as? LinearLayout ?: continue
                 val ind = row.getChildAt(0) as? FrameLayout ?: continue
                 val selected = sel[active].contains(label)
                 val multi = q.optBoolean("multiSelect", false)
@@ -5892,20 +6024,44 @@ class MainActivity : Activity() {
         val sid = cacheLoadedSid
         val f = cacheFile(sid) ?: return
         if (cacheEvents.isEmpty()) return
+        // 在主线程做轻量快照，磁盘序列化与写盘放到后台 ioExec，避免主线程卡顿/ANR
+        val snapEvents = ArrayList(cacheEvents)
+        val snapFp = cacheFp
+        val snapSeq = cacheSeq
+        val snapHasMore = cacheHasMore
+        val snapBeforeSeq = cacheBeforeSeq
+        val snapRemaining = cacheRemaining
         try {
-            val arr = JSONArray()
-            for (e in cacheEvents) arr.put(e)
-            val out = JSONObject().put("v", 2).put("sid", sid).put("fp", cacheFp).put("seq", cacheSeq)
-                .put("has_more", cacheHasMore).put("before_seq", cacheBeforeSeq).put("remaining", cacheRemaining)
-                .put("events", arr)
-            val tmp = java.io.File(f.parentFile, f.name + ".tmp")
-            tmp.writeText(out.toString())
-            if (f.exists()) f.delete()
-            tmp.renameTo(f)
-            // 轻量元数据（fp/seq），供打开会话时马上拼 attach 请求，不必读整份缓存
-            val meta = java.io.File(f.parentFile, sid + ".meta")
-            meta.writeText(JSONObject().put("fp", cacheFp).put("seq", cacheSeq).toString())
-        } catch (_: Throwable) { /* 写盘失败：下次服务端全量历史时再写 */ }
+            ioExec.execute {
+                try {
+                    val arr = JSONArray()
+                    for (e in snapEvents) arr.put(e)
+                    val out = JSONObject().put("v", 2).put("sid", sid).put("fp", snapFp).put("seq", snapSeq)
+                        .put("has_more", snapHasMore).put("before_seq", snapBeforeSeq).put("remaining", snapRemaining)
+                        .put("events", arr)
+                    val tmp = java.io.File(f.parentFile, f.name + ".tmp")
+                    tmp.writeText(out.toString())
+                    if (!tmp.renameTo(f)) {
+                        f.delete()
+                        tmp.renameTo(f)
+                    }
+                    val meta = java.io.File(f.parentFile, sid + ".meta")
+                    val metaTmp = java.io.File(f.parentFile, sid + ".meta.tmp")
+                    metaTmp.writeText(JSONObject().put("fp", snapFp).put("seq", snapSeq).toString())
+                    if (!metaTmp.renameTo(meta)) { meta.delete(); metaTmp.renameTo(meta) }
+                    // 控制缓存目录总会话数，淘汰最久未用的旧会话缓存（保留最近 30 个）
+                    val dir = f.parentFile
+                    val jsonFiles = dir?.listFiles { x -> x.isFile && x.name.endsWith(".json") }
+                    if (jsonFiles != null && jsonFiles.size > 30) {
+                        jsonFiles.sortByDescending { it.lastModified() }
+                        for (old in jsonFiles.drop(30)) {
+                            old.delete()
+                            java.io.File(dir, old.name.removeSuffix(".json") + ".meta").delete()
+                        }
+                    }
+                } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {}
     }
     /** 读某会话缓存的小元数据（只需 fp 便于续传）；没有返回 null。 */
     private fun loadCacheMeta(sid: String): JSONObject? {
@@ -6105,6 +6261,7 @@ class MainActivity : Activity() {
 
     private fun clearMessages() {
         flushAndResetCache()
+        clearTransientViewMaps()
         msgBox.removeAllViews()
         toolViews.clear()
         lastToolId = ""

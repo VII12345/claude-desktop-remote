@@ -51,11 +51,17 @@ object Markdown {
     private const val MONO = "monospace"
     private val FENCE_RE = Regex("^\\s{0,3}(`{3,}|~{3,})\\s*([^`\\s]*)\\s*$")
     private val CLOSE_RE = Regex("^\\s{0,3}(`{3,}|~{3,})\\s*$")
+    private val HEADING_RE = Regex("^\\s{0,3}(#{1,6})\\s+(.*?)\\s*#*\\s*$")
+    private val HR_RE = Regex("^\\s{0,3}([-*_])(\\s*\\1){2,}\\s*$")
+    private val BULLET_RE = Regex("^(\\s*)[-*+]\\s+(.*)$")
+    private val ORDERED_RE = Regex("^(\\s*)(\\d{1,9})[.)]\\s+(.*)$")
+    private val TASK_RE = Regex("^\\[([ xX])\\]\\s+(.*)$")
+    private val QUOTE_RE = Regex("^\\s{0,3}>\\s?(.*)$")
     private val TABLE_SEP_RE = Regex("^\\s*\\|?\\s*:?-+:?\\s*(\\|\\s*:?-+:?\\s*)+\\|?\\s*$")
 
     /** 快速判断是否含需要独立视图承载的块（表格或围栏代码块）。 */
     fun hasBlockElements(raw: String): Boolean =
-        raw.indexOf('|') >= 0 || raw.indexOf("```") >= 0 || raw.indexOf("~~~") >= 0
+        raw.indexOf("```") >= 0 || raw.indexOf("~~~") >= 0 || (raw.indexOf('|') >= 0 && raw.indexOf('-') >= 0)
 
     /**
      * 把 Markdown 拆成有序块列表：富文本段、表格块、围栏代码块。
@@ -71,12 +77,14 @@ object Markdown {
         val textBuf = ArrayList<String>()
 
         fun flushText() {
-            while (textBuf.isNotEmpty() && textBuf.first().isBlank()) textBuf.removeAt(0)
-            while (textBuf.isNotEmpty() && textBuf.last().isBlank()) textBuf.removeAt(textBuf.size - 1)
-            if (textBuf.isNotEmpty()) {
-                blocks.add(Block.RichText(textBuf.joinToString("\n")))
-                textBuf.clear()
+            var s = 0
+            var e = textBuf.size
+            while (s < e && textBuf[s].isBlank()) s++
+            while (e > s && textBuf[e - 1].isBlank()) e--
+            if (s < e) {
+                blocks.add(Block.RichText(textBuf.subList(s, e).joinToString("\n")))
             }
+            textBuf.clear()
         }
 
         var i = 0
@@ -156,15 +164,15 @@ object Markdown {
         val rad = 6f * st.density
         val tb = Refs()
 
-        val fenceRe = Regex("^\\s{0,3}(`{3,}|~{3,})\\s*([^`\\s]*)\\s*$")
-        val closeRe = Regex("^\\s{0,3}(`{3,}|~{3,})\\s*$")
-        val headingRe = Regex("^\\s{0,3}(#{1,6})\\s+(.*?)\\s*#*\\s*$")
-        val hrRe = Regex("^\\s{0,3}([-*_])(\\s*\\1){2,}\\s*$")
-        val bulletRe = Regex("^(\\s*)[-*+]\\s+(.*)$")
-        val orderedRe = Regex("^(\\s*)(\\d{1,9})[.)]\\s+(.*)$")
-        val taskRe = Regex("^\\[([ xX])\\]\\s+(.*)$")
-        val quoteRe = Regex("^\\s{0,3}>\\s?(.*)$")
-        val sepRe = Regex("^\\s*\\|?\\s*:?-+:?\\s*(\\|\\s*:?-+:?\\s*)+\\|?\\s*$")
+        val fenceRe = FENCE_RE
+        val closeRe = CLOSE_RE
+        val headingRe = HEADING_RE
+        val hrRe = HR_RE
+        val bulletRe = BULLET_RE
+        val orderedRe = ORDERED_RE
+        val taskRe = TASK_RE
+        val quoteRe = QUOTE_RE
+        val sepRe = TABLE_SEP_RE
 
         var fenceChar = '\u0000'
         var fenceLen = 0
@@ -182,7 +190,8 @@ object Markdown {
 
         fun applyCodeSpans() {
             if (codeEnd <= codeStart) return
-            out.setSpan(CodeBlockSpan(st.codeBg, st.border, st.density, padV, rad, padL, codeLines), codeStart, codeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            val firstLine = out.substring(0, codeStart).count { it == '\n' }
+            out.setSpan(CodeBlockSpan(st.codeBg, st.border, st.density, padV, rad, padL, firstLine, firstLine + codeLines - 1), codeStart, codeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             out.setSpan(TypefaceSpan(MONO), codeStart, codeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             out.setSpan(RelativeSizeSpan(0.86f), codeStart, codeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             out.setSpan(ForegroundColorSpan(st.text), codeStart, codeEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -369,6 +378,11 @@ object Markdown {
         val start = out.length
         var i = 0
         val n = src.length
+        var noBold = false
+        var noStar = false
+        var noStrike = false
+        var noBracket = false
+        var noAngle = false
         while (i < n) {
             val c = src[i]
             when {
@@ -407,34 +421,38 @@ object Markdown {
                     }
                 }
                 c == '*' && i + 1 < n && src[i + 1] == '*' -> {
-                    val j = src.indexOf("**", i + 2)
+                    val j = if (noBold) -1 else src.indexOf("**", i + 2)
                     if (j > i + 2) {
                         inline(src.substring(i + 2, j), out, st, tb, color, bold = true, italic = italic, strike = strike, link = link, linkColor = linkColor, href = href)
                         i = j + 2
                     } else {
+                        if (j < 0) noBold = true
                         out.append(c); i++
                     }
                 }
                 c == '*' -> {
-                    val j = if (i + 1 < n && !src[i + 1].isWhitespace()) findStarClose(src, i + 1) else -1
+                    val j = if (!noStar && i + 1 < n && !src[i + 1].isWhitespace()) findStarClose(src, i + 1) else -1
                     if (j > i + 1) {
                         inline(src.substring(i + 1, j), out, st, tb, color, bold = bold, italic = true, strike = strike, link = link, linkColor = linkColor, href = href)
                         i = j + 1
                     } else {
+                        if (!noStar && i + 1 < n && !src[i + 1].isWhitespace() && j < 0) noStar = true
                         out.append(c); i++
                     }
                 }
                 c == '~' && i + 1 < n && src[i + 1] == '~' -> {
-                    val j = src.indexOf("~~", i + 2)
+                    val j = if (noStrike) -1 else src.indexOf("~~", i + 2)
                     if (j > i + 2) {
                         inline(src.substring(i + 2, j), out, st, tb, color, bold, italic, strike = true, link = link, linkColor = linkColor, href = href)
                         i = j + 2
                     } else {
+                        if (j < 0) noStrike = true
                         out.append(c); i++
                     }
                 }
                 c == '[' -> {
-                    val rb = src.indexOf(']', i + 1)
+                    val rb = if (noBracket) -1 else src.indexOf(']', i + 1)
+                    if (rb < 0) noBracket = true
                     if (rb > i + 1 && rb + 1 < n && src[rb + 1] == '(') {
                         val rp = src.indexOf(')', rb + 2)
                         if (rp > rb + 2) {
@@ -454,7 +472,8 @@ object Markdown {
                     }
                 }
                 c == '<' -> {
-                    val gt = src.indexOf('>', i + 1)
+                    val gt = if (noAngle) -1 else src.indexOf('>', i + 1)
+                    if (gt < 0) noAngle = true
                     if (gt > i + 1) {
                         val inner = src.substring(i + 1, gt)
                         if (inner.startsWith("http://") || inner.startsWith("https://") || inner.startsWith("mailto:")) {
@@ -545,7 +564,8 @@ object Markdown {
         private val padV: Float,
         private val rad: Float,
         private val padL: Int,
-        private val lineCount: Int,
+        private val firstLine: Int,
+        private val lastLine: Int,
     ) : LineBackgroundSpan, LeadingMarginSpan {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = bg }
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -565,8 +585,8 @@ object Markdown {
             c: Canvas, p: Paint, left: Int, right: Int, top: Int, baseline: Int, bottom: Int,
             text: CharSequence, start: Int, end: Int, lnum: Int,
         ) {
-            val first = lnum == 0
-            val last = lnum == lineCount - 1
+            val first = lnum == firstLine
+            val last = lnum == lastLine
             val l = left.toFloat()
             val r = right.toFloat()
             // 相邻行之间多盖 0.5px，避免行距把底色带切成一段段
