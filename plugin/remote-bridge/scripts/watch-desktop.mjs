@@ -5,10 +5,6 @@
 // - 服务在线时直接跳过，不额外创建 tasklist 子进程
 // - 若 ~/.claude/settings.json 中已禁用 remote-bridge@remote-bridge，则不拉起
 // - 配合服务端的 --follow-desktop，桌面端关闭后桥接服务会自动退出
-//
-// 可在 Windows 开机启动目录放置无弹窗 .vbs 调用：
-//   Set WshShell = CreateObject("WScript.Shell")
-//   WshShell.Run """<node.exe 路径>"" ""<watch-desktop.mjs 路径>""", 0, False
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -22,6 +18,7 @@ const CONF_DIR = path.join(HOME, '.claude-remote');
 const CONF_FILE = path.join(CONF_DIR, 'config.json');
 const PID_FILE = path.join(CONF_DIR, 'watch-desktop.pid');
 const LOG_FILE = path.join(CONF_DIR, 'watch-desktop.log');
+const MAX_LOG_BYTES = 1024 * 1024;
 const SETTINGS_FILE = path.join(HOME, '.claude', 'settings.json');
 const INSTALLED_PLUGINS_FILE = path.join(HOME, '.claude', 'plugins', 'installed_plugins.json');
 const FALLBACK_ENSURE_SCRIPT = path.join(__dirname, 'ensure-server.mjs');
@@ -35,7 +32,15 @@ function readJson(file) {
 
 function log(msg) {
   try {
-    fs.mkdirSync(CONF_DIR, { recursive: true });
+    fs.mkdirSync(CONF_DIR, { recursive: true, mode: 0o700 });
+    try {
+      const st = fs.statSync(LOG_FILE);
+      if (st.size > MAX_LOG_BYTES) {
+        const bak = LOG_FILE + '.1';
+        try { fs.unlinkSync(bak); } catch {}
+        fs.renameSync(LOG_FILE, bak);
+      }
+    } catch {}
     const ts = new Date().toISOString().replace('T', ' ').slice(0, 19);
     fs.appendFileSync(LOG_FILE, `[${ts}] ${msg}\n`);
   } catch {}
@@ -43,18 +48,26 @@ function log(msg) {
 
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch { return false; }
+  try { process.kill(pid, 0); return true; } catch (e) { return !!(e && e.code === 'EPERM'); }
 }
 
 function acquireSingleInstance() {
-  try { fs.mkdirSync(CONF_DIR, { recursive: true }); } catch {}
-  try {
-    const existingPid = Number(fs.readFileSync(PID_FILE, 'utf8').trim());
-    if (existingPid && existingPid !== process.pid && isPidAlive(existingPid)) {
-      process.exit(0);
+  try { fs.mkdirSync(CONF_DIR, { recursive: true, mode: 0o700 }); } catch {}
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(PID_FILE, 'wx', 0o600);
+      try { fs.writeFileSync(fd, String(process.pid)); } finally { fs.closeSync(fd); }
+      break;
+    } catch (e) {
+      if (!e || e.code !== 'EEXIST') break;
+      let existingPid = 0;
+      try { existingPid = Number(fs.readFileSync(PID_FILE, 'utf8').trim()); } catch {}
+      if (existingPid && existingPid !== process.pid && isPidAlive(existingPid)) {
+        process.exit(0);
+      }
+      try { fs.unlinkSync(PID_FILE); } catch {}
     }
-  } catch {}
-  try { fs.writeFileSync(PID_FILE, String(process.pid)); } catch {}
+  }
   const cleanup = () => {
     try {
       const cur = Number(fs.readFileSync(PID_FILE, 'utf8').trim());
@@ -73,21 +86,23 @@ function isPluginEnabled() {
   return true;
 }
 
-function findEnsureScript() {
+function findEnsureScript(cfg) {
   const installed = readJson(INSTALLED_PLUGINS_FILE);
   const entry = installed?.plugins?.[PLUGIN_KEY]?.[0];
   const candidates = [
     entry?.installPath ? path.join(entry.installPath, 'scripts', 'ensure-server.mjs') : '',
+    cfg && cfg.ensureScript ? String(cfg.ensureScript) : '',
     FALLBACK_ENSURE_SCRIPT,
   ].filter(Boolean);
   return candidates.find((p) => { try { return fs.statSync(p).isFile(); } catch { return false; } }) || '';
 }
 
-function getHealth(port, timeoutMs = 800) {
+function getHealth(port, hookSecret, timeoutMs = 800) {
   return new Promise((resolve) => {
     let done = false;
     const fin = (v) => { if (!done) { done = true; resolve(v); } };
-    const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: timeoutMs }, (res) => {
+    const headers = hookSecret ? { 'X-Hook-Secret': hookSecret } : {};
+    const req = http.get({ host: '127.0.0.1', port, path: '/health', headers, timeout: timeoutMs }, (res) => {
       let s = '';
       res.setEncoding('utf8');
       res.on('data', (c) => (s += c));
@@ -135,7 +150,7 @@ async function tick() {
     const cfg = readJson(CONF_FILE) || {};
     const port = Number(cfg.port || 8787);
 
-    if (await getHealth(port)) return;
+    if (await getHealth(port, cfg.hookSecret || '')) return;
     if (!isPluginEnabled()) return;
     if (!(await isClaudeDesktopRunning())) return;
 
@@ -143,7 +158,7 @@ async function tick() {
     if (now - lastAttemptAt < RETRY_COOLDOWN_MS) return;
     lastAttemptAt = now;
 
-    const scriptPath = findEnsureScript();
+    const scriptPath = findEnsureScript(cfg);
     if (!scriptPath) {
       log('ensure-server.mjs not found');
       return;

@@ -1,17 +1,16 @@
 #!/usr/bin/env node
 // Claude 远程控制 · 一键安装（Windows / Linux / macOS 通用）
 // 做三件事：
-//   1. 写配置 ~/.claude-remote/config.json（端口 / 访问令牌 / 默认目录）
-//   2. 注册并启用插件 remote-bridge（marketplace 来自本仓库 plugin/ 目录）——它带一个 SessionStart hook，
-//      每次 Claude 桌面端 / CLI 启动会话都会检查并自动拉起桥接服务（server.js），无需手动开服务
-//   3. 往用户设置 ~/.claude/settings.json 的 hooks.PermissionRequest 里幂等地追加一个 HTTP hook
-//      （http://127.0.0.1:<端口>/hook/permission）——桌面端原会话弹审批/提问/计划确认时转发给手机。
-//      已有其它 hook（如 Clawd on Desk 的 23333 端口条目）原样保留，只增删自己的那一条。
+//   1. 写配置 ~/.claude-remote/config.json（默认本机 + Tailscale；可用 --lan 开启局域网；自动生成高强度随机令牌与 hookSecret）
+//   2. 注册并启用插件 remote-bridge（marketplace 来自本仓库 plugin/ 目录）
+//   3. 往用户设置 ~/.claude/settings.json（及运行中的 WSL）幂等地追加/更新自己的 PermissionRequest HTTP hook
+//      （带 app=claude-remote 与随机 hookSecret，绝不误删其它工具的 localhost hook）
 //
-// 用法: node plugin/install.mjs [--port 8787] [--token 123456] [--cwd <默认新会话目录>] [--uninstall]
+// 用法: node plugin/install.mjs [--port 8787] [--host auto|127.0.0.1|0.0.0.0|<IP>] [--lan|--no-lan] [--token <令牌>] [--cwd <默认目录>] [--follow-desktop|--no-follow-desktop] [--no-autostart] [--uninstall]
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -24,41 +23,148 @@ const CLAUDE_DIR = path.join(os.homedir(), '.claude');
 const SETTINGS = path.join(CLAUDE_DIR, 'settings.json');
 const PLUGIN_NAME = 'remote-bridge';
 const MARKETPLACE_NAME = 'remote-bridge';
-const HOOK_URL_RE = /^http:\/\/127\.0\.0\.1:\d+\/hook\/permission\/?$/;
 const WATCH_SRC = path.join(PLUGIN_DIR, PLUGIN_NAME, 'scripts', 'watch-desktop.mjs');
 const WATCH_DEST = path.join(CONF_DIR, 'watch-desktop.mjs');
+const ENSURE_SRC = path.join(PLUGIN_DIR, PLUGIN_NAME, 'scripts', 'ensure-server.mjs');
 const STARTUP_VBS_NAME = 'claude-remote-watch.vbs';
+const IS_WIN = process.platform === 'win32';
 
 const argv = process.argv.slice(2);
 function arg(name, def) { const i = argv.indexOf('--' + name); return i >= 0 && argv[i + 1] ? argv[i + 1] : def; }
 const UNINSTALL = argv.includes('--uninstall');
 
 function log(...a) { console.log('[claude-remote]', ...a); }
+function genSecret() { return crypto.randomBytes(24).toString('base64url'); }
+function tokenHashOf(t) { return crypto.createHash('sha256').update(String(t || '')).digest('hex').slice(0, 16); }
 
-function readJson(file) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } }
-function writeJson(file, obj) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(obj, null, 2) + '\n');
+/** 严格读取 JSON：区分文件不存在（missing）与解析失败（ok:false），绝不把损坏文件当成空对象覆盖清空。 */
+function readJsonStrict(file) {
+  let raw;
+  try { raw = fs.readFileSync(file, 'utf8'); }
+  catch (e) {
+    if (e && e.code === 'ENOENT') return { ok: true, missing: true, data: null };
+    return { ok: false, missing: false, error: e.message || String(e) };
+  }
+  try {
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+      return { ok: false, missing: false, error: 'JSON 根节点不是对象' };
+    }
+    return { ok: true, missing: false, data };
+  } catch (e) {
+    return { ok: false, missing: false, error: e.message || String(e) };
+  }
+}
+
+function writeJsonAtomic(file, obj, { dirMode = 0o700, fileMode = 0o600 } = {}) {
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, { recursive: true, mode: dirMode });
+  if (!IS_WIN) { try { fs.chmodSync(dir, dirMode); } catch {} }
+  const tmp = file + '.' + process.pid + '.' + Date.now() + '.tmp';
+  const content = JSON.stringify(obj, null, 2) + '\n';
+  fs.writeFileSync(tmp, content, { encoding: 'utf8', mode: fileMode });
+  if (!IS_WIN) { try { fs.chmodSync(tmp, fileMode); } catch {} }
+  fs.renameSync(tmp, file);
+}
+
+function pruneBackups(file, keep = 5) {
+  try {
+    const dir = path.dirname(file);
+    const prefix = path.basename(file) + '.bak-claude-remote-';
+    const baks = fs.readdirSync(dir)
+      .filter((n) => n.startsWith(prefix))
+      .map((n) => {
+        const full = path.join(dir, n);
+        let m = 0; try { m = fs.statSync(full).mtimeMs; } catch {}
+        return { full, m };
+      })
+      .sort((a, b) => b.m - a.m);
+    for (const old of baks.slice(keep)) { try { fs.unlinkSync(old.full); } catch {} }
+  } catch {}
 }
 
 // ---------- 1. 配置 ----------
 function writeConfig() {
-  const prev = readJson(CONF_FILE) || {};
-  const port = Number(arg('port', process.env.CLAUDE_REMOTE_PORT || prev.port || 8787));
-  const token = String(arg('token', process.env.CLAUDE_REMOTE_TOKEN || prev.token || Math.floor(100000 + Math.random() * 900000)));
+  const res = readJsonStrict(CONF_FILE);
+  if (!res.ok) {
+    log('错误：无法解析现有配置', CONF_FILE, '→', res.error, '（已中止写入，避免覆盖）');
+    process.exit(1);
+  }
+  const prev = res.data || {};
+  const rawPort = Number(arg('port', process.env.CLAUDE_REMOTE_PORT || prev.port || 8787));
+  const port = (Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535) ? rawPort : 8787;
+  const host = String(arg('host', process.env.CLAUDE_REMOTE_HOST || prev.host || 'auto')).trim() || 'auto';
+  const allowLan = argv.includes('--lan')
+    ? true
+    : argv.includes('--no-lan')
+      ? false
+      : (process.env.CLAUDE_REMOTE_LAN != null ? /^(1|true|yes)$/i.test(String(process.env.CLAUDE_REMOTE_LAN)) : Boolean(prev.allowLan));
+  const hadToken = Boolean(prev.token);
+  const token = String(arg('token', process.env.CLAUDE_REMOTE_TOKEN || prev.token || genSecret()));
+  const hookSecret = String(arg('hook-secret', process.env.CLAUDE_REMOTE_HOOK_SECRET || prev.hookSecret || genSecret()));
   const cwd = arg('cwd', process.env.CLAUDE_REMOTE_CWD || prev.cwd || REPO);
-  const followDesktop = argv.includes('--no-follow-desktop') ? false : true;
-  const cfg = { ...prev, port, token, cwd, followDesktop };
+  const followDesktop = argv.includes('--no-follow-desktop')
+    ? false
+    : argv.includes('--follow-desktop')
+      ? true
+      : (typeof prev.followDesktop === 'boolean' ? prev.followDesktop : true);
+
+  const cfg = {
+    ...prev,
+    host,
+    allowLan,
+    port,
+    token,
+    hookSecret,
+    cwd,
+    followDesktop,
+    ensureScript: fs.existsSync(ENSURE_SRC) ? ENSURE_SRC : (prev.ensureScript || ''),
+  };
   delete cfg.serverDir; // 服务端已内置在插件目录内，不再依赖外部代码仓库路径
-  writeJson(CONF_FILE, cfg);
-  log('配置已写入', CONF_FILE, '→ 端口', port, '目录', cwd, followDesktop ? '（随桌面端自动启停）' : '');
+  writeJsonAtomic(CONF_FILE, cfg, { dirMode: 0o700, fileMode: 0o600 });
+  const bindDesc = (host === '0.0.0.0' || host === 'lan' || allowLan) ? '本机 + Tailscale + 局域网' : `本机 + Tailscale (${host})`;
+  log('配置已写入', CONF_FILE, '→ 端口', port, '| 监听', bindDesc, '| 目录', cwd, followDesktop ? '（随桌面端自动启停）' : '');
+  if (!hadToken) log('已生成高强度随机访问令牌（完整内容请查看 ~/.claude-remote/config.json，指纹:', tokenHashOf(token) + '）');
   return cfg;
 }
 
-// ---------- 2. 插件（marketplace + install） ----------
+// ---------- 2. 插件（marketplace + install，Windows 不使用 shell:true） ----------
+function resolveClaudeLaunch(bin) {
+  let resolved = bin;
+  if (!path.isAbsolute(bin) && !bin.includes('/') && !bin.includes('\\')) {
+    const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+    if (IS_WIN) {
+      const exts = /\.(exe|cmd|bat)$/i.test(bin) ? [''] : ['.exe', '.cmd', '.bat'];
+      outer: for (const d of dirs) {
+        for (const ext of exts) {
+          const p = path.join(d, bin + ext);
+          try { if (fs.statSync(p).isFile()) { resolved = p; break outer; } } catch {}
+        }
+      }
+    } else {
+      dirs.push(path.join(os.homedir(), '.local', 'bin'), '/usr/local/bin', '/usr/bin', path.join(os.homedir(), '.npm-global', 'bin'));
+      for (const d of dirs) {
+        const p = path.join(d, bin);
+        try { fs.accessSync(p, fs.constants.X_OK); resolved = p; break; } catch {}
+      }
+    }
+  }
+  if (IS_WIN && /\.(cmd|bat)$/i.test(resolved)) {
+    try {
+      const txt = fs.readFileSync(resolved, 'utf8');
+      const dir = path.dirname(resolved);
+      const exeM = /"%~?dp0%\\([^"\r\n]+\.exe)"/i.exec(txt);
+      if (exeM) { const t = path.resolve(dir, exeM[1]); if (fs.existsSync(t)) return { cmd: t, prefix: [] }; }
+      const jsM = /"%~?dp0%\\([^"\r\n]+\.(?:m?js|cjs))"/i.exec(txt);
+      if (jsM) { const t = path.resolve(dir, jsM[1]); if (fs.existsSync(t)) return { cmd: process.execPath, prefix: [t] }; }
+    } catch {}
+  }
+  return { cmd: resolved, prefix: [] };
+}
+
 function runClaude(args) {
-  const bin = process.env.CLAUDE_BIN || 'claude';
-  const r = spawnSync(bin, args, { encoding: 'utf8', shell: process.platform === 'win32', timeout: 120000, windowsHide: true });
+  const launch = resolveClaudeLaunch(process.env.CLAUDE_BIN || 'claude');
+  const r = spawnSync(launch.cmd, [...launch.prefix, ...args], { encoding: 'utf8', shell: false, timeout: 120000, windowsHide: true });
   return { code: r.status, out: ((r.stdout || '') + (r.stderr || '')).trim(), err: r.error };
 }
 
@@ -66,7 +172,9 @@ function pluginInstalled() {
   const r = runClaude(['plugin', 'list', '--json']);
   if (r.code !== 0) return null;
   try {
-    const list = JSON.parse(r.out.slice(r.out.indexOf('[')));
+    const idx = r.out.indexOf('[');
+    if (idx < 0) return null;
+    const list = JSON.parse(r.out.slice(idx));
     return list.some((p) => p && typeof p.id === 'string' && p.id.startsWith(PLUGIN_NAME + '@'));
   } catch { return null; }
 }
@@ -75,12 +183,19 @@ function installPlugin() {
   let r = runClaude(['plugin', 'marketplace', 'add', PLUGIN_DIR]);
   if (r.err) { log('无法运行 claude 命令：', r.err.message); return false; }
   if (r.code !== 0 && !/already|exists|已/i.test(r.out)) log('marketplace add:', r.out.split('\n').slice(-2).join(' | '));
-  // 若已安装旧版，先更新 marketplace 索引再重装，确保插件缓存刷新到最新版本
+  // 若已安装旧版，先更新 marketplace 索引；仅当更新成功时再重装刷新缓存
   if (pluginInstalled()) {
-    runClaude(['plugin', 'marketplace', 'update', MARKETPLACE_NAME]);
-    runClaude(['plugin', 'uninstall', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`]);
+    const upd = runClaude(['plugin', 'marketplace', 'update', MARKETPLACE_NAME]);
+    if (upd.code !== 0) log('marketplace update 警告:', upd.out.split('\n').slice(-2).join(' | '));
+    // 尝试直接覆盖安装；若 CLI 要求先卸载再装则回退
+    r = runClaude(['plugin', 'install', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`, '-y']);
+    if (r.code !== 0) {
+      runClaude(['plugin', 'uninstall', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`]);
+      r = runClaude(['plugin', 'install', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`, '-y']);
+    }
+  } else {
+    r = runClaude(['plugin', 'install', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`, '-y']);
   }
-  r = runClaude(['plugin', 'install', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`, '-y']);
   if (r.code !== 0) {
     if (pluginInstalled()) { log('插件已安装并启用'); return true; }
     log('plugin install 失败:', r.out.split('\n').slice(-3).join(' | '));
@@ -98,12 +213,8 @@ function uninstallPlugin() {
 }
 
 // ---------- 3. PermissionRequest hook（只增删自己那一条） ----------
-// 支持多个目标设置文件：Windows 本机 ~/.claude/settings.json，以及运行中的 WSL 发行版里各用户
-// （\\wsl.localhost\<发行版>\home\<用户>\.claude\settings.json）——桌面端在 WSL 里跑的会话同样需要审批转发。
-// 每个文件先备份再写；只增删自己的那一条 hook，其它字段（env / sandbox / permissions / 别人的 hook）原样保留，
-// 绝不打印文件内容（WSL 的 settings.json 里可能有 API 令牌）。
 function wslSettingsTargets() {
-  if (process.platform !== 'win32' || argv.includes('--no-wsl')) return [];
+  if (!IS_WIN || argv.includes('--no-wsl')) return [];
   const targets = [];
   try {
     const r = spawnSync('wsl.exe', ['-l', '--running', '-q'], { timeout: 4000, windowsHide: true });
@@ -123,32 +234,54 @@ function wslSettingsTargets() {
   return targets;
 }
 
+function chmodWslFile(target, linuxPath) {
+  if (!target || !target.distro) return;
+  try {
+    spawnSync('wsl.exe', ['-d', target.distro, '-u', target.user, '--', 'chmod', '600', linuxPath], { timeout: 4000, windowsHide: true });
+  } catch {}
+}
+
 function backupSettings(file, target) {
   try {
     if (!fs.existsSync(file)) return '';
-    const bak = file + '.bak-claude-remote-' + new Date().toISOString().replace(/[:.]/g, '-');
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const bak = file + '.bak-claude-remote-' + ts;
     fs.copyFileSync(file, bak);
-    // WSL 里的设置文件含令牌（权限 600）：备份也要收紧权限，Windows 侧 chmod 对 DrvFs 无效，用 wsl.exe 改
-    if (target && target.distro) {
-      const linuxBak = target.linuxFile + '.bak-claude-remote-' + bak.split('.bak-claude-remote-')[1];
-      spawnSync('wsl.exe', ['-d', target.distro, '-u', target.user, '--', 'chmod', '600', linuxBak], { timeout: 4000, windowsHide: true });
-    }
+    if (!IS_WIN) { try { fs.chmodSync(bak, 0o600); } catch {} }
+    if (target && target.distro) chmodWslFile(target, target.linuxFile + '.bak-claude-remote-' + ts);
+    pruneBackups(file, 5);
     return bak;
   } catch { return ''; }
 }
 
-function mergeHook(settings, port) {
+/** 仅识别属于本插件的 hook（匹配 app=claude-remote 标识，或旧版同端口 /hook/permission），不碰其它工具的本地 hook。 */
+function isOurHookUrl(rawUrl, port) {
+  try {
+    const u = new URL(String(rawUrl || ''));
+    if (u.protocol !== 'http:' || u.hostname !== '127.0.0.1') return false;
+    if (u.pathname.replace(/\/$/, '') !== '/hook/permission') return false;
+    if (u.searchParams.get('app') === 'claude-remote') return true;
+    return port != null && Number(u.port || 80) === Number(port);
+  } catch { return false; }
+}
+
+function buildHookUrl(port, hookSecret) {
+  const qs = hookSecret ? `?app=claude-remote&s=${encodeURIComponent(hookSecret)}` : '?app=claude-remote';
+  return `http://127.0.0.1:${port}/hook/permission${qs}`;
+}
+
+function mergeHook(settings, port, hookSecret) {
   if (!settings.hooks || typeof settings.hooks !== 'object') settings.hooks = {};
   const arr = Array.isArray(settings.hooks.PermissionRequest) ? settings.hooks.PermissionRequest : [];
-  const url = `http://127.0.0.1:${port}/hook/permission`;
+  const url = buildHookUrl(port, hookSecret);
   let found = false;
   const cleaned = [];
   for (const entry of arr) {
     if (!entry || typeof entry !== 'object' || !Array.isArray(entry.hooks)) { cleaned.push(entry); continue; }
-    const ours = entry.hooks.filter((h) => h && h.type === 'http' && HOOK_URL_RE.test(String(h.url || '')));
-    const others = entry.hooks.filter((h) => !(h && h.type === 'http' && HOOK_URL_RE.test(String(h.url || ''))));
+    const ours = entry.hooks.filter((h) => h && h.type === 'http' && isOurHookUrl(h.url, port));
+    const others = entry.hooks.filter((h) => !(h && h.type === 'http' && isOurHookUrl(h.url, port)));
     if (!ours.length) { cleaned.push(entry); continue; }
-    if (others.length) { entry.hooks = others; cleaned.push(entry); } // 该条目里还混着别人的 hook（不会出现于 Clawd，但保险）
+    if (others.length) { cleaned.push({ ...entry, hooks: others }); }
     else if (!found) { cleaned.push({ ...entry, matcher: entry.matcher ?? '', hooks: [{ type: 'http', url, timeout: 600 }] }); found = true; }
   }
   if (!found) cleaned.push({ matcher: '', hooks: [{ type: 'http', url, timeout: 600 }] });
@@ -156,59 +289,81 @@ function mergeHook(settings, port) {
   return url;
 }
 
-function hasOurs(file) {
-  const settings = readJson(file);
-  const arr = (settings && settings.hooks && Array.isArray(settings.hooks.PermissionRequest)) ? settings.hooks.PermissionRequest : [];
-  return arr.some((e) => e && Array.isArray(e.hooks) && e.hooks.some((h) => h && h.type === 'http' && HOOK_URL_RE.test(String(h.url || ''))));
+function hasOurs(file, port) {
+  const res = readJsonStrict(file);
+  if (!res.ok || !res.data) return false;
+  const arr = (res.data.hooks && Array.isArray(res.data.hooks.PermissionRequest)) ? res.data.hooks.PermissionRequest : [];
+  return arr.some((e) => e && Array.isArray(e.hooks) && e.hooks.some((h) => h && h.type === 'http' && isOurHookUrl(h.url, port)));
 }
 
-function installHook(port) {
+function installHook(port, hookSecret) {
+  let allOk = true;
   const targets = [{ label: '本机', file: SETTINGS }, ...wslSettingsTargets()];
   for (const t of targets) {
-    const settings = readJson(t.file) || {};
-    const url = mergeHook(settings, port);
+    const res = readJsonStrict(t.file);
+    if (!res.ok) {
+      log(`跳过 [${t.label}]：settings.json 解析失败（${res.error}），为保护原配置未改动`);
+      allOk = false;
+      continue;
+    }
+    const settings = res.data || {};
+    mergeHook(settings, port, hookSecret);
     const bak = backupSettings(t.file, t);
-    writeJson(t.file, settings);
-    log(`已写入 PermissionRequest hook [${t.label}] →`, url, bak ? `（原设置备份: ${path.basename(bak)}）` : '');
+    try {
+      writeJsonAtomic(t.file, settings, { dirMode: 0o700, fileMode: 0o600 });
+      if (t.distro) chmodWslFile(t, t.linuxFile);
+      log(`已写入 PermissionRequest hook [${t.label}] → 127.0.0.1:${port}/hook/permission`, bak ? `（原设置备份: ${path.basename(bak)}）` : '');
+    } catch (e) {
+      log(`写入 [${t.label}] 失败:`, e.message);
+      allOk = false;
+    }
   }
+  return allOk;
 }
 
-function removeHook() {
+function removeHook(port) {
   for (const t of [{ label: '本机', file: SETTINGS }, ...wslSettingsTargets()]) {
-    const settings = readJson(t.file);
-    if (!settings || !settings.hooks || !Array.isArray(settings.hooks.PermissionRequest)) continue;
-    const before = settings.hooks.PermissionRequest.length;
+    const res = readJsonStrict(t.file);
+    if (!res.ok || !res.data || !res.data.hooks || !Array.isArray(res.data.hooks.PermissionRequest)) continue;
+    const settings = res.data;
+    let changed = false;
     const arr = [];
     for (const entry of settings.hooks.PermissionRequest) {
       if (!entry || typeof entry !== 'object' || !Array.isArray(entry.hooks)) { arr.push(entry); continue; }
-      const kept = entry.hooks.filter((h) => !(h && h.type === 'http' && HOOK_URL_RE.test(String(h.url || ''))));
-      if (kept.length === entry.hooks.length) arr.push(entry);
-      else if (kept.length) arr.push({ ...entry, hooks: kept });
+      const kept = entry.hooks.filter((h) => !(h && h.type === 'http' && isOurHookUrl(h.url, port)));
+      if (kept.length !== entry.hooks.length) changed = true;
+      if (kept.length) arr.push({ ...entry, hooks: kept });
     }
+    if (!changed) continue;
     settings.hooks.PermissionRequest = arr;
     if (arr.length === 0) delete settings.hooks.PermissionRequest;
-    if (arr.length !== before) { const bak = backupSettings(t.file, t); writeJson(t.file, settings); log(`已移除 PermissionRequest hook [${t.label}]`, bak ? `（备份: ${path.basename(bak)}）` : ''); }
+    const bak = backupSettings(t.file, t);
+    writeJsonAtomic(t.file, settings, { dirMode: 0o700, fileMode: 0o600 });
+    if (t.distro) chmodWslFile(t, t.linuxFile);
+    log(`已移除 PermissionRequest hook [${t.label}]`, bak ? `（备份: ${path.basename(bak)}）` : '');
   }
 }
 
 function startupVbsPath() {
-  if (process.platform !== 'win32' || !process.env.APPDATA) return '';
+  if (!IS_WIN || !process.env.APPDATA) return '';
   return path.join(process.env.APPDATA, 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', STARTUP_VBS_NAME);
 }
 
-function vbsEscape(s) {
-  return String(s).replace(/"/g, '""');
-}
+function vbsEscape(s) { return String(s).replace(/"/g, '""'); }
 
 function installStartup(cfg) {
   const vbs = startupVbsPath();
-  if (!vbs || argv.includes('--no-autostart') || cfg.followDesktop === false) return false;
+  if (!vbs) return true;
+  if (argv.includes('--no-autostart') || cfg.followDesktop === false) {
+    removeStartup();
+    return true;
+  }
   if (!fs.existsSync(WATCH_SRC)) {
     log('未找到桌面端监听脚本:', WATCH_SRC);
     return false;
   }
   try {
-    fs.mkdirSync(CONF_DIR, { recursive: true });
+    fs.mkdirSync(CONF_DIR, { recursive: true, mode: 0o700 });
     fs.copyFileSync(WATCH_SRC, WATCH_DEST);
     fs.mkdirSync(path.dirname(vbs), { recursive: true });
     const content = [
@@ -216,7 +371,8 @@ function installStartup(cfg) {
       `WshShell.Run """${vbsEscape(process.execPath)}"" ""${vbsEscape(WATCH_DEST)}""", 0, False`,
       '',
     ].join('\r\n');
-    fs.writeFileSync(vbs, content, 'utf8');
+    // UTF-16LE + BOM：避免 Windows Script Host 在中文用户名路径下按 ANSI 错误解码
+    fs.writeFileSync(vbs, Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(content, 'utf16le')]));
     log('已注册 Windows 开机自启监听:', vbs, '→', WATCH_DEST);
     return true;
   } catch (err) {
@@ -241,17 +397,19 @@ function removeStartup() {
 function status(cfg) {
   const inst = pluginInstalled();
   const vbs = startupVbsPath();
-  log('配置:', CONF_FILE, '| 端口', cfg.port);
+  log('配置:', CONF_FILE, '| 端口', cfg.port, '| 监听', cfg.allowLan ? '本机 + Tailscale + 局域网' : `本机 + Tailscale (${cfg.host})`);
   log('插件', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`, ':', inst ? '已启用' : '未启用');
-  log('PermissionRequest hook [本机]:', hasOurs(SETTINGS) ? '已安装' : '未安装');
-  for (const t of wslSettingsTargets()) log(`PermissionRequest hook [${t.label}]:`, hasOurs(t.file) ? '已安装' : '未安装');
+  log('PermissionRequest hook [本机]:', hasOurs(SETTINGS, cfg.port) ? '已安装' : '未安装');
+  for (const t of wslSettingsTargets()) log(`PermissionRequest hook [${t.label}]:`, hasOurs(t.file, cfg.port) ? '已安装' : '未安装');
   if (vbs) log('Windows 开机自启监听:', fs.existsSync(vbs) ? '已注册' : '未注册');
-  log('下一步：重启 Claude 桌面端（或新开一个会话）后生效；手机端连接 ws://<本机IP>:' + cfg.port + '/ws');
+  log('下一步：重启 Claude 桌面端（或新开一个会话）后生效；手机端连接地址见 server 启动日志');
 }
 
 if (UNINSTALL) {
+  const curCfg = readJsonStrict(CONF_FILE);
+  const curPort = curCfg.ok && curCfg.data && curCfg.data.port ? curCfg.data.port : 8787;
   removeStartup();
-  removeHook();
+  removeHook(curPort);
   uninstallPlugin();
   log('已卸载（配置 ' + CONF_FILE + ' 保留，可手动删除）。');
   process.exit(0);
@@ -262,7 +420,8 @@ if (!fs.existsSync(PLUGIN_DIR) || !fs.existsSync(path.join(PLUGIN_DIR, '.claude-
   process.exit(1);
 }
 const cfg = writeConfig();
-installPlugin();
-installHook(cfg.port);
-installStartup(cfg);
+const okPlugin = installPlugin();
+const okHook = installHook(cfg.port, cfg.hookSecret);
+const okStartup = installStartup(cfg);
 status(cfg);
+if (!okPlugin || !okHook || !okStartup) process.exitCode = 1;
