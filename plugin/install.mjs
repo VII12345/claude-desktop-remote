@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -183,19 +184,17 @@ function installPlugin() {
   let r = runClaude(['plugin', 'marketplace', 'add', PLUGIN_DIR]);
   if (r.err) { log('无法运行 claude 命令：', r.err.message); return false; }
   if (r.code !== 0 && !/already|exists|已/i.test(r.out)) log('marketplace add:', r.out.split('\n').slice(-2).join(' | '));
-  // 若已安装旧版，先更新 marketplace 索引；仅当更新成功时再重装刷新缓存
+  // 若已安装旧版，先更新 marketplace 索引；因为同版本号直接 install 会被 CLI 当成无操作跳过缓存刷新，
+  // 所以在 marketplace update 成功后显式卸载再安装，确保插件缓存更新为最新文件。
   if (pluginInstalled()) {
     const upd = runClaude(['plugin', 'marketplace', 'update', MARKETPLACE_NAME]);
-    if (upd.code !== 0) log('marketplace update 警告:', upd.out.split('\n').slice(-2).join(' | '));
-    // 尝试直接覆盖安装；若 CLI 要求先卸载再装则回退
-    r = runClaude(['plugin', 'install', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`, '-y']);
-    if (r.code !== 0) {
-      runClaude(['plugin', 'uninstall', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`]);
-      r = runClaude(['plugin', 'install', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`, '-y']);
+    if (upd.code !== 0) {
+      log('marketplace update 失败，已中止重装以保留现有插件:', upd.out.split('\n').slice(-2).join(' | '));
+      return false;
     }
-  } else {
-    r = runClaude(['plugin', 'install', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`, '-y']);
+    runClaude(['plugin', 'uninstall', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`]);
   }
+  r = runClaude(['plugin', 'install', `${PLUGIN_NAME}@${MARKETPLACE_NAME}`, '-y']);
   if (r.code !== 0) {
     if (pluginInstalled()) { log('插件已安装并启用'); return true; }
     log('plugin install 失败:', r.out.split('\n').slice(-3).join(' | '));
@@ -405,23 +404,64 @@ function status(cfg) {
   log('下一步：重启 Claude 桌面端（或新开一个会话）后生效；手机端连接地址见 server 启动日志');
 }
 
-if (UNINSTALL) {
-  const curCfg = readJsonStrict(CONF_FILE);
-  const curPort = curCfg.ok && curCfg.data && curCfg.data.port ? curCfg.data.port : 8787;
-  removeStartup();
-  removeHook(curPort);
-  uninstallPlugin();
-  log('已卸载（配置 ' + CONF_FILE + ' 保留，可手动删除）。');
-  process.exit(0);
+function stopRunningBridge(port, hookSecret) {
+  return new Promise((resolve) => {
+    const headers = hookSecret ? { 'X-Hook-Secret': hookSecret } : {};
+    const req = http.request({ host: '127.0.0.1', port, path: '/shutdown', method: 'POST', headers, timeout: 1200 }, (res) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode === 200));
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { try { req.destroy(); } catch {} resolve(false); });
+    req.end();
+  });
 }
 
-if (!fs.existsSync(PLUGIN_DIR) || !fs.existsSync(path.join(PLUGIN_DIR, '.claude-plugin', 'marketplace.json'))) {
-  console.error('[claude-remote] 找不到插件目录:', PLUGIN_DIR);
-  process.exit(1);
+function isBridgeAlive(port) {
+  return new Promise((resolve) => {
+    const req = http.get({ host: '127.0.0.1', port, path: '/health', timeout: 500 }, (res) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode === 200));
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { try { req.destroy(); } catch {} resolve(false); });
+  });
 }
-const cfg = writeConfig();
-const okPlugin = installPlugin();
-const okHook = installHook(cfg.port, cfg.hookSecret);
-const okStartup = installStartup(cfg);
-status(cfg);
-if (!okPlugin || !okHook || !okStartup) process.exitCode = 1;
+
+async function stopBridgeBeforeInstall(cfg) {
+  if (!(await isBridgeAlive(cfg.port))) return;
+  log('检测到正在运行的旧桥接服务，正在先停止以释放插件缓存目录占用…');
+  await stopRunningBridge(cfg.port, cfg.hookSecret);
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 150));
+    if (!(await isBridgeAlive(cfg.port))) return;
+  }
+}
+
+async function main() {
+  if (UNINSTALL) {
+    const curCfg = readJsonStrict(CONF_FILE);
+    const curPort = curCfg.ok && curCfg.data && curCfg.data.port ? curCfg.data.port : 8787;
+    const curSecret = curCfg.ok && curCfg.data && curCfg.data.hookSecret ? curCfg.data.hookSecret : '';
+    await stopBridgeBeforeInstall({ port: curPort, hookSecret: curSecret });
+    removeStartup();
+    removeHook(curPort);
+    uninstallPlugin();
+    log('已卸载（配置 ' + CONF_FILE + ' 保留，可手动删除）。');
+    process.exit(0);
+  }
+
+  if (!fs.existsSync(PLUGIN_DIR) || !fs.existsSync(path.join(PLUGIN_DIR, '.claude-plugin', 'marketplace.json'))) {
+    console.error('[claude-remote] 找不到插件目录:', PLUGIN_DIR);
+    process.exit(1);
+  }
+  const cfg = writeConfig();
+  await stopBridgeBeforeInstall(cfg);
+  const okPlugin = installPlugin();
+  const okHook = installHook(cfg.port, cfg.hookSecret);
+  const okStartup = installStartup(cfg);
+  status(cfg);
+  if (!okPlugin || !okHook || !okStartup) process.exitCode = 1;
+}
+
+main().catch((e) => { console.error('[claude-remote] 安装出错:', e && e.message ? e.message : e); process.exit(1); });
