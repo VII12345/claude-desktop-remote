@@ -12,6 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import crypto from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
 import { spawn, spawnSync, execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from './vendor/ws/wrapper.mjs';
@@ -19,17 +20,38 @@ import { WebSocketServer } from './vendor/ws/wrapper.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const IS_WIN = process.platform === 'win32';
+const SAFE_MODEL_RE = /^[A-Za-z0-9._:\-\/\[\]@+]{1,120}$/;
 
-// ---------- 参数 ----------
+// ---------- 参数与配置 ----------
 const argv = process.argv.slice(2);
 function arg(name, def) {
   const i = argv.indexOf('--' + name);
   return i >= 0 && argv[i + 1] ? argv[i + 1] : def;
 }
-const PORT = Number(arg('port', process.env.PORT || 8787));
+function loadServerConfig() {
+  if (argv.includes('--no-config')) return {};
+  const cfgPath = arg('config', process.env.CLAUDE_REMOTE_CONFIG || path.join(os.homedir(), '.claude-remote', 'config.json'));
+  try {
+    const j = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    return (j && typeof j === 'object' && !Array.isArray(j)) ? j : {};
+  } catch { return {}; }
+}
+const FILE_CFG = loadServerConfig();
+const RAW_PORT = Number(arg('port', process.env.PORT || process.env.CLAUDE_REMOTE_PORT || FILE_CFG.port || 8787));
+const PORT = (Number.isInteger(RAW_PORT) && RAW_PORT >= 1 && RAW_PORT <= 65535) ? RAW_PORT : 8787;
+const HOST_MODE = String(arg('host', process.env.CLAUDE_REMOTE_HOST || FILE_CFG.host || 'auto')).trim() || 'auto';
+const ALLOW_LAN = argv.includes('--lan')
+  ? true
+  : argv.includes('--no-lan')
+    ? false
+    : (process.env.CLAUDE_REMOTE_LAN != null ? /^(1|true|yes)$/i.test(String(process.env.CLAUDE_REMOTE_LAN)) : Boolean(FILE_CFG.allowLan));
+const ALLOWED_ORIGINS = new Set((Array.isArray(FILE_CFG.allowedOrigins) ? FILE_CFG.allowedOrigins : []).map((x) => String(x || '').trim().toLowerCase()).filter(Boolean));
+const ALLOWED_HOSTS = new Set((Array.isArray(FILE_CFG.allowedHosts) ? FILE_CFG.allowedHosts : []).map((x) => String(x || '').trim().toLowerCase()).filter(Boolean));
 const CWD_ARG = arg('cwd', '');
-let CWD = path.resolve(CWD_ARG || process.cwd()); // 新会话默认目录
-const TOKEN = arg('token', String(Math.floor(100000 + Math.random() * 900000)));
+let CWD = path.resolve(CWD_ARG || FILE_CFG.cwd || process.cwd()); // 新会话默认目录
+const TOKEN = String(arg('token', process.env.CLAUDE_REMOTE_TOKEN || process.env.TOKEN || FILE_CFG.token || crypto.randomBytes(24).toString('base64url')));
+const TOKEN_HASH = crypto.createHash('sha256').update(TOKEN).digest('hex').slice(0, 16);
+const HOOK_SECRET = String(arg('hook-secret', process.env.CLAUDE_REMOTE_HOOK_SECRET || FILE_CFG.hookSecret || '')).trim();
 const MODEL = arg('model', '');
 const NEW_SESSION_MODEL = MODEL || 'claude-fable-5[1m]'; // 与桌面端新建会话时使用的模型一致
 const PERMISSION_MODE = arg('permission-mode', 'default');
@@ -39,17 +61,60 @@ const FOLLOW_DESKTOP = argv.includes('--follow-desktop'); // 随桌面端生命�
 const SCRIPT_MTIME = (() => { try { return Math.round(fs.statSync(__filename).mtimeMs); } catch { return 0; } })();
 const CLAUDE_BIN = resolveClaudeBin(arg('claude', process.env.CLAUDE_BIN || 'claude')); // claude 可执行文件（Linux 上不在 PATH 时用 --claude 指定）
 
-/** 解析 claude 可执行文件：显式给了路径就直接用；否则依次在 PATH 和常见安装位置（~/.local/bin、/usr/local/bin 等）里找。 */
+function timingSafeStrEqual(a, b) {
+  const ha = crypto.createHash('sha256').update(String(a || '')).digest();
+  const hb = crypto.createHash('sha256').update(String(b || '')).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+function safeModelArg(model) {
+  const s = String(model || '').trim();
+  return SAFE_MODEL_RE.test(s) ? s : '';
+}
+
+/** 解析 claude 可执行文件：显式给了路径就直接用；否则依次在 PATH 和常见安装位置里找。 */
 function resolveClaudeBin(bin) {
   if (path.isAbsolute(bin) || bin.includes('/') || bin.includes('\\')) return bin;
-  if (IS_WIN) return bin; // Windows 下 spawn 走 shell，'claude' 由 shell 从 PATH 解析（claude.cmd）
   const dirs = String(process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  if (IS_WIN) {
+    const exts = /\.(exe|cmd|bat)$/i.test(bin) ? [''] : ['.exe', '.cmd', '.bat'];
+    for (const d of dirs) {
+      for (const ext of exts) {
+        const p = path.join(d, bin + ext);
+        try { if (fs.statSync(p).isFile()) return p; } catch {}
+      }
+    }
+    return bin;
+  }
   dirs.push(path.join(os.homedir(), '.local', 'bin'), '/usr/local/bin', '/usr/bin', path.join(os.homedir(), '.npm-global', 'bin'));
   for (const d of dirs) {
     const p = path.join(d, bin);
     try { fs.accessSync(p, fs.constants.X_OK); return p; } catch {}
   }
   return bin; // 交给 spawn 去报错
+}
+
+/** Windows 下绝不通过 shell:true 启动子进程：若目标为 npm 生成的 .cmd shim，直接解包底层的 .exe 或 .js 入口执行。 */
+function resolveClaudeLaunch(bin) {
+  const resolved = resolveClaudeBin(bin);
+  if (!IS_WIN) return { cmd: resolved, prefix: [] };
+  if (/\.exe$/i.test(resolved)) return { cmd: resolved, prefix: [] };
+  if (/\.(cmd|bat)$/i.test(resolved)) {
+    try {
+      const txt = fs.readFileSync(resolved, 'utf8');
+      const dir = path.dirname(resolved);
+      const exeM = /"%~?dp0%\\([^"\r\n]+\.exe)"/i.exec(txt);
+      if (exeM) {
+        const target = path.resolve(dir, exeM[1]);
+        if (fs.existsSync(target)) return { cmd: target, prefix: [] };
+      }
+      const jsM = /"%~?dp0%\\([^"\r\n]+\.(?:m?js|cjs))"/i.exec(txt);
+      if (jsM) {
+        const target = path.resolve(dir, jsM[1]);
+        if (fs.existsSync(target)) return { cmd: process.execPath, prefix: [target] };
+      }
+    } catch {}
+  }
+  return { cmd: resolved, prefix: [] };
 }
 
 // ---------- 子进程环境：以 ~/.claude/settings.json 的 env 块为准（API 环境的关键） ----------
@@ -427,19 +492,30 @@ function historyPage({ beforeSeq = 0, limit = INITIAL_HISTORY_EVENTS, maxBytes =
     before_seq: items.length ? (items[0].seq || 0) : 0,
   };
 }
+const MAX_WS_BUFFERED = 8 * 1024 * 1024;
+function safeWsSend(ws, payload) {
+  if (!ws || ws.readyState !== 1) return false;
+  if ((ws.bufferedAmount || 0) > MAX_WS_BUFFERED) {
+    try { ws.terminate(); } catch {}
+    return false;
+  }
+  try { ws.send(payload); return true; } catch { return false; }
+}
 function broadcast(ev, { store = true } = {}) {
   if (store) record(ev);
   if (muted && !MUTED_STILL_BROADCAST.has(ev.type)) return;
   const s = JSON.stringify(ev);
-  for (const c of clients) { try { c.send(s); } catch {} }
+  for (const c of [...clients]) safeWsSend(c, s);
 }
-function sendTo(ws, ev) { try { ws.send(JSON.stringify(ev)); } catch {} }
+function sendTo(ws, ev) { safeWsSend(ws, JSON.stringify(ev)); }
 
 // =====================================================================
 // 会话发现：桌面端实时注册表 + 历史转录文件
 // =====================================================================
 function sanitizeProjectDir(cwd) { return String(cwd).replace(/[^A-Za-z0-9]/g, '-'); }
-function isAlive(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
+function isAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return !!(e && e.code === 'EPERM'); }
+}
 
 // ---------- 数据根目录：Windows 本机 + 运行中的 WSL 发行版（Debian 等） ----------
 // 每个 root：{ id, kind:'win'|'wsl', distro, user, uncBase, home, linuxHome, claude }
@@ -965,14 +1041,16 @@ function listLiveSessions() {
 }
 
 function findTranscriptInRoot(root, sessionId, cwd) {
+  const sid = String(sessionId || '');
+  if (!UUID_RE.test(sid)) return null;
   const base = root.claude + '/projects';
   if (cwd) {
-    const direct = base + '/' + sanitizeProjectDir(cwd) + '/' + sessionId + '.jsonl';
+    const direct = base + '/' + sanitizeProjectDir(cwd) + '/' + sid + '.jsonl';
     if (fs.existsSync(direct)) return direct;
   }
   try {
     for (const d of fs.readdirSync(base)) {
-      const p = base + '/' + d + '/' + sessionId + '.jsonl';
+      const p = base + '/' + d + '/' + sid + '.jsonl';
       if (fs.existsSync(p)) return p;
     }
   } catch { /* project dir 不存在 */ }
@@ -2231,10 +2309,13 @@ function readNewTranscript(silent = false) {
   if (st.size === mirror.offset) return;
   const len = st.size - mirror.offset;
   const buf = Buffer.alloc(len);
+  let bytesRead = 0;
   const fd = fs.openSync(mirror.file, 'r');
-  try { fs.readSync(fd, buf, 0, len, mirror.offset); } finally { fs.closeSync(fd); }
-  mirror.offset = st.size;
-  mirror.pending += buf.toString('utf8');
+  try { bytesRead = fs.readSync(fd, buf, 0, len, mirror.offset); } finally { fs.closeSync(fd); }
+  if (bytesRead <= 0) return;
+  mirror.offset += bytesRead;
+  if (!mirror.decoder) mirror.decoder = new StringDecoder('utf8');
+  mirror.pending += mirror.decoder.write(buf.subarray(0, bytesRead));
   let i;
   while ((i = mirror.pending.indexOf('\n')) >= 0) {
     const line = mirror.pending.slice(0, i).trim();
@@ -2729,8 +2810,10 @@ function findSessionKey(root, pid, socketPath) {
 // 直接用会 401。这里写一个常驻 /tmp 的 node 启动器：读取 WSL 家目录 settings.json 的 env 合并进环境，再 spawn 真正的 claude，stdio 直通。
 // 桌面端在 WSL 里跑的会话实际用的是 Windows 桌面端的 API 环境（镜像网络下 WSL 可直连 Windows 的本地网关），
 // 所以启动器会探测 Windows settings.json 的网关是否可达：可达就用它覆盖（与桌面端一致），不可达则保留 WSL 自己的 env。
-// 令牌只在 WSL 进程内存里，不出现在命令行；Windows 宿主注入的 CLAUDE_CODE_* 等变量若经 WSLENV 透传进来会被清掉，免得串到 WSL 会话。
-const WSL_LAUNCHER_PATH = '/tmp/claude-remote-wsl-launch.mjs';
+// 令牌只在 WSL 进程内存里，不出现在命令行；所有辅助脚本放在用户私有目录 ~/.claude-remote/wsl（0700），不落共享 /tmp。
+function wslPrivateDir(root) { return root.linuxHome + '/.claude-remote/wsl'; }
+function wslLauncherPath(root) { return wslPrivateDir(root) + '/launch.mjs'; }
+function wslRelayPath(root) { return wslPrivateDir(root) + '/relay.mjs'; }
 function winSettingsInWsl() {
   const m = /^([A-Za-z]):\\(.*)$/.exec(os.homedir());
   return m ? '/mnt/' + m[1].toLowerCase() + '/' + m[2].replace(/\\/g, '/') + '/.claude/settings.json' : '';
@@ -2768,15 +2851,17 @@ const winEnv = WIN_SETTINGS ? readEnv(WIN_SETTINGS) : null;
 let settingsFile = '';
 if (winEnv && winEnv.ANTHROPIC_BASE_URL && await probe(winEnv.ANTHROPIC_BASE_URL)) {
   applyEnv(winEnv);
-  // CLI 启动时会用自己读到的 ~/.claude/settings.json 的 env 覆盖进程环境（WSL 那份指向已过期的 OpenCode 网关），
-  // 所以再用 --settings 文件把桌面端的 env 叠到用户设置之上（文件 600 权限，不经过命令行参数）。
   try {
-    settingsFile = '/tmp/claude-remote-wsl-settings.json';
-    fs.writeFileSync(settingsFile, JSON.stringify({ env: Object.assign({}, winEnv, { CLAUDE_CODE_ENTRYPOINT: 'terminal' }) }), { mode: 0o600 });
-    try { fs.chmodSync(settingsFile, 0o600); } catch {}
+    const privDir = path.join(os.homedir(), '.claude-remote', 'wsl');
+    fs.mkdirSync(privDir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(privDir, 0o700); } catch {}
+    settingsFile = path.join(privDir, 'settings.json');
+    const tmp = settingsFile + '.' + process.pid + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ env: Object.assign({}, winEnv, { CLAUDE_CODE_ENTRYPOINT: 'terminal' }) }), { mode: 0o600 });
+    try { fs.chmodSync(tmp, 0o600); } catch {}
+    fs.renameSync(tmp, settingsFile);
   } catch { settingsFile = ''; }
 }
-// 与 Windows 侧 buildChildEnv 一致：手机端拉起的 WSL 子进程标成 terminal 入口，桌面端 CLI 会话列表才会列出手机发起的会话
 env.CLAUDE_CODE_ENTRYPOINT = 'terminal';
 const [bin, ...args] = process.argv.slice(2);
 if (!bin) { console.error('missing binary'); process.exit(2); }
@@ -2786,20 +2871,26 @@ c.on('error', (e) => { console.error('spawn failed:', e.message); process.exit(1
 c.on('exit', (code, sig) => process.exit(code == null ? (sig ? 1 : 0) : code));
 for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, () => { try { c.kill(sig); } catch {} });
 `;
-function ensureWslLauncher(root) {
-  const f = root.uncBase + WSL_LAUNCHER_PATH;
+function writeWslPrivateFile(root, linuxPath, content) {
+  const dirUnc = root.uncBase + wslPrivateDir(root);
+  const targetUnc = root.uncBase + linuxPath;
   try {
-    let cur = null; try { cur = fs.readFileSync(f, 'utf8'); } catch {}
-    if (cur !== WSL_LAUNCHER_SRC) fs.writeFileSync(f, WSL_LAUNCHER_SRC);
+    fs.mkdirSync(dirUnc, { recursive: true });
+    let cur = null; try { cur = fs.readFileSync(targetUnc, 'utf8'); } catch {}
+    if (cur === content) return true;
+    const tmpUnc = targetUnc + '.' + process.pid + '.tmp';
+    fs.writeFileSync(tmpUnc, content, 'utf8');
+    fs.renameSync(tmpUnc, targetUnc);
+    try {
+      spawnSync('wsl.exe', ['-d', root.distro, '-u', root.user, '--', 'chmod', '700', wslPrivateDir(root)], { timeout: 2500, windowsHide: true });
+      spawnSync('wsl.exe', ['-d', root.distro, '-u', root.user, '--', 'chmod', '600', linuxPath], { timeout: 2500, windowsHide: true });
+    } catch {}
     return true;
-  } catch (e) { log('写入 WSL 启动器失败:', e.message); return false; }
+  } catch (e) { log('写入 WSL 私有脚本失败:', e.message); return false; }
 }
+function ensureWslLauncher(root) { return writeWslPrivateFile(root, wslLauncherPath(root), WSL_LAUNCHER_SRC); }
 
 // ---------- WSL 内的管道中继 ----------
-// Windows 上的 Node 不能直接连 WSL 里的 Unix socket，所以把一小段中继脚本写进 WSL 的 /tmp，
-// 用 `wsl.exe -d <发行版> -u <用户> -- node /tmp/...` 运行它：stdin 收 JSON（socketPath/token/frames），
-// 连上会话管道发帧后把结果 JSON 打到 stdout。令牌只经本机 stdin 传递，不出现在命令行里。
-const WSL_RELAY_PATH = '/tmp/claude-remote-wsl-relay.mjs';
 const WSL_RELAY_SRC = `import net from 'node:net';
 let raw = '';
 process.stdin.setEncoding('utf8');
@@ -2828,13 +2919,7 @@ process.stdin.on('end', () => {
     done(errLine ? { ok: false, error: errLine.slice(0, 200) } : { ok: true });
   });
 });`;
-function ensureWslRelay(root) {
-  const f = root.uncBase + WSL_RELAY_PATH;
-  try {
-    if (!fs.existsSync(f) || fs.statSync(f).size !== Buffer.byteLength(WSL_RELAY_SRC)) fs.writeFileSync(f, WSL_RELAY_SRC);
-    return true;
-  } catch (e) { log('写入 WSL 中继脚本失败:', e.message); return false; }
-}
+function ensureWslRelay(root) { return writeWslPrivateFile(root, wslRelayPath(root), WSL_RELAY_SRC); }
 function wslPipeInject(m, frames) {
   return new Promise((resolve) => {
     let settled = false;
@@ -2843,8 +2928,9 @@ function wslPipeInject(m, frames) {
     if (!ensureWslRelay(root)) { done({ ok: false, error: '无法在 WSL 中写入中继脚本' }); return; }
     let c;
     try {
-      c = spawn('wsl.exe', ['-d', root.distro, '-u', root.user, '--', 'node', WSL_RELAY_PATH], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      c = spawn('wsl.exe', ['-d', root.distro, '-u', root.user, '--', 'node', wslRelayPath(root)], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     } catch (e) { done({ ok: false, error: e.message }); return; }
+    if (c.stdin) c.stdin.on('error', () => {});
     let out = '', err = '';
     const timer = setTimeout(() => { try { c.kill(); } catch {} done({ ok: false, error: 'WSL 管道连接超时' }); }, 9000);
     c.stdout.setEncoding('utf8'); c.stderr.setEncoding('utf8');
@@ -2915,7 +3001,7 @@ function pipeInject(m, text, opts = {}) {
 // 不接管的情况（手机没连、不是当前真同步的那个会话、超时）一律回 {}（“不做决策”），CLI 照常弹桌面端原生审批框。
 const HOOK_WAIT_MS = Number(arg('hook-wait', process.env.CLAUDE_REMOTE_HOOK_WAIT || 300000));
 const REMOTE_STOP_TEXT = '（来自手机端的停止指令：用户已按下“停止”。请立即停止当前任务，不要再调用任何工具、不要继续之前的工作，只回复一句“已停止”，然后等待用户的下一条指令。）';
-const HOOK_URL_RE = /^http:\/\/127\.0\.0\.1:\d+\/hook\/permission\/?$/;
+const HOOK_URL_RE = /^http:\/\/127\.0\.0\.1:\d+\/hook\/permission\/?(?:\?.*)?$/;
 let hookHits = 0; // 收到的 PermissionRequest hook 请求数（/health 里可见，用于确认 hook 是否生效）
 
 /** 该根目录的用户设置里是否已经装了我们的 PermissionRequest hook（只看配置，不代表当前会话是否已加载）。 */
@@ -2924,7 +3010,13 @@ function hookInstalled(root) {
     const f = ((root && root.claude) || winRoot().claude) + '/settings.json';
     const s = JSON.parse(fs.readFileSync(f, 'utf8'));
     const arr = (s && s.hooks && Array.isArray(s.hooks.PermissionRequest)) ? s.hooks.PermissionRequest : [];
-    for (const m of arr) for (const h of ((m && m.hooks) || [])) if (h && h.type === 'http' && HOOK_URL_RE.test(String(h.url || ''))) return true;
+    for (const m of arr) for (const h of ((m && m.hooks) || [])) {
+      if (!h || h.type !== 'http' || !HOOK_URL_RE.test(String(h.url || ''))) continue;
+      try {
+        const u = new URL(String(h.url));
+        if (Number(u.port || 80) === PORT || u.searchParams.get('app') === 'claude-remote') return true;
+      } catch {}
+    }
   } catch { /* 没有 settings.json 或解析失败都按未安装处理 */ }
   return false;
 }
@@ -2962,11 +3054,36 @@ function buildHookDecision(pending, msg, allow) {
   return d;
 }
 
-/** 处理 Claude Code 的 HTTP hook 请求（仅本机回环地址）。 */
-async function handleHookHttp(req, res) {
+function isLoopbackRemote(req) {
   const remote = req.socket.remoteAddress || '';
-  const loop = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-  if (!loop) { sendJson(res, 403, {}); return; }
+  return remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+}
+function isLoopbackHostHeader(req) {
+  const h = String(req.headers.host || '').trim().toLowerCase();
+  if (!h) return true;
+  const hostOnly = h.startsWith('[') ? h.slice(0, h.indexOf(']') + 1) : h.split(':')[0];
+  return hostOnly === '127.0.0.1' || hostOnly === 'localhost' || hostOnly === '[::1]';
+}
+function hasForeignOrigin(req) {
+  const orig = String(req.headers.origin || '').trim();
+  if (!orig) return false;
+  try {
+    const u = new URL(orig);
+    const reqHost = String(req.headers.host || '').trim().toLowerCase();
+    return u.host.toLowerCase() !== reqHost && !ALLOWED_ORIGINS.has(u.origin.toLowerCase()) && !ALLOWED_ORIGINS.has(u.host.toLowerCase());
+  } catch { return true; }
+}
+function verifyLocalControlAuth(req, urlObj) {
+  if (!isLoopbackRemote(req) || !isLoopbackHostHeader(req)) return false;
+  if (req.headers.origin) return false; // 拒绝任何浏览器跨站请求
+  if (!HOOK_SECRET) return true;
+  const provided = String(req.headers['x-hook-secret'] || (urlObj && urlObj.searchParams.get('s')) || '');
+  return !!provided && timingSafeStrEqual(provided, HOOK_SECRET);
+}
+
+/** 处理 Claude Code 的 HTTP hook 请求（仅本机回环 + 防 CSRF + 密钥校验）。 */
+async function handleHookHttp(req, res, urlObj) {
+  if (!verifyLocalControlAuth(req, urlObj)) { sendJson(res, 403, {}); return; }
   if (req.method !== 'POST') { sendJson(res, 405, {}); return; }
   // “不做决策” = 200 + {}：CLI 继续走原生审批流程（桌面端弹窗）
   const noDecision = () => { try { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); } catch {} };
@@ -3043,10 +3160,13 @@ function startMirror(s) {
   sessionInfo = { session_id: s.sessionId, cwd: s.cwd, model: null, name: s.name || dm.title || '', permission_mode: dm.permissionMode || '', env: root.kind === 'wsl' ? ('WSL · ' + root.distro) : '', effort: dm.effort || '', ultracode: !!dm.ultracode };
   mirror = { sessionId: s.sessionId, pid: s.pid, file, offset: 0, pending: '', lastStatus: '', timer: null, regTimer: null, socketPath, token, root, lastStopText: '', modeSwitches: new Map(), isDesktop: String(s.entrypoint || '').startsWith('claude-desktop') && (!!s.hostSessionId || !!desktopRecordForCli(s.sessionId)), hostId: s.hostSessionId || '', waiting: 0 };
   log((attachMode === 'live' ? '真同步（管道可写）' : '只读镜像（无管道）') + '会话:', s.name || s.sessionId, '| pid', s.pid, '| 转录', file, '| 管道', socketPath ? '有' : '无', root.kind === 'wsl' ? '| WSL ' + root.distro : '');
-  // 历史回放：按祖先链重建完整对话（不广播，attach 时统一随 attached/history 下发）；回放后 offset 追到文件尾巴
+  // 先记录重建前文件大小，再按祖先链重建历史，避免窗口期内新写入的行被跳过
+  let initSize = 0;
+  try { initSize = fs.statSync(file).size; } catch { initSize = 0; }
   rebuildMirrorHistory(mirror);
-  try { mirror.offset = fs.statSync(file).size; } catch { mirror.offset = 0; }
+  mirror.offset = initSize;
   mirror.pending = '';
+  mirror.decoder = new StringDecoder('utf8');
   log('历史回放事件数:', transcript.length);
   mirror.timer = setInterval(readNewTranscript, 250);
   mirror.regTimer = setInterval(pollRegistry, 500);
@@ -3075,15 +3195,19 @@ function claudeArgs({ resume, fork, forkAt, model, permissionMode, effort, ephem
     // 允许运行中把模式切到 bypassPermissions（CLI 默认拒绝该模式，桌面端自己也带这个参数）
     '--allow-dangerously-skip-permissions',
   ];
-  if (effort) args.push('--effort', String(effort).replace(/[^a-z]/gi, ''));
-  if (model) args.push('--model', String(model).replace(/\s+/g, ''));
-  if (resume) {
-    args.push('--resume', resume);
-    if (forkAt) args.push('--resume-session-at', forkAt, '--fork-session');
+  if (effort) {
+    const cleanEffort = String(effort).trim().toLowerCase();
+    if (['low', 'medium', 'high', 'xhigh', 'max'].includes(cleanEffort)) args.push('--effort', cleanEffort);
+  }
+  const cleanModel = safeModelArg(model);
+  if (cleanModel) args.push('--model', cleanModel);
+  if (resume && UUID_RE.test(String(resume))) {
+    args.push('--resume', String(resume));
+    if (forkAt && UUID_RE.test(String(forkAt))) args.push('--resume-session-at', String(forkAt), '--fork-session');
     else if (fork) args.push('--fork-session');
   }
   // 分支（Fork / Rewind / Edit）由我们预先指定新会话 id：CLI 接受 --session-id 与 --fork-session 并用它写转录
-  if (newSid) args.push('--session-id', newSid);
+  if (newSid && UUID_RE.test(String(newSid))) args.push('--session-id', String(newSid));
   if (ephemeral) args.push('--no-session-persistence'); // 侧聊 / 临时分析：不写入磁盘、不能续接
   return args;
 }
@@ -3112,17 +3236,38 @@ function wslClaudeBin(root) {
   return bin;
 }
 
-/** 结束一个子进程及其整棵进程树：Windows 下 spawn 走 shell，child.pid 是 cmd.exe，单杀它会把真正的 claude.exe 留成孤儿。 */
+/** 结束一个子进程及其整棵进程树：Windows 用 taskkill /T /F，POSIX 杀整个进程组并在宽限后升级 SIGKILL。 */
 function killProcTree(c) {
   if (!c) return;
   if (IS_WIN && c.pid) {
     try { spawnSync('taskkill', ['/PID', String(c.pid), '/T', '/F'], { windowsHide: true, timeout: 4000 }); } catch {}
+    try { c.kill(); } catch {}
+    return;
+  }
+  if (c.pid) {
+    const pid = c.pid;
+    try { process.kill(-pid, 'SIGTERM'); } catch { try { c.kill('SIGTERM'); } catch {} }
+    const t = setTimeout(() => {
+      try { process.kill(-pid, 'SIGKILL'); } catch { try { c.kill('SIGKILL'); } catch {} }
+    }, 1500);
+    if (t.unref) t.unref();
+    return;
   }
   try { c.kill(); } catch {}
 }
 
+function expirePendingPermissions() {
+  for (const id of [...pendingPermissions.keys()]) {
+    const p = pendingPermissions.get(id);
+    pendingPermissions.delete(id);
+    if (p && p.source === 'hook') { try { p.respond(null); } catch {} }
+    broadcast({ type: 'permission_resolved', request_id: id, allow: false, expired: true });
+  }
+}
+
 function killChild() {
   spawnSeq++; // 计数只用于日志/调试；事件归属按 child.__killed 判断
+  expirePendingPermissions();
   if (!child) return;
   const c = child;
   child = null;
@@ -3133,7 +3278,7 @@ function killChild() {
 }
 
 function writeCli(obj) {
-  if (!child) return false;
+  if (!child || !child.stdin || child.stdin.destroyed || child.stdin.writableEnded || !child.stdin.writable) return false;
   try { child.stdin.write(JSON.stringify(obj) + '\n'); return true; } catch { return false; }
 }
 
@@ -3164,14 +3309,20 @@ function spawnChild(opts = {}) {
   if (root.kind === 'wsl') {
     // 会话在 WSL 里：经 wsl.exe 启动启动器 → 读 WSL settings.json 的 env → 运行 Linux 内的 claude（cwd 用 Linux 路径）
     const bin = wslClaudeBin(root);
-    ensureWslLauncher(root);
+    if (!ensureWslLauncher(root)) {
+      log('WSL 启动器写入失败，中止启动子进程');
+      if (pendingAttach) failPendingAttach('无法写入 WSL 启动器');
+      else broadcast({ type: 'notice', text: '无法写入 WSL 启动器，请检查 WSL 目录权限' });
+      return;
+    }
     log('启动 claude 子进程 [WSL ' + root.distro + ']: cwd =', cwd, '| args =', args.join(' '));
-    c = spawn('wsl.exe', ['-d', root.distro, '-u', root.user, '--cd', cwd, '--', 'node', WSL_LAUNCHER_PATH, bin, ...args], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    c = spawn('wsl.exe', ['-d', root.distro, '-u', root.user, '--cd', cwd, '--', 'node', wslLauncherPath(root), bin, ...args], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   } else {
-    log('启动 claude 子进程: cwd =', cwd, '| args =', args.join(' '));
-    // Windows 下用 shell:true 是为了找到 npm 的 claude.cmd；Linux/macOS 直接执行可执行文件
-    c = spawn(CLAUDE_BIN, args, { cwd, env: buildChildEnv(), shell: IS_WIN, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const launch = resolveClaudeLaunch(CLAUDE_BIN);
+    log('启动 claude 子进程: cwd =', cwd, '| bin =', launch.cmd, '| args =', args.join(' '));
+    c = spawn(launch.cmd, [...launch.prefix, ...args], { cwd, env: buildChildEnv(), shell: false, detached: !IS_WIN, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
   }
+  if (c.stdin) c.stdin.on('error', (e) => log('claude stdin 写入错误:', e.message));
   child = c;
   c.__killed = false;
   c.__sid = opts.newSid || sessionInfo.session_id || '';
@@ -3192,6 +3343,11 @@ function spawnChild(opts = {}) {
   c.stdout.on('data', (chunk) => {
     route(() => {
       stdoutBuf += chunk;
+      if (stdoutBuf.length > 32 * 1024 * 1024) {
+        log('警告：CLI stdout 单行超过 32MB，已丢弃异常缓冲');
+        stdoutBuf = '';
+        return;
+      }
       let i;
       while ((i = stdoutBuf.indexOf('\n')) >= 0) {
         const line = stdoutBuf.slice(0, i).trim();
@@ -3249,8 +3405,8 @@ function spawnChild(opts = {}) {
 function sideArgs() {
   const cwd = sessionInfo.cwd || CWD;
   const root = sessionRootFor(cwd);
-  const model = sessionInfo.model ? String(sessionInfo.model) : NEW_SESSION_MODEL;
-  return { cwd, root, model: model.includes('[') ? model : model, args: ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--permission-prompt-tool=stdio', '--permission-mode', 'plan', '--no-session-persistence'] };
+  const model = safeModelArg(sessionInfo.model) || safeModelArg(NEW_SESSION_MODEL) || 'claude-fable-5[1m]';
+  return { cwd, root, model, args: ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--permission-prompt-tool=stdio', '--permission-mode', 'plan', '--no-session-persistence'] };
 }
 /** 拉起/复用旁聊常驻子进程：问题走 stdin JSON 的 side_question（不再拼进 argv，Windows shell 也不会截断），
  *  带 history 可连续追问；--fork-session 让它继承主对话上下文但绝不写入主转录。
@@ -3270,20 +3426,25 @@ function ensureSideChild(fresh = false) {
     if (wait.parent && wait.file && wait.cut && findTranscript(wait.parent, cwd)) { resumeSid = wait.parent; waitCut = wait.cut; }
     else noResume = true;
   }
-  const args = (fresh || noResume) ? [...baseArgs, '--model', model]
-    : waitCut ? [...baseArgs, '--model', model, '--resume', resumeSid, '--resume-session-at', waitCut, '--fork-session']
-    : [...baseArgs, '--model', model, '--resume', resumeSid, '--fork-session'];
+  const safeResumeSid = UUID_RE.test(String(resumeSid || '')) ? String(resumeSid) : '';
+  const safeWaitCut = UUID_RE.test(String(waitCut || '')) ? String(waitCut) : '';
+  const args = (fresh || noResume || !safeResumeSid) ? [...baseArgs, '--model', model]
+    : safeWaitCut ? [...baseArgs, '--model', model, '--resume', safeResumeSid, '--resume-session-at', safeWaitCut, '--fork-session']
+    : [...baseArgs, '--model', model, '--resume', safeResumeSid, '--fork-session'];
   const mySeq = ++sideSpawnSeq;
   sideBuf = '';
   let c;
   try {
     if (root.kind === 'wsl') {
-      const bin = wslClaudeBin(root); ensureWslLauncher(root);
-      c = spawn('wsl.exe', ['-d', root.distro, '-u', root.user, '--cd', cwd, '--', 'node', WSL_LAUNCHER_PATH, bin, ...args], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      const bin = wslClaudeBin(root);
+      if (!ensureWslLauncher(root)) { log('旁聊 WSL 启动器写入失败'); return false; }
+      c = spawn('wsl.exe', ['-d', root.distro, '-u', root.user, '--cd', cwd, '--', 'node', wslLauncherPath(root), bin, ...args], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     } else {
-      c = spawn(CLAUDE_BIN, args, { cwd, env: buildChildEnv(), shell: IS_WIN, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      const launch = resolveClaudeLaunch(CLAUDE_BIN);
+      c = spawn(launch.cmd, [...launch.prefix, ...args], { cwd, env: buildChildEnv(), shell: false, detached: !IS_WIN, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     }
   } catch (e) { log('旁聊子进程启动失败:', e.message); return false; }
+  if (c.stdin) c.stdin.on('error', (e) => log('旁聊 stdin 写入错误:', e.message));
   sideChild = c;
   sideChildFresh = !!fresh;
   log(fresh ? '旁聊子进程已启动（常驻 · 新对话，不继承主会话上下文）:' : '旁聊子进程已启动（常驻 · fork 副本不落盘）:', root.kind === 'wsl' ? '[WSL ' + root.distro + '] ' : '', 'cwd', cwd);
@@ -3291,6 +3452,7 @@ function ensureSideChild(fresh = false) {
   c.stdout.on('data', (chunk) => {
     if (mySeq !== sideSpawnSeq) return;
     sideBuf += chunk;
+    if (sideBuf.length > 16 * 1024 * 1024) { sideBuf = ''; return; }
     let i;
     while ((i = sideBuf.indexOf('\n')) >= 0) {
       const line = sideBuf.slice(0, i).trim(); sideBuf = sideBuf.slice(i + 1);
@@ -3777,6 +3939,7 @@ function broadcastAttached() {
 
 function resetConversation() {
   releaseHookPendings('切换会话');
+  expirePendingPermissions();
   clearTranscript();
   cancelThinkTimer();
   activity = null; turnAnchor = 0;
@@ -4163,19 +4326,26 @@ const desktopImportedSids = new Set();
 function isClaudeDesktopRunning(cb) {
   if (IS_WIN) {
     execFile('tasklist.exe', ['/FI', 'IMAGENAME eq Claude.exe', '/NH'], { windowsHide: true, timeout: 3000 }, (err, stdout) => {
-      cb(!err && /claude\.exe/i.test(String(stdout || '')));
+      if (err) { cb('unknown'); return; }
+      cb(/claude\.exe/i.test(String(stdout || '')) ? 'running' : 'stopped');
     });
     return;
   }
   if (process.platform === 'darwin') {
-    execFile('pgrep', ['-x', 'Claude'], { timeout: 3000 }, (err) => cb(!err));
+    execFile('pgrep', ['-x', 'Claude'], { timeout: 3000 }, (err) => {
+      if (!err) { cb('running'); return; }
+      cb(err.code === 1 ? 'stopped' : 'unknown');
+    });
     return;
   }
   if (process.platform === 'linux') {
-    execFile('pgrep', ['-fi', 'claude-desktop'], { timeout: 3000 }, (err) => cb(!err));
+    execFile('pgrep', ['-fi', 'claude-desktop'], { timeout: 3000 }, (err) => {
+      if (!err) { cb('running'); return; }
+      cb(err.code === 1 ? 'stopped' : 'unknown');
+    });
     return;
   }
-  cb(false);
+  cb('unknown');
 }
 function autoImportToDesktop(sid, { force = false, silent = true, ws = null } = {}) {
   const notify = (text) => { if (!silent && ws) sendTo(ws, { type: 'notice', text }); };
@@ -4217,8 +4387,8 @@ function autoImportToDesktop(sid, { force = false, silent = true, ws = null } = 
     notify('请先发一条消息让对话落盘，首轮完成后会自动同步到桌面端');
     return;
   }
-  isClaudeDesktopRunning((running) => {
-    if (!running) {
+  isClaudeDesktopRunning((state) => {
+    if (state !== 'running') {
       log('跳过自动导入桌面端（未检测到正在运行的 Claude 桌面端）:', sid.slice(0, 8));
       notify('未检测到正在运行的 Claude 桌面端，请先打开桌面端再重试');
       return;
@@ -4326,7 +4496,7 @@ function failAttach(text) {
 
 /** 手机端打开某个会话。live 桌面会话 → 只读镜像；fork=true → 派生副本由手机控制；历史会话 → 直接续接。 */
 function attachSession(sid, fork, opts = {}, ws = null, resumeReq = null) {
-  if (!sid) { failAttach('会话 ID 为空，无法打开'); return; }
+  if (!sid || !UUID_RE.test(String(sid))) { failAttach('会话 ID 无效，无法打开'); return; }
   // 桌面端 Rewind / Fork 之后旧 cli id 会被换掉（记在记录的 priorCliSessionIds / rewindEdges 里）：
   // 点的是旧 id 时自动跳到该桌面会话现在正在用的 cli 会话
   try {
@@ -4535,8 +4705,9 @@ function updateOverride(sid, patch) {
 
 /** 把 custom-title 行追加到转录文件（CLI 的 /rename 也是这么做的），续接/恢复时 CLI 会显示新名字。 */
 function appendCustomTitle(sid, name) {
+  if (!UUID_RE.test(String(sid || ''))) return false;
   try {
-    const file = (mirror && mirror.file) || findTranscript(sid, sessionInfo.cwd || '');
+    const file = (mirror && mirror.sessionId === sid && mirror.file) || findTranscript(sid, sessionInfo.cwd || '');
     if (!file) return false;
     fs.appendFileSync(file, JSON.stringify({ type: 'custom-title', customTitle: name, sessionId: sid }) + '\n');
     return true;
@@ -4548,29 +4719,34 @@ function sessionRootFor(cwd) {
   return childRoot || (mirror && mirror.root) || (wait && wait.root) || findRootForCwd(cwd || sessionInfo.cwd || '') || winRoot();
 }
 
-/** 在会话的工作目录里执行一条命令（Windows 本机直接跑；WSL 经 wsl.exe --cd）。返回 { ok, out, err }。 */
-function runInSession(root, cwd, cmd, args, timeout = 8000) {
-  try {
-    let r;
-    if (root && root.kind === 'wsl') {
-      r = spawnSync('wsl.exe', ['-d', root.distro, '-u', root.user, '--cd', cwd, '--', cmd, ...args], { timeout, windowsHide: true });
-    } else {
-      r = spawnSync(cmd, args, { cwd, timeout, windowsHide: true });
-    }
-    const out = r && r.stdout ? r.stdout.toString('utf8') : '';
-    const err = r && r.stderr ? r.stderr.toString('utf8') : '';
-    return { ok: !!r && r.status === 0, out, err: err || (r && r.error ? r.error.message : '') };
-  } catch (e) { return { ok: false, out: '', err: e.message }; }
+/** 在会话的工作目录里异步执行一条命令（不阻塞事件循环）。返回 Promise<{ ok, out, err }>。 */
+function runInSessionAsync(root, cwd, cmd, args, timeout = 8000) {
+  return new Promise((resolve) => {
+    const cb = (err, stdout, stderr) => {
+      const out = stdout ? String(stdout) : '';
+      const errStr = stderr ? String(stderr) : (err ? err.message : '');
+      resolve({ ok: !err, out, err: errStr });
+    };
+    try {
+      if (root && root.kind === 'wsl') {
+        execFile('wsl.exe', ['-d', root.distro, '-u', root.user, '--cd', cwd, '--', cmd, ...args], { timeout, windowsHide: true, maxBuffer: 2 * 1024 * 1024 }, cb);
+      } else {
+        execFile(cmd, args, { cwd, timeout, windowsHide: true, maxBuffer: 2 * 1024 * 1024 }, cb);
+      }
+    } catch (e) { resolve({ ok: false, out: '', err: e.message }); }
+  });
 }
 
-function gitInfoFor(root, cwd) {
-  const top = runInSession(root, cwd, 'git', ['rev-parse', '--show-toplevel']);
+async function gitInfoForAsync(root, cwd) {
+  const top = await runInSessionAsync(root, cwd, 'git', ['rev-parse', '--show-toplevel'], 5000);
   if (!top.ok) return { type: 'git', ok: false, error: (top.err || '不是 git 仓库').trim().split('\n')[0].slice(0, 200), cwd };
-  const branch = runInSession(root, cwd, 'git', ['rev-parse', '--abbrev-ref', 'HEAD']);
-  const status = runInSession(root, cwd, 'git', ['status', '--porcelain=v1', '-b']);
-  const stat = runInSession(root, cwd, 'git', ['diff', '--stat', '--no-color']);
-  const statCached = runInSession(root, cwd, 'git', ['diff', '--cached', '--stat', '--no-color']);
-  const log = runInSession(root, cwd, 'git', ['log', '-6', '--pretty=format:%h%x09%s%x09%ar']);
+  const [branch, status, stat, statCached, gitLog] = await Promise.all([
+    runInSessionAsync(root, cwd, 'git', ['rev-parse', '--abbrev-ref', 'HEAD'], 5000),
+    runInSessionAsync(root, cwd, 'git', ['status', '--porcelain=v1', '-b'], 5000),
+    runInSessionAsync(root, cwd, 'git', ['diff', '--stat', '--no-color'], 5000),
+    runInSessionAsync(root, cwd, 'git', ['diff', '--cached', '--stat', '--no-color'], 5000),
+    runInSessionAsync(root, cwd, 'git', ['log', '-6', '--pretty=format:%h%x09%s%x09%ar'], 5000),
+  ]);
   let ahead = 0, behind = 0;
   const changes = [];
   for (const line of (status.out || '').split('\n')) {
@@ -4583,7 +4759,7 @@ function gitInfoFor(root, cwd) {
     const m = /^(.{1,2}) (.+)$/.exec(line);
     if (m) changes.push({ status: m[1].trim(), path: m[2] });
   }
-  const commits = (log.out || '').split('\n').filter(Boolean).map((l) => { const [hash, subject, when] = l.split('\t'); return { hash, subject, when }; });
+  const commits = (gitLog.out || '').split('\n').filter(Boolean).map((l) => { const [hash, subject, when] = l.split('\t'); return { hash, subject, when }; });
   return {
     type: 'git', ok: true, cwd, root: top.out.trim(),
     branch: (branch.out || '').trim(), ahead, behind, changes, commits,
@@ -4591,8 +4767,34 @@ function gitInfoFor(root, cwd) {
   };
 }
 
+function isAllowedGitCwd(candidate) {
+  const s = String(candidate || '').trim();
+  if (!s) return false;
+  const norm = (x) => IS_WIN && !String(x).startsWith('/') ? path.resolve(String(x)).toLowerCase() : String(x).replace(/\/+$/, '');
+  const want = norm(s);
+  if (sessionInfo.cwd && norm(sessionInfo.cwd) === want) return true;
+  if (CWD && norm(CWD) === want) return true;
+  try {
+    const projs = listProjects();
+    if (projs && Array.isArray(projs.items) && projs.items.some((p) => p && p.cwd && norm(p.cwd) === want)) return true;
+  } catch {}
+  return false;
+}
+
+function realPathWithin(baseFs, targetFs) {
+  try {
+    const realBase = fs.realpathSync(baseFs);
+    const realTarget = fs.realpathSync(targetFs);
+    const norm = (x) => IS_WIN ? x.toLowerCase() : x;
+    const rb = norm(realBase);
+    const rt = norm(realTarget);
+    const sep = rb.endsWith(path.sep) ? '' : path.sep;
+    return rt === rb || rt.startsWith(rb + sep);
+  } catch { return false; }
+}
+
 function sessionAbsPath(root, cwd, rel) {
-  // 只允许访问会话工作目录内的文件（相对路径或落在 cwd 下的绝对路径）
+  // 只允许访问会话工作目录内的真实路径（拒绝符号链接逃逸）
   if (root && root.kind === 'wsl') {
     const base = String(cwd || '').replace(/\/+$/, '');
     let p = String(rel || '').trim();
@@ -4601,11 +4803,16 @@ function sessionAbsPath(root, cwd, rel) {
     if (!p.startsWith('/')) p = base + '/' + p;
     p = path.posix.normalize(p);
     if (p !== base && !p.startsWith(base + '/')) return null;
-    return { linux: p, fs: root.uncBase + p };
+    const baseFs = root.uncBase + base;
+    const targetFs = root.uncBase + p;
+    if (!realPathWithin(baseFs, targetFs)) return null;
+    return { linux: p, fs: targetFs };
   }
   const base = path.resolve(cwd || '');
   const p = path.resolve(base, String(rel || '').trim() || '.');
-  if (p !== base && !p.startsWith(base + path.sep)) return null;
+  const norm = (x) => IS_WIN ? x.toLowerCase() : x;
+  if (norm(p) !== norm(base) && !norm(p).startsWith(norm(base) + path.sep)) return null;
+  if (!realPathWithin(base, p)) return null;
   return { linux: p, fs: p };
 }
 
@@ -4813,18 +5020,19 @@ function attachmentMetaFromBlock(b) {
   return null;
 }
 
-/** 附件落盘：返回保存后的路径（WSL 会话写到 WSL 的 /tmp，Windows 会话写到 ~/.claude-remote/uploads）。 */
+/** 附件落盘：返回保存后的路径（WSL 会话写到用户私有目录 ~/.claude-remote/uploads，Windows 写到 ~/.claude-remote/uploads）。 */
 function saveAttachment(root, sid, att, idx) {
   const raw = String(att.name || ('附件' + (idx + 1)));
   const safe = raw.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 80) || ('附件' + (idx + 1));
   const data = Buffer.from(String(att.data || ''), 'base64');
   if (!data.length) return null;
   const name = Date.now().toString(36) + '-' + idx + '-' + safe;
+  const sidPrefix = UUID_RE.test(String(sid || '')) ? String(sid).slice(0, 8) : 'misc';
   if (root && root.kind === 'wsl') {
-    const dir = '/tmp/claude-remote-uploads';
+    const dir = root.linuxHome + '/.claude-remote/uploads/' + sidPrefix;
     try { fs.mkdirSync(root.uncBase + dir, { recursive: true }); fs.writeFileSync(root.uncBase + dir + '/' + name, data); return { path: dir + '/' + name, name: raw, kind: att.kind || 'file' }; } catch { return null; }
   }
-  const dir = path.join(CLAUDE_REMOTE_DIR, 'uploads', String(sid || 'new').slice(0, 8));
+  const dir = path.join(CLAUDE_REMOTE_DIR, 'uploads', sidPrefix);
   try { fs.mkdirSync(dir, { recursive: true }); const p = path.join(dir, name); fs.writeFileSync(p, data); return { path: p, name: raw, kind: att.kind || 'file' }; } catch { return null; }
 }
 
@@ -4972,7 +5180,9 @@ function handleClientMessage(ws, msg) {
       break;
     case 'user_message': {
       const text = typeof msg.text === 'string' ? msg.text.trim() : '';
-      const attachments = Array.isArray(msg.attachments) ? msg.attachments.filter((a) => a && typeof a.data === 'string' && a.data.length <= 16 * 1024 * 1024) : [];
+      const attachments = Array.isArray(msg.attachments)
+        ? msg.attachments.filter((a) => a && typeof a.data === 'string' && a.data.length <= 16 * 1024 * 1024).slice(0, 8)
+        : [];
       if (!text && !attachments.length) return;
       if (attachMode === 'waiting') { sendTo(ws, { type: 'notice', text: WAIT_HINT }); return; }
       if (attachMode === 'mirror') { sendTo(ws, { type: 'notice', text: MIRROR_HINT }); return; }
@@ -5113,9 +5323,11 @@ function handleClientMessage(ws, msg) {
       sendTo(ws, listProjects());
       break;
     case 'get_git': {
-      const cwd = (typeof msg.cwd === 'string' && msg.cwd) || sessionInfo.cwd || CWD;
-      const root = (typeof msg.cwd === 'string' && msg.cwd) ? (findRootForCwd(cwd) || winRoot()) : sessionRootFor(cwd);
-      sendTo(ws, gitInfoFor(root, cwd));
+      const reqCwd = typeof msg.cwd === 'string' && msg.cwd ? msg.cwd : '';
+      const cwd = reqCwd ? (isAllowedGitCwd(reqCwd) ? reqCwd : '') : (sessionInfo.cwd || CWD);
+      if (!cwd) { sendTo(ws, { type: 'git', ok: false, error: '不允许查询非会话工作目录的 Git 状态', cwd: reqCwd }); break; }
+      const root = reqCwd ? (findRootForCwd(cwd) || winRoot()) : sessionRootFor(cwd);
+      gitInfoForAsync(root, cwd).then((res) => sendTo(ws, res)).catch((e) => sendTo(ws, { type: 'git', ok: false, error: e.message, cwd }));
       break;
     }
     case 'list_files': {
@@ -5239,66 +5451,193 @@ function handleClientMessage(ws, msg) {
   }
 }
 
-// ---------- HTTP + WebSocket ----------
+// ---------- HTTP + WebSocket（默认本机 + Tailscale；可配置启用局域网） ----------
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const server = http.createServer((req, res) => {
-  const url = new URL(req.url, 'http://x');
+function isTailscaleIPv4(ip) {
+  const m = /^100\.(\d+)\.(\d+)\.(\d+)$/.exec(String(ip || ''));
+  if (!m) return false;
+  const second = Number(m[1]);
+  return second >= 64 && second <= 127;
+}
+function networkIPv4Summary() {
+  const tailscale = [];
+  const lan = [];
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const ni of list || []) {
+      if (ni.family !== 'IPv4' || ni.internal) continue;
+      if (isTailscaleIPv4(ni.address)) tailscale.push(ni.address);
+      else lan.push(ni.address);
+    }
+  }
+  return { tailscale: [...new Set(tailscale)], lan: [...new Set(lan)] };
+}
+function resolveBindHosts() {
+  const { tailscale } = networkIPv4Summary();
+  const m = HOST_MODE.toLowerCase();
+  if (m === '0.0.0.0' || m === 'all' || m === '*') return ['0.0.0.0'];
+  if (m === '127.0.0.1' || m === 'localhost' || m === 'loopback') return ['127.0.0.1'];
+  if (m === 'lan') return ['0.0.0.0'];
+  if (m === 'auto' || m === 'tailscale') {
+    if (ALLOW_LAN) return ['0.0.0.0'];
+    return [...new Set(['127.0.0.1', ...tailscale])];
+  }
+  return [...new Set(['127.0.0.1', HOST_MODE])];
+}
+function allowedHostSet() {
+  const { tailscale, lan } = networkIPv4Summary();
+  const s = new Set(['127.0.0.1', 'localhost', '[::1]', ...tailscale, ...ALLOWED_HOSTS]);
+  if (ALLOW_LAN || HOST_MODE === '0.0.0.0' || HOST_MODE === 'lan' || HOST_MODE === 'all') {
+    for (const ip of lan) s.add(ip);
+  }
+  if (HOST_MODE && !['auto', 'tailscale', 'loopback', 'lan', 'all', '0.0.0.0', '*'].includes(HOST_MODE.toLowerCase())) {
+    s.add(HOST_MODE.toLowerCase());
+  }
+  return s;
+}
+function isHostAllowed(req) {
+  const raw = String(req.headers.host || '').trim().toLowerCase();
+  if (!raw) return true;
+  if (ALLOWED_HOSTS.has(raw)) return true;
+  const hostOnly = raw.startsWith('[') ? raw.slice(0, raw.indexOf(']') + 1) : raw.split(':')[0];
+  return allowedHostSet().has(hostOnly);
+}
+function isUpgradeAllowed(req) {
+  if (!isHostAllowed(req)) return false;
+  const orig = String(req.headers.origin || '').trim();
+  if (!orig) return true; // 原生客户端（如 Android OkHttp）不带 Origin
+  try {
+    const u = new URL(orig);
+    const reqHost = String(req.headers.host || '').trim().toLowerCase();
+    if (u.host.toLowerCase() === reqHost) return true;
+    if (ALLOWED_ORIGINS.has(u.origin.toLowerCase()) || ALLOWED_ORIGINS.has(u.host.toLowerCase())) return true;
+    return false;
+  } catch { return false; }
+}
+
+const AUTH_FAIL_WINDOW_MS = 10 * 60 * 1000;
+const AUTH_LOCK_MS = 10 * 60 * 1000;
+const AUTH_MAX_FAILS = 5;
+const MAX_UNAUTH_CONNS = 16;
+const authFailsByIp = new Map();
+let unauthConns = 0;
+
+function checkAuthRateLimit(ip) {
+  const rec = authFailsByIp.get(ip);
+  if (!rec) return { blocked: false };
+  const now = Date.now();
+  if (rec.lockedUntil && now < rec.lockedUntil) return { blocked: true, retryAfterMs: rec.lockedUntil - now };
+  if (now - rec.firstAt > AUTH_FAIL_WINDOW_MS) { authFailsByIp.delete(ip); return { blocked: false }; }
+  return { blocked: false };
+}
+function recordAuthFail(ip) {
+  const now = Date.now();
+  let rec = authFailsByIp.get(ip);
+  if (!rec || now - rec.firstAt > AUTH_FAIL_WINDOW_MS) rec = { count: 0, firstAt: now, lockedUntil: 0 };
+  rec.count++;
+  if (rec.count >= AUTH_MAX_FAILS) rec.lockedUntil = now + AUTH_LOCK_MS;
+  authFailsByIp.set(ip, rec);
+  if (authFailsByIp.size > 1000) {
+    for (const [k, v] of authFailsByIp) {
+      if (now - v.firstAt > AUTH_FAIL_WINDOW_MS && (!v.lockedUntil || now >= v.lockedUntil)) authFailsByIp.delete(k);
+    }
+  }
+}
+
+function handleHttpRequest(req, res) {
+  let url;
+  try { url = new URL(req.url || '/', 'http://127.0.0.1'); }
+  catch { sendJson(res, 400, { ok: false, error: 'bad url' }); return; }
+
   if (url.pathname === '/hook/permission') {
-    handleHookHttp(req, res).catch((e) => { log('hook 处理出错:', e.message); sendJson(res, 200, {}); });
+    handleHookHttp(req, res, url).catch((e) => { log('hook 处理出错:', e.message); sendJson(res, 200, {}); });
     return;
   }
   if (url.pathname === '/health') {
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'claude-remote', pid: process.pid, followDesktop: FOLLOW_DESKTOP, scriptPath: __filename, scriptMtime: SCRIPT_MTIME, mode: attachMode, session_id: sessionInfo.session_id, busy, hasChild: !!child, parked: [...parkedCtxs.entries()].map(([sid, c]) => ({ session_id: sid, busy: !!c.busy, hasChild: !!c.child && !c.child.__killed })), hasPipe: !!(mirror && mirror.token), hookInstalled: hookInstalled(), wslHookInstalled: wslRoots().map((r) => ({ distro: r.distro, installed: hookInstalled(r) })), wslRoots: wslRoots().length, hookHits, clients: clients.size, cwd: sessionInfo.cwd || CWD, platform: process.platform }));
+    const trustedLocal = isLoopbackRemote(req) && isLoopbackHostHeader(req) && !hasForeignOrigin(req);
+    const hasSecret = HOOK_SECRET && timingSafeStrEqual(String(req.headers['x-hook-secret'] || ''), HOOK_SECRET);
+    const hasToken = timingSafeStrEqual(String(req.headers['x-auth-token'] || ''), TOKEN);
+    if (!trustedLocal && !hasSecret && !hasToken) {
+      sendJson(res, 200, { ok: true, service: 'claude-remote' });
+      return;
+    }
+    sendJson(res, 200, {
+      ok: true, service: 'claude-remote', pid: process.pid, followDesktop: FOLLOW_DESKTOP,
+      host: HOST_MODE, allowLan: ALLOW_LAN, tokenHash: TOKEN_HASH,
+      scriptPath: __filename, scriptMtime: SCRIPT_MTIME, mode: attachMode,
+      session_id: sessionInfo.session_id, busy, hasChild: !!child,
+      parked: [...parkedCtxs.entries()].map(([sid, c]) => ({ session_id: sid, busy: !!c.busy, hasChild: !!c.child && !c.child.__killed })),
+      hasPipe: !!(mirror && mirror.token), hookInstalled: hookInstalled(),
+      wslHookInstalled: wslRoots().map((r) => ({ distro: r.distro, installed: hookInstalled(r) })),
+      wslRoots: wslRoots().length, hookHits, clients: clients.size, cwd: sessionInfo.cwd || CWD, platform: process.platform,
+    });
     return;
   }
   if (url.pathname === '/shutdown' && req.method === 'POST') {
-    const remote = req.socket.remoteAddress || '';
-    const loop = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
-    if (!loop) { sendJson(res, 403, { ok: false }); return; }
+    if (!verifyLocalControlAuth(req, url)) { sendJson(res, 403, { ok: false }); return; }
     sendJson(res, 200, { ok: true });
     log('收到本机 /shutdown 请求，正在退出…');
     setTimeout(shutdown, 60);
     return;
   }
   if (url.pathname === '/' || url.pathname === '/index.html') {
+    if (!isHostAllowed(req)) { res.writeHead(403); res.end('forbidden host'); return; }
     try {
       const html = fs.readFileSync(path.join(PUBLIC_DIR, 'index.html'));
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'x-frame-options': 'DENY', 'x-content-type-options': 'nosniff' });
       res.end(html);
       return;
     } catch {}
   }
   res.writeHead(404); res.end('not found');
-});
+}
 
-const wss = new WebSocketServer({ server, path: '/ws' });
-server.on('upgrade', (req, socket) => { log('ws upgrade 请求:', req.url, 'from', req.socket.remoteAddress); socket.on('error', (e) => log('upgrade socket error:', e.message)); });
+const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
 wss.on('error', (e) => log('wss error:', e.message));
 
+function cleanupWsSidePending(ws) {
+  for (const [id, p] of [...sidePending.entries()]) {
+    if (p.ws === ws) {
+      sidePending.delete(id);
+      if (p.timer) clearTimeout(p.timer);
+    }
+  }
+}
+
 wss.on('connection', (ws, req) => {
-  log('ws 连接建立, from', req.socket.remoteAddress);
+  const remoteIp = req.socket.remoteAddress || 'unknown';
+  log('ws 连接建立, from', remoteIp);
+  ws.__alive = true;
+  ws.on('pong', () => { ws.__alive = true; });
   ws.on('error', (e) => log('ws client error:', e.message));
   let authed = false;
+  let unauthTracked = true;
+  unauthConns++;
+  const releaseUnauth = () => { if (unauthTracked) { unauthTracked = false; unauthConns = Math.max(0, unauthConns - 1); } };
   const authTimer = setTimeout(() => { if (!authed) ws.close(4001, 'auth timeout'); }, 10000);
 
   ws.on('message', (data) => {
     let msg; try { msg = JSON.parse(data.toString()); } catch { return; }
     if (!authed) {
-      if (msg.type === 'auth' && String(msg.token) === TOKEN) {
-        authed = true; clearTimeout(authTimer); clients.add(ws);
+      const lim = checkAuthRateLimit(remoteIp);
+      if (lim.blocked) {
+        sendTo(ws, { type: 'auth_failed', retry_after_ms: lim.retryAfterMs });
+        ws.close(4029, 'too many attempts');
+        return;
+      }
+      if (msg.type === 'auth' && typeof msg.token === 'string' && timingSafeStrEqual(msg.token, TOKEN)) {
+        authFailsByIp.delete(remoteIp);
+        authed = true; clearTimeout(authTimer); releaseUnauth(); clients.add(ws);
         log('客户端已认证, 当前在线', clients.size);
         const mi = modelsInfo();
-        // active 用空串而不是 null：安卓 org.json 的 optString 会把 JSON null 读成字符串 "null"（truthy），导致登录页误以为服务端已有活动会话、不再自动打开会话
         sendTo(ws, { type: 'hello', cwd: CWD, default_cwd: CWD, active: attachMode !== 'none' ? sessionInfo.session_id : '', busy, mode: attachMode, platform: process.platform, models: mi.models, efforts: mi.efforts, default_effort: mi.default_effort, default_model: mi.default_model });
         sendTo(ws, sessionDirsPayload());
         const skipAutoAttach = !!(msg.reconnect && typeof msg.screen === 'string' && msg.screen && msg.screen !== 'chat');
-        if (attachMode !== 'none' && !skipAutoAttach) { // 服务端已有活动会话（重连或另一台设备正在使用）→ 直接进入或增量续接
+        if (attachMode !== 'none' && !skipAutoAttach) {
           sendAttachedTo(ws, msg);
         }
-        // 后台再扫描并下发完整会话列表，避免阻塞首屏目录展示或秒进运行中会话
         setImmediate(() => { if (ws.readyState === 1) sendTo(ws, sessionsPayload()); });
       } else {
+        recordAuthFail(remoteIp);
         sendTo(ws, { type: 'auth_failed' });
         ws.close(4003, 'bad token');
       }
@@ -5306,9 +5645,26 @@ wss.on('connection', (ws, req) => {
     }
     try { handleClientMessage(ws, msg); } catch (e) { log('处理客户端消息出错:', e.message); }
   });
-  ws.on('close', () => { clearTimeout(authTimer); clients.delete(ws); if (clients.size === 0) { releaseHookPendings('手机已断开'); killSideChild(); } });
-  ws.on('error', () => { clearTimeout(authTimer); clients.delete(ws); if (clients.size === 0) { releaseHookPendings('手机已断开'); killSideChild(); } });
+  const onLeave = () => {
+    clearTimeout(authTimer);
+    releaseUnauth();
+    cleanupWsSidePending(ws);
+    clients.delete(ws);
+    if (clients.size === 0) { releaseHookPendings('手机已断开'); killSideChild(); }
+  };
+  ws.on('close', onLeave);
+  ws.on('error', onLeave);
 });
+
+// WebSocket 心跳：每 30 秒 ping 一次，清理半开死连接，避免审批一直卡在等待已断线的手机
+const wsHeartbeatTimer = setInterval(() => {
+  for (const c of [...clients]) {
+    if (c.__alive === false) { try { c.terminate(); } catch {} continue; }
+    c.__alive = false;
+    try { c.ping(); } catch { try { c.terminate(); } catch {} }
+  }
+}, 30000);
+if (wsHeartbeatTimer.unref) wsHeartbeatTimer.unref();
 
 // 监听所有桌面端/终端活跃会话的状态：任意正在跑的会话从 busy 变为 idle（或退出）时，向在线客户端推送完成提醒
 // 顺带清理过期的已结束后台任务（超过 BG_DONE_TTL_MS 自动消失；在运行中的任务不受影响）
@@ -5319,7 +5675,6 @@ setInterval(() => {
     bgPrune();
     if (bgTasks.size !== before) { bgChanged = true; flushBg(); }
   } catch {}
-  // 后台手机会话的空闲回收：轮次结束后还保留一段时间供随时切回；正在生成（busy）或等待/启动中的一直保留
   try {
     const now = Date.now();
     for (const [sid, ctx] of [...parkedCtxs]) {
@@ -5344,16 +5699,6 @@ setInterval(() => {
   } catch {}
 }, 3000);
 
-function lanAddresses() {
-  const out = [];
-  for (const list of Object.values(os.networkInterfaces())) {
-    for (const ni of list || []) {
-      if (ni.family === 'IPv4' && !ni.internal) out.push(ni.address);
-    }
-  }
-  return out;
-}
-
 let desktopWatchTimer = null;
 function startDesktopWatchdog() {
   if (!FOLLOW_DESKTOP) return;
@@ -5365,9 +5710,10 @@ function startDesktopWatchdog() {
     checking = true;
     try { reconcileDesktopForkLinks(); } catch {}
     try { reconcileWslDesktopRecords(); } catch {}
-    isClaudeDesktopRunning((running) => {
+    isClaudeDesktopRunning((state) => {
       checking = false;
-      if (running) { missed = 0; return; }
+      if (state === 'running') { missed = 0; return; }
+      if (state === 'unknown') return; // 探测超时/出错不计为桌面端已退出
       missed++;
       if (missed >= 2) {
         log('检测到 Claude 桌面端已关闭，桥接服务同步退出');
@@ -5378,13 +5724,25 @@ function startDesktopWatchdog() {
   if (desktopWatchTimer.unref) desktopWatchTimer.unref();
 }
 
-server.listen(PORT, '0.0.0.0', () => {
-  const ips = lanAddresses();
+const httpServers = [];
+const bindHosts = resolveBindHosts();
+let startedCount = 0;
+let bootDone = false;
+
+function onAllListening() {
+  if (bootDone) return;
+  bootDone = true;
+  const { tailscale, lan } = networkIPv4Summary();
+  const lanExposed = bindHosts.includes('0.0.0.0');
   console.log('==============================================');
   console.log(' Claude 远程桥接服务已启动');
-  console.log(' 访问令牌 :', TOKEN, '  (手机端/浏览器里填这个)');
+  console.log(' 监听模式 :', lanExposed ? '本机 + Tailscale + 局域网 (0.0.0.0)' : ('本机 + Tailscale (' + bindHosts.join(', ') + ')'));
+  console.log(' 访问令牌 : 已加载（指纹 ' + TOKEN_HASH + '，完整令牌见 ~/.claude-remote/config.json）');
   console.log(' 本机地址 : ws://127.0.0.1:' + PORT + '/ws');
-  for (const ip of ips) console.log(' 局域网   : ws://' + ip + ':' + PORT + '/ws');
+  for (const ip of tailscale) console.log(' Tailscale: ws://' + ip + ':' + PORT + '/ws');
+  if (lanExposed) {
+    for (const ip of lan) console.log(' 局域网   : ws://' + ip + ':' + PORT + '/ws');
+  }
   console.log(' 浏览器测试: http://127.0.0.1:' + PORT + '/');
   console.log(' 新会话默认目录:', CWD);
   if (FOLLOW_DESKTOP) console.log(' 生命周期 : 随 Claude 桌面端自动启停');
@@ -5395,18 +5753,56 @@ server.listen(PORT, '0.0.0.0', () => {
   for (const ms of [2500, 6000]) { const t = setTimeout(() => { try { reconcileDesktopForkLinks(); try { reconcileWslDesktopRecords(); } catch {} } catch {} }, ms); if (t.unref) t.unref(); }
   startDesktopWatchdog();
   if (SESSION_ARG) attachSession(SESSION_ARG, false);
-});
+}
+
+for (const host of bindHosts) {
+  const srv = http.createServer((req, res) => {
+    try { handleHttpRequest(req, res); }
+    catch (e) { log('HTTP 请求处理异常:', e.message); try { if (!res.headersSent) sendJson(res, 500, { ok: false }); } catch {} }
+  });
+  srv.on('upgrade', (req, socket, head) => {
+    socket.on('error', (e) => log('upgrade socket error:', e.message));
+    let url;
+    try { url = new URL(req.url || '/', 'http://127.0.0.1'); }
+    catch { socket.write('HTTP/1.1 400 Bad Request\r\n\r\n'); socket.destroy(); return; }
+    if (url.pathname !== '/ws') { socket.write('HTTP/1.1 404 Not Found\r\n\r\n'); socket.destroy(); return; }
+    if (!isUpgradeAllowed(req)) {
+      log('拒绝非法 ws upgrade:', req.headers.host || '', req.headers.origin || '', 'from', req.socket.remoteAddress);
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n'); socket.destroy(); return;
+    }
+    const remoteIp = req.socket.remoteAddress || 'unknown';
+    if (checkAuthRateLimit(remoteIp).blocked || unauthConns >= MAX_UNAUTH_CONNS) {
+      socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n'); socket.destroy(); return;
+    }
+    log('ws upgrade 请求:', req.url, 'from', remoteIp);
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+  });
+  srv.on('error', (e) => {
+    log('监听失败 (' + host + ':' + PORT + '):', e.message);
+    if (host === '127.0.0.1' || host === '0.0.0.0') process.exit(1);
+    startedCount++;
+    if (startedCount >= bindHosts.length) onAllListening();
+  });
+  httpServers.push(srv);
+  srv.listen(PORT, host, () => {
+    startedCount++;
+    if (startedCount >= bindHosts.length) onAllListening();
+  });
+}
 
 function shutdown() {
-  // 桌面端退出时可能刚按内存里的会话把记录覆盖过一遍：退出前再补一次 Fork 父关系和 WSL 记录，保证下次启动读到
   try { reconcileDesktopForkLinks(); } catch {}
   try { reconcileWslDesktopRecords(); } catch {}
   if (desktopWatchTimer) { clearInterval(desktopWatchTimer); desktopWatchTimer = null; }
+  clearInterval(wsHeartbeatTimer);
   releaseHookPendings('桥接服务退出');
   killSideChild();
   killAllChildren();
-  try { wss.close(); server.close(); } catch {}
+  try { wss.close(); } catch {}
+  for (const srv of httpServers) { try { srv.close(); } catch {} }
   process.exit(0);
 }
 process.on('SIGINT', shutdown);
 process.on('SIGTERM', shutdown);
+process.on('uncaughtException', (e) => log('未捕获异常:', e && e.stack ? e.stack : e));
+process.on('unhandledRejection', (e) => log('未处理的 Promise 拒绝:', e && e.stack ? e.stack : e));

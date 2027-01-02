@@ -1,9 +1,8 @@
 {
   "name": "claude-remote-bridge",
-  "version": "0.1.0",
+  "version": "0.6.5",
   "private": true,
   "type": "module",
-  "description": "PC-side bridge: exposes a local Claude Code CLI session over WebSocket for remote clients (demo).",
-  "scripts": { "start": "node server.js" },
-  "dependencies": { "ws": "^8.23.4" }
+  "description": "Compatibility entrypoint re-exporting plugin/remote-bridge/server/server.js.",
+  "scripts": { "start": "node server.js" }
 }
