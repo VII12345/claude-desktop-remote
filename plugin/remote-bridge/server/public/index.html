@@ -1263,8 +1263,15 @@ function renderSavedHostsLogin() {
   if (qs.get('url')) $('#url').value = qs.get('url');
   else if (saved && saved.url) $('#url').value = saved.url;
   else if (location.protocol.startsWith('http')) $('#url').value = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`;
-  if (qs.get('token')) $('#token').value = qs.get('token');
-  else if (saved && saved.token) $('#token').value = saved.token;
+  if (qs.get('token')) {
+    $('#token').value = qs.get('token');
+    // 立即从地址栏抹去 token 参数，避免残留在浏览器历史和 Referer 中
+    try {
+      const clean = new URL(location.href);
+      clean.searchParams.delete('token');
+      history.replaceState(null, '', clean.pathname + clean.search + clean.hash);
+    } catch {}
+  } else if (saved && saved.token) $('#token').value = saved.token;
 })();
 
 let ws = null, cur = null, attached = false, readonly = false, live = false, waiting = false, writable = true, activeSid = null, defaultCwd = '';
@@ -1297,17 +1304,18 @@ function mdEmph(s) {
   return s;
 }
 function mdInline(raw) {
-  let s = esc(raw);
-  const codes = [];
-  s = s.replace(/`([^`]+)`/g, (m, c) => { codes.push(c); return '\u0000' + (codes.length - 1) + '\u0000'; });
+  let s = esc(String(raw == null ? '' : raw).replace(/\u0000/g, ''));
+  const slots = [];
+  const hold = (html) => { slots.push(html); return '\u0000' + (slots.length - 1) + '\u0000'; };
+  s = s.replace(/`([^`]+)`/g, (m, c) => hold(`<code>${c}</code>`));
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, url) => {
     const u = url.replace(/&amp;/g, '&');
-    if (/^(https?:|mailto:)/i.test(u)) return `<a href="${url}" target="_blank" rel="noopener noreferrer">${mdEmph(label)}</a>`;
-    return `<span class="mdlink" title="${url}">${mdEmph(label)}</span>`;
+    if (/^(https?:|mailto:)/i.test(u)) return hold(`<a href="${url}" target="_blank" rel="noopener noreferrer">${mdEmph(label)}</a>`);
+    return hold(`<span class="mdlink" title="${url}">${mdEmph(label)}</span>`);
   });
-  s = s.replace(/(^|[\s(])((?:https?:\/\/)[^\s<)"']+)/g, (m, pre, url) => `${pre}<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`);
+  s = s.replace(/(^|[\s(])((?:https?:\/\/)[^\s<)"']+)/g, (m, pre, url) => `${pre}${hold(`<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`)}`);
   s = mdEmph(s);
-  s = s.replace(/\u0000(\d+)\u0000/g, (m, i) => `<code>${codes[+i]}</code>`);
+  s = s.replace(/\u0000(\d+)\u0000/g, (m, i) => slots[+i] ?? '');
   return s;
 }
 function mdCells(line) {
@@ -1447,6 +1455,7 @@ function setChatLoading(on, title) {
     if (title) $('#title').textContent = title;
     $('#meta').textContent = '正在加载对话…';
     endStream(); toolEls.clear(); lastToolKey = ''; toolGroup = null;
+    attWaiters.clear(); attPending.clear();
     $('#msgs').textContent = ''; perms.clear(); nearBottom = true;
     applyPlan(null);
     applyBgTasks(null);
@@ -1601,8 +1610,17 @@ function fmtTokens(n) { n = Number(n) || 0; return n >= 1e6 ? (n / 1e6).toFixed(
 function fmtSize(n) { n = Number(n) || 0; return n < 1024 ? n + 'B' : n < 1048576 ? (n / 1024).toFixed(1) + 'K' : (n / 1048576).toFixed(1) + 'M'; }
 function toast(text) { const t = el('div', 'toast', text); document.body.appendChild(t); setTimeout(() => { t.style.opacity = '0'; t.style.transition = 'opacity .24s'; setTimeout(() => t.remove(), 250); }, 1800); }
 function overlay(id) { const old = document.getElementById(id); if (old) old.remove(); return (parent, html) => { const w = el('div', 'modal'); w.id = id; w.setAttribute('role', 'dialog'); w.setAttribute('aria-modal', 'true'); w.innerHTML = html; w.addEventListener('mousedown', e => { if (e.target === w) w.remove(); }); (parent || document.body).appendChild(w); return w; }; }
-function closeOverlays(ids) { for (const id of ids) { const e = document.getElementById(id); if (e) e.remove(); } }
-function closeAllOverlays() { for (const id of ['drawerWrap', 'panelWrap', 'modalWrap', 'menuWrap']) { const e = document.getElementById(id); if (e) e.remove(); } }
+let activeMenuDismiss = null;
+function clearMenuDismiss() {
+  if (activeMenuDismiss) { document.removeEventListener('mousedown', activeMenuDismiss); activeMenuDismiss = null; }
+}
+function closeOverlays(ids) {
+  for (const id of ids) {
+    if (id === 'menuWrap') clearMenuDismiss();
+    const e = document.getElementById(id); if (e) e.remove();
+  }
+}
+function closeAllOverlays() { clearMenuDismiss(); for (const id of ['drawerWrap', 'panelWrap', 'modalWrap', 'menuWrap']) { const e = document.getElementById(id); if (e) e.remove(); } }
 function menuAt(anchor, html) {
   closeOverlays(['menuWrap']);
   const w = el('div', 'menu'); w.id = 'menuWrap'; w.innerHTML = html;
@@ -1611,7 +1629,14 @@ function menuAt(anchor, html) {
   let left = Math.min(window.innerWidth - mw - 8, Math.max(8, r.left));
   let top = r.top - mh - 8; if (top < 8) top = Math.min(window.innerHeight - mh - 8, r.bottom + 8);
   w.style.left = left + 'px'; w.style.top = Math.max(8, top) + 'px';
-  setTimeout(() => document.addEventListener('mousedown', function h(e) { if (!w.contains(e.target)) { w.remove(); document.removeEventListener('mousedown', h); } }), 0);
+  const h = (e) => {
+    if (!w.isConnected || !w.contains(e.target)) {
+      if (w.isConnected) w.remove();
+      clearMenuDismiss();
+    }
+  };
+  activeMenuDismiss = h;
+  setTimeout(() => { if (activeMenuDismiss === h && w.isConnected) document.addEventListener('mousedown', h); }, 0);
   return w;
 }
 
@@ -2074,7 +2099,7 @@ function openPanel(tab) {
   panelTab = tab; renderPanel(); onPanelTab(tab);
 }
 let panelTab = 'actions';
-function closePanel() { stopTaskTick(); const e = document.getElementById('panelWrap'); if (e) e.remove(); }
+function closePanel() { stopTaskTick(); window._sideUpdate = null; const e = document.getElementById('panelWrap'); if (e) e.remove(); }
 function onPanelTab(t) {
   if (t === 'git') sendObj({ type: 'get_git' });
   else if (t === 'files') { FILES = null; FILEVIEW = null; sendObj({ type: 'list_files', path: '' }); }
@@ -2263,7 +2288,7 @@ function renderPanel() {
     };
     const updateOne = (rid) => {
       const h2 = sideHistory.find(x => x.request_id === rid); if (!h2) return;
-      const m = box.querySelector(`.sc-msg[data-rid="${rid}"]`); if (!m) return;
+      const m = [...box.children].find(el2 => el2.dataset && el2.dataset.rid === String(rid)); if (!m) return;
       const ae = m.querySelector('.a'); if (!ae) return;
       ae.className = 'a' + (!h2.answer && h2.error ? ' err' : '');
       if (h2.answer) ae.innerHTML = mdToHtml(h2.answer); else ae.textContent = h2.error ? '（失败：' + h2.error + '）' : '…';
@@ -2378,18 +2403,23 @@ function showAttachMenu() {
     else $('#filePick').click();
   });
 }
+let pendingFileReads = 0;
 function addFiles(fileList, forceKind) {
   for (const f of Array.from(fileList || [])) {
-    if (attachments.length >= 8) { toast('一次最多 8 个附件'); break; }
+    if (attachments.length + pendingFileReads >= 8) { toast('一次最多 8 个附件'); break; }
     const kind = forceKind || (f.type.startsWith('image/') ? 'image' : 'file');
     if (f.size > 8 * 1024 * 1024) { toast('文件太大（>8MB）：' + f.name); continue; }
+    pendingFileReads++;
     const fr = new FileReader();
     fr.onload = () => {
+      pendingFileReads = Math.max(0, pendingFileReads - 1);
+      if (attachments.length >= 8) return;
       const dataUrl = String(fr.result || '');
       const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
       attachments.push({ kind, name: f.name, mime: f.type || (kind === 'image' ? 'image/jpeg' : 'application/octet-stream'), data: b64, preview: kind === 'image' ? dataUrl : '' });
       renderAttachments();
     };
+    fr.onerror = () => { pendingFileReads = Math.max(0, pendingFileReads - 1); };
     fr.readAsDataURL(f);
   }
 }
@@ -2592,7 +2622,7 @@ function addTool(ev) {
     g.body = g.root.querySelector('.gbody');
     g.root.querySelector('.ghead').onclick = () => { g.root.classList.toggle('open'); };
     toolGroup = g;
-    $('#msgs').appendChild(g.root);
+    (msgTarget || $('#msgs')).appendChild(g.root);
   }
   g.body.appendChild(d);
   d._tg = g;
@@ -2647,6 +2677,7 @@ function applyAttached(ev) {
     pendingFullClear = false;
     lastEventSeq = 0;
     endStream(); toolEls.clear(); lastToolKey = ''; toolGroup = null;
+    attWaiters.clear(); attPending.clear();
     $('#msgs').textContent = ''; perms.clear(); nearBottom = true;
   }
   if (!isResume) {
@@ -2917,6 +2948,7 @@ function render(ev, replay) {
     }
     case 'permission_resolved': {
       const d = perms.get(ev.request_id); if (!d) break;
+      perms.delete(ev.request_id);
       const host = d.querySelector('.pactions');
       const txt = ev.interrupted ? '已中断' : ev.released ? '已转交桌面端处理' : ev.expired ? '已过期（进程退出）' : (ev.allow ? '已在其他端允许' : '已在其他端拒绝');
       const cls = ev.interrupted || ev.released || ev.expired ? '' : (ev.allow ? ' ok' : ' err');
@@ -3064,7 +3096,7 @@ function slashEnabledNow() { return !!(M && M.slashEnabled && !waiting && !reado
 function hideSlashPanel() { const p = $('#slashPanel'); if (p) { p.classList.add('hidden'); p.textContent = ''; } slashItems = []; slashSel = 0; }
 function slashQuery() {
   const v = $('#in').value;
-  if (!v.startsWith('/') || v.includes('\n')) return '';
+  if (!v.startsWith('/') || v.includes('\n')) return null;
   // 只补全命令名本身（还没输入参数的空格前）
   const m = v.match(/^\/([A-Za-z0-9_:.-]*)$/);
   if (!m) return null;
